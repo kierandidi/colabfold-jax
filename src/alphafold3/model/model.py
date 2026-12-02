@@ -1549,7 +1549,10 @@ class Model(hk.Module):
     if hf3:
       # no interface pair with weight (a monomer, or only frameless partners): 0, not NaN
       iptm = np.nan_to_num(iptm, nan=0.0)
-    px = model_name in model_config.PROTENIX_FAMILY
+    # opendde too: native OpenDDE is built on Protenix and scores as it does (opendde/model/sample_confidence.py:
+    # calculate_ptm/calculate_iptm, ranking 0.8 ipTM + 0.2 pTM + 0.5 * disorder(= 0) - 100 has_clash, the chain-pair
+    # clash) -- with AF3's +0.5 * fraction_disordered its near-tied samples were ranked by disorder alone
+    px = model_name in model_config.PROTENIX_FAMILY or model_name == 'opendde'
     if px:
       # the Protenix family's own pTM / ipTM (sample_confidence.py): rows averaged over all
       # tokens (pTM) or the other chains' (ipTM), the max over framed rows; a monomer's ipTM is 0
