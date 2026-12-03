@@ -422,6 +422,29 @@ def tokenizer(
   return all_tokens, all_token_atoms_layout, standard_token_idxs
 
 
+def _species_by_row_if_unnamed(paired_features) -> None:
+  """A paired MSA with no UniProt species is paired by row (ColabFold's), in place.
+
+  AlphaFold 3 pairs by the UniProt organism read from each row's description
+  (`tr|ACCESSION|NAME_SPECIES`). ColabFold's paired MSAs - what the MSA server
+  returns, and what a job written from ColabFold carries - are already paired
+  BY ROW, and their descriptions (`UniRef100_UPI0022EC9A89_9606/`) give no
+  species, so every row but the query was dropped and a complex folded with no
+  cross-chain alignment at all. Here such an MSA gives each row with a residue
+  its own species (`row<r>`), so the pairing below lays row r of every chain
+  side by side, as ColabFold made it; an all-gap row is that chain's "no hit"
+  and the query is never a pairing row. An MSA in which any row names a species
+  is AF3's own and is left untouched.
+  """
+  species = paired_features['msa_species_identifiers']
+  if len(species) < 2 or any(species[1:]):
+    return
+  gap = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(residue_names.GAP)
+  msa = paired_features['msa']
+  paired_features['msa_species_identifiers'] = np.array(
+      [''] + [f'row{r}' if (msa[r] != gap).any() else '' for r in range(1, len(species))], dtype=object)
+
+
 @dataclasses.dataclass(frozen=True)
 class MSA:
   """Dataclass containing MSA."""
@@ -549,6 +572,7 @@ class MSA:
 
       msa_features = unpaired_msa.featurize()
       all_seqs_msa_features = paired_msa.featurize()
+      _species_by_row_if_unnamed(all_seqs_msa_features)
 
       msa_features = msa_features | {  # pyrefly: ignore[unsupported-operation]
           f'{k}_all_seq': v for k, v in all_seqs_msa_features.items()
