@@ -152,6 +152,9 @@ BOLTZ2_SETTINGS = (
     # 4x transition (template_stack defaults to 2x). Only used on the boltz2 template path.
     ('evoformer.template.template_stack.pair_attention.qkv_dim', 32),
     ('evoformer.template.template_stack.pair_transition.num_intermediate_factor', 4),
+    # Boltz-2 reads EVERY MSA row up to --max_msa_seqs (8,192) a pass: `boltz predict`'s --subsample_msa is a flag
+    # (default off, whatever its help text says), so MSAModule never takes num_subsampled_msa's 1,024.
+    ('evoformer.num_msa', 8192),
 )
 
 
@@ -594,7 +597,13 @@ def _widen_esmfold2(name):
   return widen
 
 
+def _widen_intellifold2(cfg):
+  """IntelliFold-2 reads every MSA row up to const.max_msa_seqs (16,384) a pass: no subsampling at inference."""
+  cfg.evoformer.num_msa = 16384
+
+
 _WIDENERS = {
+    'intellifold2': _widen_intellifold2,
     **{m: _widen_esmfold2(m) for m in model_config.ESMFOLD2_FAMILY},
     'opendde': _widen_opendde,
     'boltz2': _widen_boltz2,
@@ -990,6 +999,12 @@ _FEATURISE = {
 # Derived from the list rather than restated, so the two cannot disagree.
 for _m in model_config.CENTRE_REF_CONFORMERS:
   _FEATURISE.setdefault(_m, {})['centre_conformers'] = True
+
+# ...and the families whose own augmentation moves each centred conformer by N(0, 1) get that shift back
+# (model_features._translate_conformers normal=True); IntelliFold-2 its own table and ONE motion for all.
+for _m in ('boltz2', 'openfold3', 'openbind0'):
+  _FEATURISE.setdefault(_m, {})['normal_shift_conformers'] = True
+_FEATURISE.setdefault('intellifold2', {})['intellifold2_conformers'] = True
 
 
 # TERMINAL ATOMS. of3 removes them explicitly and says why:

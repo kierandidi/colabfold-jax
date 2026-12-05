@@ -1798,8 +1798,15 @@ def _centre_conformers(batch):
   batch['ref_pos'] = flat.reshape(pos.shape)
 
 
-def _translate_conformers(batch, max_translation=1.0):
-  """Protenix's inference ref_pos augmentation after the centring: each conformer group moves by U(-1, 1) per axis."""
+def _translate_conformers(batch, max_translation=1.0, normal=False):
+  """Protenix's inference ref_pos augmentation after the centring: each conformer group moves by U(-1, 1) per axis.
+
+  normal=True is the N(0, 1) shift instead, for the families whose own augmentation centres, rotates and then moves
+  each conformer by a standard normal: Boltz-2 (featurizerv2.py center_random_augmentation, s_trans 1) and OpenFold3 /
+  OpenBind-0 (featurization/conformer.py centre_random_augmentation, scale_trans 1). features.py's
+  random_augmentation already turned each residue; the centring knob then took its shift away, so these three read
+  every conformer at the origin where their weights were trained on N(0, 1).
+  """
   if 'ref_pos' not in batch:
     return
   pos = np.array(batch['ref_pos'], dtype=np.float32)
@@ -1810,9 +1817,36 @@ def _translate_conformers(batch, max_translation=1.0):
   # seeded by the per-seed conformers, so every seed is reproducible; native draws from numpy's global state
   import hashlib
   rng = np.random.default_rng(np.frombuffer(hashlib.sha256(pos.tobytes()).digest()[:8], np.uint64)[0])
-  shift = rng.uniform(-max_translation, max_translation, size=(int(uid.max()) + 1, 3)).astype(np.float32)
+  shift = (rng.standard_normal(size=(int(uid.max()) + 1, 3)) if normal
+           else rng.uniform(-max_translation, max_translation, size=(int(uid.max()) + 1, 3))).astype(np.float32)
   flat = pos.reshape(-1, 3) + shift[uid] * mask.reshape(-1)[:, None]
   batch['ref_pos'] = flat.reshape(pos.shape)
+
+
+def _intellifold2_conformers(batch):
+  """IntelliFold-2's reference frame: every standard residue on its CCD cache's one conformer, uncentred, and then ONE
+  uniform rotation and N(0, 1) shift for the whole ref_pos (featurizer.py: center_random_augmentation(ref_pos[None],
+  ..., centering=False)) - where features.py's random_augmentation turns and moves each residue on its own."""
+  if 'ref_pos' not in batch:
+    return
+  from alphafold3.constants import intellifold2_conformers
+  import hashlib
+  # seeded by the positions BEFORE the override - features.py's per-seed draw - since a protein's tabled conformers
+  # are the same for every seed and would give every seed the same motion, where native draws one afresh
+  seed = np.frombuffer(hashlib.sha256(np.asarray(batch['ref_pos'], np.float32).tobytes()).digest()[:8], np.uint64)[0]
+  _override_ref_conformers(batch, intellifold2_conformers.as_conformers())
+  pos = np.array(batch['ref_pos'], dtype=np.float32)
+  mask = np.asarray(batch['ref_mask']) > 0
+  rng = np.random.default_rng(seed)
+  q = rng.standard_normal(4); q /= np.linalg.norm(q)
+  a, b, c, d = q
+  rot = np.array([[a * a + b * b - c * c - d * d, 2 * (b * c - a * d), 2 * (b * d + a * c)],
+                  [2 * (b * c + a * d), a * a - b * b + c * c - d * d, 2 * (c * d - a * b)],
+                  [2 * (b * d - a * c), 2 * (c * d + a * b), a * a - b * b - c * c + d * d]], np.float32)
+  shift = rng.standard_normal(3).astype(np.float32)
+  flat = pos.reshape(-1, 3)
+  moved = flat @ rot.T + shift
+  batch['ref_pos'] = np.where(mask.reshape(-1)[:, None], moved, flat).reshape(pos.shape).astype(pos.dtype)
 
 
 # threads per SM by compute capability, for torch's launch grid; the SM count comes from the device
@@ -2261,6 +2295,10 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _centre_conformers(batch)
   if knobs.get('translate_conformers') and not os.environ.get('AF3_NO_TRANSLATE_CONFORMERS'):
     _translate_conformers(batch)
+  if knobs.get('normal_shift_conformers'):
+    _translate_conformers(batch, normal=True)
+  if knobs.get('intellifold2_conformers'):
+    _intellifold2_conformers(batch)
   if not knobs:
     return batch
 
