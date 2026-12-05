@@ -1830,11 +1830,14 @@ def _intellifold2_conformers(batch):
   if 'ref_pos' not in batch:
     return
   from alphafold3.constants import intellifold2_conformers
+  import hashlib
+  # seeded by the positions BEFORE the override - features.py's per-seed draw - since a protein's tabled conformers
+  # are the same for every seed and would give every seed the same motion, where native draws one afresh
+  seed = np.frombuffer(hashlib.sha256(np.asarray(batch['ref_pos'], np.float32).tobytes()).digest()[:8], np.uint64)[0]
   _override_ref_conformers(batch, intellifold2_conformers.as_conformers())
   pos = np.array(batch['ref_pos'], dtype=np.float32)
   mask = np.asarray(batch['ref_mask']) > 0
-  import hashlib
-  rng = np.random.default_rng(np.frombuffer(hashlib.sha256(pos.tobytes()).digest()[:8], np.uint64)[0])
+  rng = np.random.default_rng(seed)
   q = rng.standard_normal(4); q /= np.linalg.norm(q)
   a, b, c, d = q
   rot = np.array([[a * a + b * b - c * c - d * d, 2 * (b * c - a * d), 2 * (b * d + a * c)],
