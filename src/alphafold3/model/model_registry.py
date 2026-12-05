@@ -152,9 +152,11 @@ BOLTZ2_SETTINGS = (
     # 4x transition (template_stack defaults to 2x). Only used on the boltz2 template path.
     ('evoformer.template.template_stack.pair_attention.qkv_dim', 32),
     ('evoformer.template.template_stack.pair_transition.num_intermediate_factor', 4),
-    # Boltz-2 reads EVERY MSA row up to --max_msa_seqs (8,192) a pass: `boltz predict`'s --subsample_msa is a flag
-    # (default off, whatever its help text says), so MSAModule never takes num_subsampled_msa's 1,024.
-    ('evoformer.num_msa', 8192),
+    # Boltz-2 reads its WHOLE merged MSA a pass: `boltz predict`'s --subsample_msa is a flag (default off, whatever
+    # its help text says), so MSAModule never takes num_subsampled_msa's 1,024. --max_msa_seqs (8,192) caps each
+    # chain's file; the featuriser then merges the chains up to const.max_msa_seqs 16,384 (construct_paired_msa
+    # max_total), and that whole pool is what the trunk reads.
+    ('evoformer.num_msa', 16384),
 )
 
 
