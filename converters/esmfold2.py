@@ -677,6 +677,117 @@ def _read_safetensors(paths):
   return out
 
 
+# ---------------------------------------------------------------------------
+# ESMFold2.1: the 2.0 release with a retrained confidence head
+# ---------------------------------------------------------------------------
+#
+# biohub/ESMFold2.1 and ESMFold2.1-Fast (2026-12-03) retrain ONLY the confidence
+# head: the old one was trained on synthetic structures with low confidence
+# scores and over-reported pLDDT on disordered regions (biohub/esm#434). Checked
+# rather than taken from the card: 96 of the head's 97 tensors differ (its
+# `boundaries` is the same) and none of the 1,519 other folding tensors or the
+# ESM-C 6B shards do; the config changes only `inference_num_steps` (14 -> 68).
+#
+# 2.1 ships only in the transformers layout (six shards, `layers.` / `mlp.` /
+# `input_embedder.` names), which this converter does not read; the pinned 2.0
+# revision is the native layout it does. So the head is GRAFTED: read from the
+# 2.1 release, renamed by biohub's own rules for the head (esm 3.5.1,
+# esm/models/esmfold2/hf_checkpoint.py), and dropped into the pinned 2.0 state
+# dict. The result is what biohub's own `hf_state_dict_to_native` makes of 2.1,
+# tensor for tensor, on both releases (checked 2026-12-05). The head's three dead
+# parameters (CONFIDENCE_DEAD_PARAMS) are absent from 2.1 -- biohub dropped
+# them -- and keep 2.0's never-read values.
+CONFIDENCE_HEAD_RENAMES = (
+    (r'^confidence_head\.input_embedder\.single_inputs_norm', 'confidence_head.s_inputs_norm'),
+    (r'^confidence_head\.input_embedder\.single_to_pair', 'confidence_head.s_to_z'),
+    (r'^confidence_head\.input_embedder\.pair_norm', 'confidence_head.z_norm'),
+    (r'^confidence_head\.(\w+)_layernorm\.', r'confidence_head.\1_ln.'),
+    (r'\.layers\.(\d+)\.', r'.blocks.\1.'),
+    (r'\.(tri_mul_(?:in|out))\.', r'.\1._engine.'),
+    (r'\.mlp\.gate_up_proj', '.ffn.w12'),
+    (r'\.mlp\.down_proj', '.ffn.w3'),
+)
+
+
+def fetch_confidence_head(repo, revision, dest):
+  """Range-read a transformers-layout release's `confidence_head.*` into `dest`.
+
+  Writes `dest/confidence_head.safetensors` and the release's `config.json`. The
+  head is 40 MB inside a 5 GB shard of a 26 GB release (ESM-C 6B rides along),
+  so it is read by byte range rather than downloaded whole. Standard library
+  only, like `_read_safetensors`.
+  """
+  import json
+  import os
+  import urllib.request
+  base = 'https://huggingface.co/%s/resolve/%s/' % (repo, revision)
+
+  def get(name, rng=None):
+    req = urllib.request.Request(
+        base + name, headers={'Range': 'bytes=%d-%d' % rng} if rng else {})
+    with urllib.request.urlopen(req) as r:
+      return r.read()
+
+  os.makedirs(dest, exist_ok=True)
+  wm = json.loads(get('model.safetensors.index.json'))['weight_map']
+  keys = sorted(k for k in wm if k.startswith('confidence_head.'))
+  if not keys:
+    raise ValueError('%s@%s has no confidence_head.* tensors' % (repo, revision))
+  header, blobs, off = {}, [], 0
+  for shard in sorted({wm[k] for k in keys}):
+    n = int.from_bytes(get(shard, (0, 7)), 'little')
+    h = json.loads(get(shard, (8, 8 + n - 1)))
+    mine = sorted((h[k]['data_offsets'][0], h[k]['data_offsets'][1], k)
+                  for k in keys if wm[k] == shard)
+    lo, hi = mine[0][0], max(b for _, b, _ in mine)
+    data = get(shard, (8 + n + lo, 8 + n + hi - 1))
+    for a, b, k in mine:
+      blobs.append(data[a - lo:b - lo])
+      header[k] = dict(dtype=h[k]['dtype'], shape=h[k]['shape'],
+                       data_offsets=[off, off + b - a])
+      off += b - a
+  hb = json.dumps(header).encode()
+  hb += b' ' * (-len(hb) % 8)
+  with open(os.path.join(dest, 'confidence_head.safetensors'), 'wb') as fh:
+    fh.write(len(hb).to_bytes(8, 'little'))
+    fh.write(hb)
+    for b in blobs:
+      fh.write(b)
+  with open(os.path.join(dest, 'config.json'), 'wb') as fh:
+    fh.write(get('config.json'))
+  return dest
+
+
+def graft_confidence_head(sd, head_dir):
+  """`sd` (native layout) with its confidence head replaced by `head_dir`'s.
+
+  Refuses unless the renamed head covers exactly the live head of `sd`, tensor
+  for tensor at the same shape: a rule that stopped matching would otherwise
+  leave a 2.0 tensor in a 2.1 model, and nothing downstream would notice.
+  """
+  import os
+  import re
+  new = _read_safetensors([os.path.join(head_dir, 'confidence_head.safetensors')])
+  renamed = {}
+  for k, v in new.items():
+    for pat, rep in CONFIDENCE_HEAD_RENAMES:
+      k = re.sub(pat, rep, k)
+    renamed[k] = v
+  dead = {k for k in sd if k.startswith('confidence_head.')
+          and k.split('.')[1] in CONFIDENCE_DEAD_PARAMS}
+  live = {k for k in sd if k.startswith('confidence_head.')} - dead
+  if set(renamed) != live:
+    raise ValueError('the grafted head does not cover the checkpoint head: '
+                     'missing %s, unexpected %s'
+                     % (sorted(live - set(renamed))[:5], sorted(set(renamed) - live)[:5]))
+  bad = [k for k in live if renamed[k].shape != sd[k].shape]
+  if bad:
+    raise ValueError('grafted head shapes disagree: %s' % bad[:5])
+  out = dict(sd)
+  out.update(renamed)
+  return out
+
+
 def check_variant_table(sd, model_name):
   """Refuse a checkpoint that disagrees with the registry's row for it.
 
@@ -779,7 +890,20 @@ def convert_esmfold2_weights(checkpoint, output_dir, model_name='esmfold2'):
   from pathlib import Path
   sd = load_esmfold2_checkpoint(checkpoint)
   check_variant_table(sd, model_name)
-  check_release_config(checkpoint, model_name)
+  # ESMFold2.1 (sources.py's `confidence_head`): the pinned 2.0 checkpoint with
+  # 2.1's head grafted in, and 2.1's config.json as the one the registry row is
+  # checked against -- it is the release whose sampler constants now apply.
+  from converters.sources import SOURCES
+  head = SOURCES.get(model_name, {}).get('confidence_head')
+  if head:
+    head_dir = os.path.join(os.path.expanduser(str(output_dir)),
+                            '%s.confidence-head' % model_name)
+    if not os.path.exists(os.path.join(head_dir, 'confidence_head.safetensors')):
+      fetch_confidence_head(head['repo'], head['revision'], head_dir)
+    sd = graft_confidence_head(sd, head_dir)
+    check_release_config(head_dir, model_name)
+  else:
+    check_release_config(checkpoint, model_name)
   # the GRAPH map, not map_esmfold2_to_af3: the latter keys on the reference
   # implementation's own scopes and is the oracle's input, not the model's.
   flat = map_esmfold2_to_af3_graph(sd)

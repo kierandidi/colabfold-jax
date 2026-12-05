@@ -488,6 +488,11 @@ _SAMPLER_CONSTANTS = {
     # ONE samples the same way.
     **{m: dict(steps=14, max_sigma=256.0, schedule_tail='append')
        for m in model_config.ESMFOLD2_FAMILY},
+    # ...and ESMFold2.1 (the released two, since 2026-12-05) raised its
+    # checkpoints' `inference_num_steps` from 14 to 68: the same construction,
+    # 68 points, of which the levels above sigma 256 are clipped.
+    **{m: dict(steps=68, max_sigma=256.0, schedule_tail='append')
+       for m in ('esmfold2', 'esmfold2_fast')},
     # The 600M tier does not: its config carries a different EDM schedule
     # entirely -- and it is Boltz-1's, constant for constant (gamma_0 0.605,
     # gamma_min 1.107, noise_scale 0.901, step_scale 1.638, rho 8). Found by

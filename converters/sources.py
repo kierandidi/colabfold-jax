@@ -23,8 +23,23 @@ SOURCES = {
     # All six share the ESM-C 6B tower below. They do NOT share the LM shim:
     # each trains its own `language_model.*`, which convert_esmfold2_weights
     # writes beside the blob as <model>.lm.npz.
-    'esmfold2': dict(repo='biohub/ESMFold2'),
-    'esmfold2_fast': dict(repo='biohub/ESMFold2-Fast'),
+    #
+    # ESMFold2.1 since 2026-12-05: biohub retrained the two released models'
+    # confidence head and nothing else (converters/esmfold2.py, "ESMFold2.1").
+    # 2.1 ships only in the transformers layout, so `revision` pins the 2.0
+    # commit in the native layout this converter reads (its model.safetensors
+    # and config.json only: today's main is the 26 GB six-shard layout) and
+    # `confidence_head` names the release the head is grafted from.
+    'esmfold2': dict(
+        repo='biohub/ESMFold2', revision='8fc3ff471022fdce52c77030685eb775de0c00a3',
+        allow=('config.json', 'model.safetensors'),
+        confidence_head=dict(repo='biohub/ESMFold2.1',
+                             revision='3d5aa4942daeadab5a45d5485193e59848a62100')),
+    'esmfold2_fast': dict(
+        repo='biohub/ESMFold2-Fast', revision='c6c7958d63f5f2f1f0fed0bb9462316f8ccceea6',
+        allow=('config.json', 'model.safetensors'),
+        confidence_head=dict(repo='biohub/ESMFold2.1-Fast',
+                             revision='73e24c78cc3e437bb9b151a80abd375f24030c60')),
     # The 600M/300M-ESM-C tier; pairs with the esmc_600m / esmc_300m towers
     # below. SYNTHYRA's repos, not biohub's, since 2026-09-25: they carry the
     # same folding weights plus a trained confidence head. Verified rather than

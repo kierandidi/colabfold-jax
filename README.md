@@ -102,8 +102,8 @@ Pair-only trunk conditioned on an ESM-C language model.
 
 | `--model` | model | weights |
 |---|---|---|
-| `esmfold2` | [ESMFold2](https://huggingface.co/biohub/ESMFold2) (Arc / CZ Biohub) | MIT |
-| `esmfold2_fast` | [ESMFold2-Fast](https://huggingface.co/biohub/ESMFold2-Fast) — half the trunk | MIT |
+| `esmfold2` | [ESMFold2.1](https://huggingface.co/biohub/ESMFold2.1) (Arc / CZ Biohub) | MIT |
+| `esmfold2_fast` | [ESMFold2.1-Fast](https://huggingface.co/biohub/ESMFold2.1-Fast) — half the trunk | MIT |
 | `esmfold2_lm600m` | […-base600M-step1500k](https://huggingface.co/biohub/ESMFold2-Experimental-Fast-base600M-step1500k) — **ESM-C 600M** | MIT |
 | `esmfold2_lm300m` | […-base300M-step1500k](https://huggingface.co/biohub/ESMFold2-Experimental-Fast-base300M-step1500k) — **ESM-C 300M** | MIT |
 
@@ -116,6 +116,13 @@ that ships with the weights. **Passing one variant another's tower reads corr
 0.026 against native** — take the pairing from
 `model_registry.ESMFOLD2_VARIANTS[name]['esmc']`. Given an MSA instead they fold
 from that: 5CAJ reads 17.5 Å from a single sequence and 1.24 Å at MSA depth 256.
+
+`esmfold2` and `esmfold2_fast` are biohub's 2.1 releases (2026-12-03): the 2.0
+models with a retrained confidence head, which no longer over-reports pLDDT on
+disordered regions. Every other weight is the 2.0 release's, so a fold's
+coordinates are unchanged at the same seed and step count; only pLDDT, PAE and
+pTM move. The releases' default step count went from 14 to 68 (46 sampler steps
+once the levels above sigma 256 are clipped), and these models follow it.
 Supplying neither is the one broken configuration.
 
 ### BioEmu2 — its own trunk and denoiser

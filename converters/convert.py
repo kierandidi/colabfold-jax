@@ -64,7 +64,9 @@ def fetch_checkpoint(model: str, out_dir: str) -> str:
     except ImportError as e:
       raise SystemExit(f'{model!r} downloads from Hugging Face ({src["repo"]}); '
                        'install huggingface_hub, or pass --checkpoint.') from e
-    return snapshot_download(repo_id=src['repo'], local_dir=out_dir)
+    return snapshot_download(repo_id=src['repo'], revision=src.get('revision'),
+                             allow_patterns=list(src['allow']) if 'allow' in src else None,
+                             local_dir=out_dir)
   if 'files' in src:
     for url, rel in src['files']:
       dst = os.path.join(out_dir, rel)
