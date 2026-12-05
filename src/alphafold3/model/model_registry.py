@@ -599,13 +599,7 @@ def _widen_esmfold2(name):
   return widen
 
 
-def _widen_intellifold2(cfg):
-  """IntelliFold-2 reads every MSA row up to const.max_msa_seqs (16,384) a pass: no subsampling at inference."""
-  cfg.evoformer.num_msa = 16384
-
-
 _WIDENERS = {
-    'intellifold2': _widen_intellifold2,
     **{m: _widen_esmfold2(m) for m in model_config.ESMFOLD2_FAMILY},
     'opendde': _widen_opendde,
     'boltz2': _widen_boltz2,
