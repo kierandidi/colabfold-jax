@@ -64,6 +64,10 @@ MODELS = (
     # were the only models to exercise (the experimental MSA block order and
     # its outer-product bias placement).
     'esmfold2_fast',
+    # ...and biohub's 2.1 releases of both (2026-12-03): the same weights with a
+    # retrained confidence head (converters/esmfold2.py, "ESMFold2.1").
+    'esmfold2_1',
+    'esmfold2_1_fast',
     # the smaller-ESM-C tiers: the experimental-fast architecture trained
     # against a smaller tower, which is the only thing that differs -- same
     # trunk depth, same sampler, same heads.
@@ -116,7 +120,7 @@ ALL_MODELS = MODELS + AF2_MODELS
 # between them is both trunk lines, the released MSA encoder, and all three
 # ESM-C tower sizes; what went with the dropped four is the EXPERIMENTAL MSA
 # encoder, since they were the only msa=4 models on that line.
-ESMFOLD2_FAMILY = ('esmfold2', 'esmfold2_fast',
+ESMFOLD2_FAMILY = ('esmfold2', 'esmfold2_fast', 'esmfold2_1', 'esmfold2_1_fast',
                    'esmfold2_lm600m', 'esmfold2_lm300m')
 
 # ...with one real architectural split inside it. The two RELEASED models recycle
@@ -124,7 +128,7 @@ ESMFOLD2_FAMILY = ('esmfold2', 'esmfold2_fast',
 # `pair_loop_proj` instead -- a LayerNorm(256) and a Linear(256, 256), which is exactly AF3's own
 # `prev_embedding_layer_norm` + `prev_embedding`. So the experimental line reverts
 # to stock recycling, and drops the parcae readout and coda with it.
-ESMFOLD2_SSM_RECYCLE = ('esmfold2', 'esmfold2_fast')
+ESMFOLD2_SSM_RECYCLE = ('esmfold2', 'esmfold2_fast', 'esmfold2_1', 'esmfold2_1_fast')
 
 # The experimental-line members that remain: esmfold2_lm600m and
 # esmfold2_lm300m. Both are structure-only (msa 0, no confidence head), so this

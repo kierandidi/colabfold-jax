@@ -48,8 +48,10 @@ which also records why each one was chosen.
 | `chai1` | `chai1.py` | chai-1 (Chai Discovery) | `chaiassets.com` (5 TorchScript archives), plus `distogram_head.pt` from `sokrypton/chai-lab@dgram` |
 | `helixfold3` | `helixfold3.py` | HelixFold3 (Baidu PaddleHelix) | `paddlehelix.bd.bcebos.com/HelixFold3/params/HelixFold3-params-20250714.zip` (non-commercial terms) |
 | `bioemu2` | `bioemu2.py` | BioEmu2 preview (Microsoft Research) | HF `microsoft/bioemu2`, `checkpoints/bioemu2-preview/checkpoint.ckpt` |
-| `esmfold2` | `esmfold2.py` | ESMFold2.1 (Arc Institute / CZ Biohub) | HF repo `biohub/ESMFold2` at the pinned 2.0 revision (its native-layout `model.safetensors` and `config.json`), with the confidence head grafted from `biohub/ESMFold2.1` (range-read; see `esmfold2.py`, "ESMFold2.1") |
-| `esmfold2_fast` | `esmfold2.py` | ESMFold2.1-Fast | HF repo `biohub/ESMFold2-Fast` at its pinned 2.0 revision, head from `biohub/ESMFold2.1-Fast`; as above |
+| `esmfold2` | `esmfold2.py` | ESMFold2 (Arc Institute / CZ Biohub) | HF repo `biohub/ESMFold2` at its pinned 2.0 revision (the native-layout `model.safetensors` and `config.json`) |
+| `esmfold2_fast` | `esmfold2.py` | ESMFold2-Fast | HF repo `biohub/ESMFold2-Fast` at its pinned 2.0 revision; as above |
+| `esmfold2_1` | `esmfold2.py` | ESMFold2.1 | `esmfold2`'s checkpoint with the confidence head grafted from `biohub/ESMFold2.1` (range-read; see `esmfold2.py`, "ESMFold2.1") |
+| `esmfold2_1_fast` | `esmfold2.py` | ESMFold2.1-Fast | `esmfold2_fast`'s, with the head from `biohub/ESMFold2.1-Fast`; as above |
 | `esmfold2_lm600m` | `esmfold2.py` | ESMFold2 on ESM-C 600M | HF repo `Synthyra/ESMFold2-600`; as above |
 | `esmfold2_lm300m` | `esmfold2.py` | ESMFold2 on ESM-C 300M | HF repo `Synthyra/ESMFold2-300`; as above |
 | `esmc` | `esm_lm.py` | ESM-C 6B, the tower ESMFold2 reads | HF repo `biohub/ESMC-6B`; as above |
