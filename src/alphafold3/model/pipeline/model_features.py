@@ -1189,13 +1189,6 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
 _RF3_MAX_MSA_SEQS = 10000      # rf3 build_af3_transform_pipeline max_msa_sequences and n_msa
 
 
-def _rf3_tax_id(description, default=None):
-  """atomworks extract_tax_id: the header's first `TaxID=N`, else `default` (as a string), else '' (pairs nothing)."""
-  import re
-  m = re.search(r'TaxID=(\d+)', description)
-  return m.group(1) if m else ('' if default is None else str(default))
-
-
 def _rf3_join_by_tax_id(msas, gap):
   """atomworks join_multiple_msas_by_tax_id(dense=True) over per-entity MSAs (dicts of msa, ins, tax_ids, padded;
   query first, its TaxID 'query'): returns each entity's columns of the joined MSA, in the order given.
@@ -1266,9 +1259,9 @@ def _rf3_msa(batch, fold_input):
   parse_a3m keeps the first 10000 sequences, no deduplication. One entity with an MSA is used as read. Several are
   joined by TaxID as atomworks' join_multiple_msas_by_tax_id(dense=True) does (_rf3_join_by_tax_id): the queries and
   the rows whose TaxIDs are shared pair, the rest of each entity's rows lose those all gap in its own columns and are
-  stacked side by side, padded with gaps. A row's TaxID is the header's `TaxID=N`; a pairedMsa row r without one
-  pairs with row r of every other chain, keyed TaxID=900000+r (the one a3m per chain an RF3 user writes from AF3's
-  paired rows, as dev/oracles/rosettafold3_upstream_runner.py does). A chain without an MSA has its query (restype)
+  stacked side by side, padded with gaps. pairedMsa row r pairs with row r of every other chain, keyed 900000+r -
+  ColabFold's MMseqs2 pairing, row r one organism in every chain - and an unpaired row pairs nothing: a header's
+  `TaxID=N` is not read (every model takes ColabFold's pairs as given, 2026-12-05). A chain without an MSA has its query (restype)
   and then padding. Profile and insertion mean count non-padded rows only; the mean is of raw insertion counts."""
   from alphafold3.common import folding_input as fi
   from alphafold3.constants import residue_names
@@ -1293,8 +1286,8 @@ def _rf3_msa(batch, fold_input):
       continue
     key = (c.sequence, c.paired_msa, c.unpaired_msa)
     if key not in entity_msa:
-      rows = [(s.strip(), _rf3_tax_id(d, 900000 + r if r else None)) for r, (s, d) in enumerate(zip(p_seq, p_desc))]
-      rows += [(s.strip(), _rf3_tax_id(d)) for s, d in list(zip(u_seq, u_desc))[1 if rows else 0:]]
+      rows = [(s.strip(), str(900000 + r) if r else '') for r, (s, d) in enumerate(zip(p_seq, p_desc))]
+      rows += [(s.strip(), '') for s, d in list(zip(u_seq, u_desc))[1 if rows else 0:]]
       rows = [(s, t) for s, t in rows if s] or [(c.sequence, '')]
       rows = rows[:_RF3_MAX_MSA_SEQS]
       parsed = [parse(s) for s, _ in rows]
