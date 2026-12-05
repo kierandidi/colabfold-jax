@@ -488,6 +488,11 @@ _SAMPLER_CONSTANTS = {
     # ONE samples the same way.
     **{m: dict(steps=14, max_sigma=256.0, schedule_tail='append')
        for m in model_config.ESMFOLD2_FAMILY},
+    # ...and ESMFold2.1 raised its checkpoints' `inference_num_steps` from 14 to
+    # 68: the same construction, 68 points, of which the levels above sigma 256
+    # are clipped (46 steps).
+    **{m: dict(steps=68, max_sigma=256.0, schedule_tail='append')
+       for m in ('esmfold2_1', 'esmfold2_1_fast')},
     # The 600M tier does not: its config carries a different EDM schedule
     # entirely -- and it is Boltz-1's, constant for constant (gamma_0 0.605,
     # gamma_min 1.107, noise_scale 0.901, step_scale 1.638, rho 8). Found by
@@ -536,6 +541,11 @@ ESMFOLD2_VARIANTS = {
                      msa_w=16, bins=64, conf_bins=39, esmc='esmc'),
     'esmfold2_fast': dict(hub='ESMFold2-Fast', trunk=24, msa=0, coda=2, lm_enc=4,
                           msa_w=0, bins=64, conf_bins=39, esmc='esmc'),
+    # ESMFold2.1 and ESMFold2.1-Fast: the rows above, with a retrained confidence head
+    'esmfold2_1': dict(hub='ESMFold2.1', trunk=48, msa=4, coda=2, lm_enc=4,
+                       msa_w=16, bins=64, conf_bins=39, esmc='esmc'),
+    'esmfold2_1_fast': dict(hub='ESMFold2.1-Fast', trunk=24, msa=0, coda=2, lm_enc=4,
+                            msa_w=0, bins=64, conf_bins=39, esmc='esmc'),
     # The 600M-ESM-C tier: 24 blocks, no MSA encoder, no lm_encoder, no parcae,
     # and trained against a DIFFERENT tower, which is the only thing `esmc`
     # records and the only thing that makes it a separate model. step1500k is
@@ -1117,6 +1127,8 @@ _TRUNK_PASSES = {
     'chai1': 3,          # chai1.py num_trunk_recycles 3; range(num_trunk_recycles)
     'esmfold2': 20,      # esmfold2/processor.py num_loops 20
     'esmfold2_fast': 20,
+    'esmfold2_1': 20,
+    'esmfold2_1_fast': 20,
     'esmfold2_lm600m': 20,
     'esmfold2_lm300m': 20,
     'bioemu2': 4,        # load_model num_steps_recycle=3; range(num_steps_recycle + 1)
@@ -1431,6 +1443,7 @@ ALIASES = {
     'protenix': 'protenix2',
     'mol-1': 'mol1', 'mol': 'mol1',
     'rf3': 'rosettafold3',
+    'esmfold2.1': 'esmfold2_1', 'esmfold2.1_fast': 'esmfold2_1_fast', 'esmfold2.1-fast': 'esmfold2_1_fast',
     'chai': 'chai1',
     'bioemu': 'bioemu2',
     'hf3': 'helixfold3', 'helixfold': 'helixfold3',

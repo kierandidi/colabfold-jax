@@ -104,6 +104,8 @@ Pair-only trunk conditioned on an ESM-C language model.
 |---|---|---|
 | `esmfold2` | [ESMFold2](https://huggingface.co/biohub/ESMFold2) (Arc / CZ Biohub) | MIT |
 | `esmfold2_fast` | [ESMFold2-Fast](https://huggingface.co/biohub/ESMFold2-Fast) — half the trunk | MIT |
+| `esmfold2_1` | [ESMFold2.1](https://huggingface.co/biohub/ESMFold2.1) — retrained confidence head | MIT |
+| `esmfold2_1_fast` | [ESMFold2.1-Fast](https://huggingface.co/biohub/ESMFold2.1-Fast) — retrained confidence head | MIT |
 | `esmfold2_lm600m` | […-base600M-step1500k](https://huggingface.co/biohub/ESMFold2-Experimental-Fast-base600M-step1500k) — **ESM-C 600M** | MIT |
 | `esmfold2_lm300m` | […-base300M-step1500k](https://huggingface.co/biohub/ESMFold2-Experimental-Fast-base300M-step1500k) — **ESM-C 300M** | MIT |
 
@@ -116,6 +118,13 @@ that ships with the weights. **Passing one variant another's tower reads corr
 0.026 against native** — take the pairing from
 `model_registry.ESMFOLD2_VARIANTS[name]['esmc']`. Given an MSA instead they fold
 from that: 5CAJ reads 17.5 Å from a single sequence and 1.24 Å at MSA depth 256.
+
+`esmfold2_1` and `esmfold2_1_fast` are biohub's 2.1 releases (2026-12-03): the
+2.0 models with a retrained confidence head, which no longer over-reports pLDDT
+on disordered regions. Every other weight is the 2.0 release's, so at the same
+seed and step count a fold's coordinates are the 2.0 model's; only pLDDT, PAE
+and pTM move. 2.1's default step count is 68 (46 sampler steps once the levels
+above sigma 256 are clipped) against 2.0's 14, and each model keeps its own.
 Supplying neither is the one broken configuration.
 
 ### BioEmu2 — its own trunk and denoiser
@@ -273,6 +282,8 @@ scheme (before 2026-09-18) still load. `fp16` is the same idea at half precision
 | `opendde` | 2.47 GB | 0.94 GB | 0.54 GB |
 | `esmfold2` | 0.87 GB | 0.43 GB | 0.23 GB |
 | `esmfold2_fast` | 0.70 GB | 0.35 GB | 0.18 GB |
+| `esmfold2_1` | 0.87 GB | 0.43 GB | 0.23 GB |
+| `esmfold2_1_fast` | 0.70 GB | 0.35 GB | 0.18 GB |
 | `esmfold2_lm600m` | 0.66 GB | 0.33 GB | 0.17 GB |
 | `esmfold2_lm300m` | 0.66 GB | 0.33 GB | 0.17 GB |
 | `bioemu2` | 1.90 GB | 0.95 GB | 0.49 GB |
