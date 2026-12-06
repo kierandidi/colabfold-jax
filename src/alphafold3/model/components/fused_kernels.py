@@ -337,6 +337,7 @@ def install(enable: bool = True) -> bool:
     from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
     diffusion_transformer.TOKEN_ATTENTION = None
     unrolled_stack.HOIST = False
+    unrolled_stack.reset()
     if not enable or not installed():
         _install_pairformer(False)
         if _REAL is not None:

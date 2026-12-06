@@ -24,6 +24,49 @@ import jax.numpy as jnp
 
 HOIST = False
 
+# what a hoisted array was made from: id(child) -> (child, parent, op), op ('index', layer) or ('cast', dtype). Lets a
+# block find the whole stack its own weight is a layer of (`root`), to compute something for every block at once
+_PARENTS = {}
+# per-trace results shared between the blocks of a stack: key -> (objects the key's ids belong to, value)
+_SHARED = {}
+
+
+def reset():
+  _PARENTS.clear()
+  _SHARED.clear()
+
+
+def note(child, parent, op):
+  if HOIST and child is not parent:
+    _PARENTS[id(child)] = (child, parent, op)
+  return child
+
+
+def root(w):
+  """(the stacked array `w` is a layer of, its index there, the dtype it was cast to or None); None when unknown."""
+  index, dtype = [], None
+  while True:
+    entry = _PARENTS.get(id(w))
+    if entry is None or entry[0] is not w:
+      break
+    _, w, op = entry
+    if op[0] == 'index':
+      index.append(op[1])
+    else:
+      dtype = dtype or op[1]
+  return (w, tuple(reversed(index)), dtype) if index else None
+
+
+def shared(key_objects, extra, make):
+  """make(), once for the same `key_objects` (compared by identity) and `extra` (hashable)."""
+  key = tuple(id(o) for o in key_objects) + (extra,)
+  entry = _SHARED.get(key)
+  if entry is not None and all(a is b for a, b in zip(entry[0], key_objects)):
+    return entry[1]
+  value = make()
+  _SHARED[key] = (tuple(key_objects), value)
+  return value
+
 
 def _outer_trace(arrays):
   """The trace `arrays` belong to when it is not the one being traced now, else None."""
@@ -85,7 +128,7 @@ def _unrolled_call(self, x, *args_ys, reverse=False):
   rngs = hk_layer_stack._get_rng_stack(count)  # pylint: disable=protected-access
   zs = []
   for layer in range(count):
-    take = lambda w, layer=layer: outside(lambda w: w[layer], w)
+    take = lambda w, layer=layer: note(outside(lambda w: w[layer], w), w, ('index', layer))
     (x, z), _ = apply_fn(jax.tree.map(take, params), state, None if rngs is None else rngs[layer], x,
                          *jax.tree.map(take, args_ys))
     zs.append(z)

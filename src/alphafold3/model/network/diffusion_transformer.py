@@ -43,6 +43,53 @@ import tokamax
 TOKEN_ATTENTION = None
 
 
+def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None):
+  """This block's Linear(x) - of x times a LayerNorm's `scale` - made for every block of its stack at once.
+
+  The conditioning a block projects is the same in all of them, so under unrolled_stack.HOIST the first block to ask
+  computes [blocks..., rows, num_out] in one product (the LayerNorm's per-block scale folded into the weights once a
+  fold) and each block takes its slice: a token transformer's 144 small products a sampling step become 6. Creates
+  the parameters under the names `hm.Linear(name=module_name)` would. None, before any parameter is touched, when
+  this is not the case it is for (the caller then does it the plain way).
+  """
+  if not unrolled_stack.HOIST or x.ndim < 2 or hk.running_init():
+    return None
+  x_in = x
+  lead, x = x.shape[:-1], x.reshape(-1, x.shape[-1])
+  dtype, cs = x.dtype, x.shape[-1]
+  with hk.name_scope(module_name):
+    w = hk.get_parameter('weights', (cs, num_out), dtype, hk.initializers.Constant(0.0))
+    b = (hk.get_parameter('bias', (num_out,), dtype, hk.initializers.Constant(bias_init))
+         if use_bias else None)
+  found = [unrolled_stack.root(p) for p in (w, b, scale) if p is not None]
+  if any(f is None for f in found) or len({f[1] for f in found}) != 1:
+    # not a layer of an unrolled stack: this block's own product, from the parameters already fetched
+    y = jnp.einsum('nk,kc->nc', x if scale is None else (x.astype(jnp.float32) * scale).astype(dtype), w)
+    return (y if b is None else y + b).reshape(lead + (num_out,))
+  index = found[0][1]
+  roots = [f[0] for f in found]
+
+  def weights():
+    def fold(w_all, *rest):
+      rest = list(rest)
+      b_all = rest.pop(0) if use_bias else None
+      if scale is not None:
+        w_all = rest.pop(0).astype(jnp.float32)[..., :, None] * w_all.astype(jnp.float32)
+      return w_all.astype(dtype), None if b_all is None else b_all.astype(dtype)
+    return unrolled_stack.outside(fold, *roots)
+  w_all, b_all = unrolled_stack.shared(roots, ('weights', str(dtype)), weights)
+
+  def project():
+    # (where x was made: an atom transformer's conditioning does not depend on the sampling step, so its projections
+    #  are then made once a fold; a token transformer's does, and they are made here, once a step)
+    def product(x):
+      y = jnp.einsum('nk,...kc->...nc', x.reshape(-1, cs), w_all)
+      return y if b_all is None else y + b_all[..., None, :]
+    return unrolled_stack.outside(product, x_in)
+  # (keyed on the caller's array: the reshape above makes a new one at every call)
+  return unrolled_stack.shared((x_in, w_all), 'project', project)[index].reshape(lead + (num_out,))
+
+
 def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
   """Adaptive LayerNorm."""
   # Adopted from Scalable Diffusion Models with Transformers
@@ -85,6 +132,17 @@ def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
       )(x)
     if esm:
       single_cond = jax.nn.silu(single_cond)
+    if (not (chai or esm) and unrolled_stack.HOIST and single_cond.ndim >= 2
+        and not hk.running_init()):
+      # every block's conditioning at once (see _stack_linear): the conditioning's normalisation is shared, and each
+      # block's LayerNorm scale is folded into its two projections
+      cond_hat = unrolled_stack.shared(
+          (single_cond,), 'normalized', lambda: unrolled_stack.outside(_normalized, single_cond))
+      with hk.name_scope(f'{name}single_cond_layer_norm'):
+        ln_scale = hk.get_parameter('scale', (single_cond.shape[-1],), jnp.float32, init=jnp.ones)
+      single_scale = _stack_linear(cond_hat, f'{name}single_cond_scale', x.shape[-1], True, scale=ln_scale)
+      single_bias = _stack_linear(cond_hat, f'{name}single_cond_bias', x.shape[-1], False, scale=ln_scale)
+      return jax.nn.sigmoid(single_scale) * x + single_bias
     if not (chai or esm):
       single_cond = hm.LayerNorm(
           name=f'{name}single_cond_layer_norm',
@@ -152,13 +210,15 @@ def adaptive_zero_init(
   else:
     output = hm.Linear(num_channels, name=f'{name}transition2')(x)
     # Init to a small gain, sigmoid(-2) ~ 0.1
-    cond = hm.Linear(
-        output.shape[-1],
-        initializer='zeros',
-        use_bias=True,
-        bias_init=-2.0,
-        name=f'{name}adaptive_zero_cond',
-    )(single_cond)
+    cond = _stack_linear(single_cond, f'{name}adaptive_zero_cond', output.shape[-1], True, bias_init=-2.0)
+    if cond is None:
+      cond = hm.Linear(
+          output.shape[-1],
+          initializer='zeros',
+          use_bias=True,
+          bias_init=-2.0,
+          name=f'{name}adaptive_zero_cond',
+      )(single_cond)
     output = jax.nn.sigmoid(cond) * output
   return output
 

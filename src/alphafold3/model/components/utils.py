@@ -62,8 +62,9 @@ def bfloat16_getter(next_getter, value, context):
       # (where the value was made, when that is outside what is being traced: inside a sampling loop the cast of a
       #  float32 checkpoint's weight is otherwise repeated at every step - see components/unrolled_stack.py)
       from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
-      value = unrolled_stack.outside(
-          lambda v: v.astype(context.original_dtype), value)
+      value = unrolled_stack.note(unrolled_stack.outside(
+          lambda v: v.astype(context.original_dtype), value), value,
+                                  ('cast', context.original_dtype))
   return next_getter(value)
 
 
