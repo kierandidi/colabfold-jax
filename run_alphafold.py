@@ -457,6 +457,18 @@ _GLU_KERNEL = flags.DEFINE_enum(
         ' Pallas GLU is 1.20x at every size measured.'
     ),
 )
+_FUSED_KERNELS = flags.DEFINE_bool(
+    'fused_kernels',
+    False,
+    "Run the pairformer, every other attention and gated linear unit, and"
+    " half-precision LayerNorm on Milot Mirdita's colabfold-kernels (Pallas,"
+    ' >= 0.11): packed triangle attention between LayerNorm-fused projections,'
+    ' the LayerNorm-fused triangle multiplication and the fused transition,'
+    ' as ColabFold runs these models with --use-fast-kernels. Pallas only:'
+    ' nothing from colabfold-cuda-kernels. What a kernel declines for a shape'
+    ' goes to --flash_attention_implementation / --glu_kernel as before. See'
+    ' alphafold3/model/components/fused_kernels.py.',
+)
 _NUM_SAMPLING_STEPS = flags.DEFINE_integer(
     'num_sampling_steps',
     None,
@@ -882,6 +894,14 @@ class ModelRunner:
 
     @hk.transform
     def forward_fn(batch, num_trunk_passes=None):
+      if _FUSED_KERNELS.value:
+        # (the LayerNorm kernel needs the parameters fetched inside the
+        #  module's own name scope: a haiku interceptor)
+        from alphafold3.model.components import fused_kernels  # pylint: disable=g-import-not-at-top
+        with hk.intercept_methods(fused_kernels.layer_norm_interceptor):
+          return model.Model(self._model_config)(
+              batch, use_dropout=self._use_dropout,
+              num_trunk_passes_override=num_trunk_passes)
       return model.Model(self._model_config)(
           batch, use_dropout=self._use_dropout,
           num_trunk_passes_override=num_trunk_passes)
@@ -1987,6 +2007,14 @@ def main(_):
           model_name, model_dir, download=_DOWNLOAD_WEIGHTS.value,
           precision=_WEIGHTS_PRECISION.value)
 
+      if _FUSED_KERNELS.value:
+        from alphafold3.model.components import fused_kernels  # pylint: disable=g-import-not-at-top
+        if not fused_kernels.install():
+          raise app.UsageError(
+              '--fused_kernels needs colabfold-kernels >= 0.11 '
+              '(pip install colabfold-kernels) and a GPU it has kernels for.')
+        print('--fused_kernels: the pairformer, attention, GLU and LayerNorm '
+              'run on colabfold-kernels (Pallas)')
       print('Building model from scratch...')
       model_runner = ModelRunner(
           config=make_model_config(

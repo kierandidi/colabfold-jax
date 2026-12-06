@@ -59,7 +59,11 @@ def bfloat16_getter(next_getter, value, context):
   """Ensures that a half-precision parameter is provided by casting if necessary."""
   if context.original_dtype in (jnp.bfloat16, jnp.float16):
     if value.dtype != context.original_dtype:
-      value = value.astype(context.original_dtype)
+      # (where the value was made, when that is outside what is being traced: inside a sampling loop the cast of a
+      #  float32 checkpoint's weight is otherwise repeated at every step - see components/unrolled_stack.py)
+      from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
+      value = unrolled_stack.outside(
+          lambda v: v.astype(context.original_dtype), value)
   return next_getter(value)
 
 

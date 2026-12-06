@@ -26,12 +26,21 @@ from alphafold3.common import base_config
 from alphafold3.model import model_config
 from alphafold3.model.atom_layout import atom_layout
 from alphafold3.model.components import haiku_modules as hm
+from alphafold3.model.components import unrolled_stack
 from alphafold3.model.components import utils
 import haiku as hk
 import jax
 from jax import numpy as jnp
 import numpy as np
 import tokamax
+
+
+# TOKEN_ATTENTION(dtype, key_dim, value_dim) -> f(q, k, v, mask, pair_logits, scale) -> weighted average, or None.
+# Set by components/fused_kernels.py (--fused_kernels): the token transformer's attention as one flash kernel in the
+# activation's own half precision, where the code below makes float32 logits, a softmax and two einsums of it. q, k
+# and v are (num_tokens, num_head, dim), mask (num_tokens,) and pair_logits (num_head, num_tokens, num_tokens); the
+# kernel may return None for a shape it does not take.
+TOKEN_ATTENTION = None
 
 
 def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
@@ -367,20 +376,29 @@ def self_attention(
     # mask and `bias` already carries one. `rope` is None for every other model.
     q, k = _rope_qk(q, k, rope, rope, global_config)
 
-  # In some situations the gradient norms can blow up without running this
-  # einsum in float32.
-  q = q.astype(jnp.float32)
-  k = k.astype(jnp.float32)
-  bias = bias.astype(jnp.float32)
-  logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
-  if pair_logits is not None:
-    logits += pair_logits  # (num_heads, seq_len, seq_len)
-  weights = jax.nn.softmax(logits, axis=-1)
-  weights = jnp.asarray(weights, dtype=x.dtype)
-
   v_shape = (num_head, value_dim)
-  v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
-  weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
+  weighted_avg = None
+  if (TOKEN_ATTENTION is not None and x.ndim == 2
+      and x.dtype in (jnp.bfloat16, jnp.float16)):
+    kernel = TOKEN_ATTENTION(x.dtype, key_dim, value_dim)
+    if kernel is not None:
+      v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
+      weighted_avg = kernel(q, k, v, mask, pair_logits, key_dim ** (-0.5))
+  if weighted_avg is None:
+    # In some situations the gradient norms can blow up without running this
+    # einsum in float32.
+    q = q.astype(jnp.float32)
+    k = k.astype(jnp.float32)
+    bias = bias.astype(jnp.float32)
+    logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
+    if pair_logits is not None:
+      logits += pair_logits  # (num_heads, seq_len, seq_len)
+    weights = jax.nn.softmax(logits, axis=-1)
+    weights = jnp.asarray(weights, dtype=x.dtype)
+
+    v_shape = (num_head, value_dim)
+    v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
+    weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
   weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
 
   # chai-1's diffusion transformers have no gating_query at all -- their only
@@ -415,6 +433,8 @@ def _stack(num_layer, fn, remat, **kwargs):
   -- so this does not move any parameter path. That is what makes it safe to
   turn on for weights that were converted before it existed.
   """
+  if unrolled_stack.HOIST:   # (inference: no gradient to checkpoint)
+    return unrolled_stack.stack(num_layer, **kwargs)(fn)
   if remat:
     fn = hk.remat(fn)
   return hk.experimental.layer_stack(num_layer, **kwargs)(fn)
@@ -475,16 +495,16 @@ class Transformer(hk.Module):
       # over the [N, N, c_z] conditioning per block into one. It is worth doing
       # because this whole function runs once per diffusion step -- at 825 tokens
       # and 200 steps the old form spent 7.0 s of a 39.7 s forward here.
-      pair_hat = _normalized(pair_cond)
+      pair_hat = unrolled_stack.outside(_normalized, pair_cond)
       # chai's pair_layer_norm is affine on BOTH scale and offset
       create_offset = model_config.affine_norm(self.global_config.model,
                                                'pair_input_layer_norm')
 
       def block(act):  # pylint: disable=function-redefined
-        block_pair_logits = _pair_logits_from_normalized(
-            pair_hat, self.config.attention.num_head, pair_cond.dtype,
-            create_offset)
-        block_pair_logits = jnp.transpose(block_pair_logits, [2, 0, 1])
+        block_pair_logits = unrolled_stack.outside(
+            lambda pair_hat: jnp.transpose(_pair_logits_from_normalized(
+                pair_hat, self.config.attention.num_head, pair_cond.dtype,
+                create_offset), [2, 0, 1]), pair_hat)
         if extra_pair_bias is not None:
           block_pair_logits = block_pair_logits + extra_pair_bias[None].astype(
               block_pair_logits.dtype)
@@ -555,21 +575,21 @@ class Transformer(hk.Module):
     if pair_cond is None:
       pair_act = None
     else:
-      pair_act = hm.LayerNorm(
+      pair_act = unrolled_stack.outside(hm.LayerNorm(
           name='pair_input_layer_norm',
           use_fast_variance=False,
           create_offset=False,
-      )(pair_cond)
+      ), pair_cond)
 
     def super_block(act):
       if pair_act is None:
         pair_logits = None
       else:
-        pair_logits = hm.Linear(
-            (self.config.super_block_size, self.config.attention.num_head),
-            name='pair_logits_projection',
-        )(pair_act)
-        pair_logits = jnp.transpose(pair_logits, [2, 3, 0, 1])
+        pair_logits = unrolled_stack.outside(
+            lambda pair_act: jnp.transpose(hm.Linear(
+                (self.config.super_block_size, self.config.attention.num_head),
+                name='pair_logits_projection',
+            )(pair_act), [2, 3, 0, 1]), pair_act)
       return _stack(self.config.super_block_size, block,
                     self.config.block_remat,
                     with_per_layer_inputs=True)(act, pair_logits)
@@ -862,27 +882,30 @@ class CrossAttTransformer(hk.Module):
               queries_single_cond, name=self.name,
               mask=_trans_mask(self.global_config, queries_mask))
         return queries_act
-      return hk.experimental.layer_stack(self.config.num_blocks)(od_block)(queries_act)
+      return unrolled_stack.stack(self.config.num_blocks)(od_block)(queries_act)
 
     # Precompute pair logits for performance.
     # chai shares this LayerNorm across the stack too (one
     # blocked_pairs2blocked_bias.0, with a per-block slice in .1), so it takes
     # this path -- but its LayerNorm is affine on both scale and offset.
-    pair_act = hm.LayerNorm(
-        name='pair_input_layer_norm',
-        use_fast_variance=False,
-        create_offset=model_config.affine_norm(self.global_config.model,
-                                               'pair_input_layer_norm'),
-    )(pair_cond)
-    # (num_subsets, num_queries, num_keys, num_blocks, num_heads)
-    pair_logits = hm.Linear(
-        (self.config.num_blocks, self.config.attention.num_head),
-        name='pair_logits_projection',
-    )(pair_act)
-    # (num_block, num_subsets, num_heads, num_queries, num_keys)
-    pair_logits = jnp.transpose(pair_logits, [3, 0, 4, 1, 2])
+    # (the pair conditioning is the same at every sampling step: unrolled_stack.outside makes its logits once)
+    def logits(pair_cond):
+      pair_act = hm.LayerNorm(
+          name='pair_input_layer_norm',
+          use_fast_variance=False,
+          create_offset=model_config.affine_norm(self.global_config.model,
+                                                 'pair_input_layer_norm'),
+      )(pair_cond)
+      # (num_subsets, num_queries, num_keys, num_blocks, num_heads)
+      pair_logits = hm.Linear(
+          (self.config.num_blocks, self.config.attention.num_head),
+          name='pair_logits_projection',
+      )(pair_act)
+      # (num_block, num_subsets, num_heads, num_queries, num_keys)
+      return jnp.transpose(pair_logits, [3, 0, 4, 1, 2])
+    pair_logits = unrolled_stack.outside(logits, pair_cond)
 
-    stacked, _ = hk.experimental.layer_stack(
+    stacked, _ = unrolled_stack.stack(
         self.config.num_blocks, with_per_layer_inputs=True
     )(block)(queries_act, pair_logits)
     return stacked
