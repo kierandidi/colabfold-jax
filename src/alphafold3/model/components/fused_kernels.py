@@ -27,6 +27,8 @@ import types
 import numpy as np
 
 _REAL = None     # the real tokamax, for what the kernels decline
+# LayerNorm goes to the fused kernel from this many elements (a 128-token pair of 128 channels is 2 M)
+MIN_LAYER_NORM_SIZE = 1 << 21
 # the modules that call tokamax.dot_product_attention / gated_linear_unit
 _CALLERS = ('alphafold3.model.network.modules', 'alphafold3.model.components.attention',
             'alphafold3.model.network.diffusion_transformer')
@@ -281,6 +283,10 @@ def _fused(module, x):
     from colabfold_kernels import dispatch as _dispatch, fused_ops
 
     half = x.dtype in (jnp.bfloat16, jnp.float16)
+    # (a small activation - a diffusion transformer's tokens or atoms - stays with XLA, which fuses the normalisation
+    #  into what reads it: as a kernel of its own it is one more launch a block, 74 a sampling step for OpenBind-0)
+    if x.size < MIN_LAYER_NORM_SIZE:
+        return None
     if half and not getattr(module, "upcast", False):
         return None  # the kernel always normalises in float32
     if module.param_axis not in (None, (-1,), [-1]):
