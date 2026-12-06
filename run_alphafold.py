@@ -1005,12 +1005,18 @@ class ModelRunner:
       self, featurised_example: features.BatchDict, rng_key: jnp.ndarray
   ) -> model.ModelResult:
     """Computes a forward pass of the model on a featurised example."""
-    featurised_example = jax.device_put(
-        jax.tree_util.tree_map(
-            jnp.asarray, utils.remove_invalidly_typed_feats(featurised_example)
-        ),
-        self._device,
-    )
+    featurised_example = utils.remove_invalidly_typed_feats(featurised_example)
+    if self._device is None or self._device == jax.devices()[0]:
+      # Host arrays straight into the jitted call, which puts them on its own
+      # (the default) device. Put there leaf by leaf first, each of a batch's
+      # ~60 arrays stalled ~16 ms on the fold after a big one - measured on a
+      # GH200: 0.35 s of a 1.9 s OpenBind-0 fold at 512 tokens, for 27 MB.
+      featurised_example = dict(featurised_example)
+    else:
+      featurised_example = jax.device_put(
+          jax.tree_util.tree_map(jnp.asarray, featurised_example),
+          self._device,
+      )
 
     # ONCE PER PROCESS, and say why if it fails. On a failure this left
     # _autotune_result None, so every later inference tried again -- once per
