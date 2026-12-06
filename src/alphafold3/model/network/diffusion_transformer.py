@@ -35,6 +35,10 @@ import numpy as np
 import tokamax
 
 
+# ROW_GEMM: colabfold_kernels.row_gemm (the module), or None. Set by components/fused_kernels.py: a token transformer
+# block of the plain kind then runs as five kernels (_kernel_block below) where it launched a few dozen.
+ROW_GEMM = None
+
 # TOKEN_ATTENTION(dtype, key_dim, value_dim) -> f(q, k, v, mask, pair_logits, scale) -> weighted average, or None.
 # Set by components/fused_kernels.py (--fused_kernels): the token transformer's attention as one flash kernel in the
 # activation's own half precision, where the code below makes float32 logits, a softmax and two einsums of it. q, k
@@ -43,7 +47,7 @@ import tokamax
 TOKEN_ATTENTION = None
 
 
-def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None):
+def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None, sigmoid=False):
   """This block's Linear(x) - of x times a LayerNorm's `scale` - made for every block of its stack at once.
 
   The conditioning a block projects is the same in all of them, so under unrolled_stack.HOIST the first block to ask
@@ -65,7 +69,8 @@ def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None):
   if any(f is None for f in found) or len({f[1] for f in found}) != 1:
     # not a layer of an unrolled stack: this block's own product, from the parameters already fetched
     y = jnp.einsum('nk,kc->nc', x if scale is None else (x.astype(jnp.float32) * scale).astype(dtype), w)
-    return (y if b is None else y + b).reshape(lead + (num_out,))
+    y = y if b is None else y + b
+    return (jax.nn.sigmoid(y) if sigmoid else y).reshape(lead + (num_out,))
   index = found[0][1]
   roots = [f[0] for f in found]
 
@@ -84,10 +89,87 @@ def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None):
     #  are then made once a fold; a token transformer's does, and they are made here, once a step)
     def product(x):
       y = jnp.einsum('nk,...kc->...nc', x.reshape(-1, cs), w_all)
-      return y if b_all is None else y + b_all[..., None, :]
+      y = y if b_all is None else y + b_all[..., None, :]
+      return jax.nn.sigmoid(y) if sigmoid else y
     return unrolled_stack.outside(product, x_in)
   # (keyed on the caller's array: the reshape above makes a new one at every call)
-  return unrolled_stack.shared((x_in, w_all), 'project', project)[index].reshape(lead + (num_out,))
+  return unrolled_stack.shared((x_in, w_all), ('project', sigmoid), project)[index].reshape(lead + (num_out,))
+
+
+def _kernel_block(act, mask, pair_logits, single_cond, config, num_intermediate_factor, global_config, name):
+  """One token-transformer block (attention, then transition, each added to act) as five kernels, or None.
+
+  For the plain block only - AdaLN, gated attention with a projected output, a swish-GLU transition, AdaLN-zero on
+  both, the two in sequence: not chai-1's or RoseTTAFold3's (parallel, their own norms and gates), not Boltz-2's
+  transition (an extra a-to-b product), no rotary positions. The conditioning's projections come from _stack_linear
+  (every block's at once); what is left of a block is:
+
+    q, k, v and the attention gate   one tiled GEMM of AdaLN(act), the AdaLN applied to each tile it reads
+    the attention                    TOKEN_ATTENTION's flash kernel
+    act += zero-gate * (gated values @ out)       one tiled GEMM, the gates and the residual in its epilogue
+    the GLU's hidden activation      one tiled GEMM of AdaLN(act), swish(a) * b in its epilogue
+    act += zero-gate * (hidden @ out)             one tiled GEMM, likewise
+
+  The parameters are created under the names self_attention and transition_block create them.
+  """
+  rg = ROW_GEMM
+  model = global_config.model
+  num_head = config.num_head
+  if (rg is None or TOKEN_ATTENTION is None or not unrolled_stack.HOIST or hk.running_init() or act.ndim != 2
+      or single_cond is None or act.dtype != jnp.bfloat16 or pair_logits is None
+      or model in ('chai1', 'rosettafold3', 'boltz2') or model in model_config.SEQ_INDEX_ROPE
+      or model in model_config.SWA_ROPE_ATOM_ATTENTION
+      or config.key_dim is not None or config.value_dim is not None):
+    return None
+  n, c = act.shape
+  hidden = num_intermediate_factor * c
+  if not (c % num_head == 0 and rg.supported(c, 4 * c, 4, 'split') and rg.supported(c, 2 * hidden, 1, 'glu')
+          and rg.supported(c, c, 1, 'gres') and rg.supported(hidden, c, 1, 'gres')):
+    return None
+  attention = TOKEN_ATTENTION(act.dtype, c // num_head, c // num_head)
+  if attention is None:
+    return None
+  dtype, d = act.dtype, c // num_head
+
+  def weight(module, shape, bias=None):
+    with hk.name_scope(f'{name}{module}'):
+      w = hk.get_parameter('weights', shape, dtype, hk.initializers.Constant(0.0))
+      return w if bias is None else (w, hk.get_parameter('bias', bias, dtype, hk.initializers.Constant(0.0)))
+
+  def conditioning(prefix):
+    cond_hat = unrolled_stack.shared(
+        (single_cond,), 'normalized', lambda: unrolled_stack.outside(_normalized, single_cond))
+    with hk.name_scope(f'{name}{prefix}single_cond_layer_norm'):
+      ln_scale = hk.get_parameter('scale', (single_cond.shape[-1],), jnp.float32, init=jnp.ones)
+    gate = _stack_linear(cond_hat, f'{name}{prefix}single_cond_scale', c, True, scale=ln_scale, sigmoid=True)
+    bias = _stack_linear(cond_hat, f'{name}{prefix}single_cond_bias', c, False, scale=ln_scale)
+    zero = _stack_linear(single_cond, f'{name}{prefix}adaptive_zero_cond', c, True, bias_init=-2.0, sigmoid=True)
+    return gate, bias, zero
+
+  # attention
+  gate, bias, zero = conditioning('')
+  wq, bq = weight('q_projection', (c, num_head, d), (num_head, d))
+  wk, wv = weight('k_projection', (c, num_head, d)), weight('v_projection', (c, num_head, d))
+  wg = weight('gating_query', (c, c))
+  wo = weight('transition2', (c, c))
+  w_qkvg = unrolled_stack.outside(
+      lambda *ws: jnp.concatenate([w.reshape(c, c) for w in ws], axis=1), wq, wk, wv, wg)
+  b_qkvg = unrolled_stack.outside(
+      lambda b: jnp.concatenate([b.reshape(c).astype(jnp.float32), jnp.zeros((3 * c,), jnp.float32)]), bq)
+  q, k, v, value_gate = rg.row_gemm(act, w_qkvg, prep='adaln', g=gate, b=bias, epi='split', bias=b_qkvg, n_out=4,
+                                    gate_last=True, name='adaln_qkvg')
+  shape = (n, num_head, d)
+  values = attention(q.reshape(shape), k.reshape(shape), v.reshape(shape), mask, pair_logits, d ** (-0.5))
+  act = rg.row_gemm(values.reshape(n, c), wo, prep='gate', g=value_gate, epi='gres', z=zero, res=act,
+                    name='attention_out')
+  # transition
+  gate, bias, zero = conditioning('ffw_')
+  w1 = weight('ffw_transition1', (c, 2 * hidden))
+  w2 = weight('ffw_transition2', (hidden, c))
+  if model in model_config.MASK_TRANSITIONS:
+    zero = zero * mask[:, None].astype(zero.dtype)
+  h = rg.row_gemm(act, w1, prep='adaln', g=gate, b=bias, epi='glu', name='transition_up')
+  return rg.row_gemm(h, w2, prep='none', epi='gres', z=zero, res=act, name='transition_down')
 
 
 def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
@@ -568,6 +650,11 @@ class Transformer(hk.Module):
         if extra_pair_bias is not None:
           block_pair_logits = block_pair_logits + extra_pair_bias[None].astype(
               block_pair_logits.dtype)
+        fused = _kernel_block(
+            act, mask, block_pair_logits, single_cond, self.config.attention,
+            self.config.num_intermediate_factor, self.global_config, self.name)
+        if fused is not None:
+          return fused
         attn = self_attention(
             act, mask, block_pair_logits,
             self.config.attention, self.global_config, single_cond,
@@ -611,6 +698,11 @@ class Transformer(hk.Module):
                         act.shape[-2])
 
     def block(act, pair_logits):
+      fused = None if rope is not None else _kernel_block(
+          act, mask, pair_logits, single_cond, self.config.attention, self.config.num_intermediate_factor,
+          self.global_config, self.name)
+      if fused is not None:
+        return fused, None
       act += self_attention(
           act,
           mask,

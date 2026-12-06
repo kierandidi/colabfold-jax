@@ -27,6 +27,11 @@ import types
 import numpy as np
 
 _REAL = None     # the real tokamax, for what the kernels decline
+# A token-transformer block as five tiled Pallas kernels (diffusion_transformer._kernel_block, colabfold_kernels.row_gemm).
+# OFF: measured and slower than what XLA makes of the block once the weights are hoisted - a tiled Pallas GEMM of 512
+# rows is several times cuBLAS's, more than the launches it saves. OpenBind-0 on a GH200, warm: 512 tokens 1.48 s
+# without it and 1.54 with; 6MRR 0.43 / 0.54; 5CAJ with its alignment 0.97 / 1.04 (same structures, 0.04-0.2 A).
+TOKEN_BLOCK_KERNELS = False
 # LayerNorm goes to the fused kernel from this many elements (a 128-token pair of 128 channels is 2 M)
 MIN_LAYER_NORM_SIZE = 1 << 21
 # the modules that call tokamax.dot_product_attention / gated_linear_unit
@@ -342,6 +347,7 @@ def install(enable: bool = True) -> bool:
     from alphafold3.model.network import diffusion_transformer  # pylint: disable=g-import-not-at-top
     from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
     diffusion_transformer.TOKEN_ATTENTION = None
+    diffusion_transformer.ROW_GEMM = None
     unrolled_stack.HOIST = False
     unrolled_stack.reset()
     from alphafold3.af2.model import fused as af2_fused_off  # pylint: disable=g-import-not-at-top
@@ -360,6 +366,9 @@ def install(enable: bool = True) -> bool:
     for m in callers:
         m.tokamax = shim
     diffusion_transformer.TOKEN_ATTENTION = _token_attention
+    if TOKEN_BLOCK_KERNELS and importlib.util.find_spec('colabfold_kernels.row_gemm') is not None:
+        from colabfold_kernels import row_gemm  # pylint: disable=g-import-not-at-top
+        diffusion_transformer.ROW_GEMM = row_gemm
     # AlphaFold 2 (alphafold3/af2): its own modules take colabfold-kernels through af2/model/fused.py
     from colabfold_kernels import dispatch as _dispatch  # pylint: disable=g-import-not-at-top
     from alphafold3.af2.model import fused as af2_fused  # pylint: disable=g-import-not-at-top
