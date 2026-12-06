@@ -167,6 +167,21 @@ class AF2ModelRunner:
       full_opt.update(opt)
     if key is None:
       key = jax.random.PRNGKey(0)
+    from .model import fused  # pylint: disable=g-import-not-at-top
+    if (fused.KERNELS is not None and soft_seq is None and on_recycle is None
+        and model_params is not None):
+      # Plain prediction on the fused kernels: every pass in ONE compiled call, the parameters on the device once.
+      # The loop below is Python - built for a design loop to differentiate - so each pass builds its features with
+      # a few hundred small dispatches and comes back to the host: ~50 ms a pass, 0.2 s of a fold that at 68
+      # residues computes for 35 ms.
+      cache = self.__dict__.setdefault('_compiled_passes', {})
+      if 'apply' not in cache:
+        cache['apply'] = jax.jit(
+            lambda params, inputs, key, mp: self._runner.apply(params, inputs, key, model_params=mp))
+      mp_key = ('params', id(model_params))
+      if mp_key not in cache:
+        cache[mp_key] = (model_params, jax.device_put(model_params))
+      return cache['apply'](params, {**inputs, 'opt': full_opt}, key, cache[mp_key][1])
     return self._runner.apply(
         params, {**inputs, 'opt': full_opt}, key, model_params=model_params,
         on_recycle=on_recycle)

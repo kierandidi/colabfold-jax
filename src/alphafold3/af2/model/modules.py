@@ -1221,7 +1221,60 @@ class OuterProductMean(hk.Module):
     self.config = config
     self.num_output_channel = num_output_channel
 
-  def __call__(self, act, mask):
+  takes_residual = True
+
+  # up to this many MSA rows the fused path folds the output weights into the right side and contracts rows and
+  # channels in one product (ColabFold's AlphaFold: fewer operations below num_outer_channel rows)
+  REASSOCIATE_ROWS = 16
+  # the fused path's [rows, c * e, d] intermediate is kept near this many bytes by taking the left side in row blocks
+  BUDGET_BYTES = 512 * 1024 * 1024
+
+  @hk.transparent
+  def _kernel_call(self, act, mask, residual):
+    """The update on colabfold-kernels, as ColabFold's AlphaFold computes it: LayerNorm and both projections in one
+    kernel; for a few rows one product with the output weights folded in (and the bias, mask norm and residual in the
+    same kernel where there is one); otherwise two products that need no transpose of their intermediate."""
+    gc, c = self.global_config, self.config
+    ops, epsilon = fused.ops(), 1e-3
+    cm, co, cz = int(act.shape[-1]), c.num_outer_channel, self.num_output_channel
+    dtype = act.dtype
+    ln = fused.layer_norm_params('layer_norm_input', cm)
+    lp = fused.linear_params('left_projection', cm, co, dtype, 'linear')
+    rp = fused.linear_params('right_projection', cm, co, dtype, 'linear')
+    left_act, right_act = self._opm_proj(act, *ln, *lp, *rp, mask)
+    init_w = (hk.initializers.Constant(0.0) if gc.zero_init
+              else hk.initializers.VarianceScaling(scale=2., mode='fan_in'))
+    output_w = hk.get_parameter('output_w', shape=(co, co, cz), dtype=dtype, init=init_w)
+    output_b = hk.get_parameter('output_b', shape=(cz,), dtype=dtype, init=hk.initializers.Constant(0.0))
+    wide = {'preferred_element_type': jnp.float32} if dtype == jnp.float16 else {}
+    rows, n, _ = left_act.shape
+    maskf = mask.astype(jnp.float32)
+    norm = jnp.einsum('ab,ad->bd', maskf, maskf)
+    if rows <= self.REASSOCIATE_ROWS:
+      t = jnp.einsum('ade,cef->acdf', right_act, output_w, **wide).astype(dtype)
+      t = t.reshape(rows * co, n * cz)
+      lhs = jnp.transpose(left_act, [1, 0, 2]).reshape(n, -1)
+      kernel = ops.opm_update(fused.KERNELS, dtype, lhs.shape[1], cz)
+      if kernel is not None:
+        res = [] if residual is None else [residual]
+        return kernel(lhs, t.reshape(t.shape[0], n, -1), output_b, norm.astype(dtype), *res)
+      out = jnp.einsum('bk,kn->bn', lhs, t, **wide).reshape(n, n, -1) + output_b
+    else:
+      w_flat = output_w.reshape(-1, cz)
+      right_t = jnp.transpose(right_act, [0, 2, 1])            # [a, e, d], once
+
+      def chunk(left):
+        # [b, c, e, d] is the first product's own layout and the second, batched over b, reads it in place
+        x = jnp.einsum('abc,aed->bced', left, right_t, **wide)
+        x = x.reshape(x.shape[0], -1, x.shape[-1])
+        return jnp.einsum('bkd,bkf->bdf', x, jnp.broadcast_to(w_flat, (x.shape[0],) + w_flat.shape), **wide) + output_b
+      block = max(1, min(n, self.BUDGET_BYTES // max(1, co * co * n * 4)))
+      out = (chunk(left_act) if block >= n else
+             jnp.concatenate([chunk(left_act[:, start:start + block]) for start in range(0, n, block)], axis=0))
+    out = (out.astype(jnp.float32) / (epsilon + norm[..., None])).astype(dtype)
+    return out if residual is None else residual + out
+
+  def __call__(self, act, mask, residual=None):
       """Builds OuterProductMean module."""
       gc = self.global_config
       c = self.config
@@ -1234,6 +1287,11 @@ class OuterProductMean(hk.Module):
       else:
         msa_mask = mask[..., None]
         cov_mask = None
+
+      if fused.KERNELS is not None and cov_mask is None:
+        self._opm_proj = fused.ops().opm_projection(fused.KERNELS, act.dtype, int(act.shape[-1]), c.num_outer_channel)
+        if self._opm_proj is not None:
+          return self._kernel_call(act, msa_mask[..., 0], residual)
 
       act = common_modules.LayerNorm([-1], True, True, name='layer_norm_input')(act)
 
@@ -1303,7 +1361,7 @@ class OuterProductMean(hk.Module):
       norm = jnp.einsum('abc,adc->bdc', msa_mask, msa_mask)
       act /= epsilon + norm
 
-      return act
+      return act if residual is None else residual + act
 
 def dgram_from_positions(positions, num_bins, min_bin, max_bin):
   """Compute distogram from amino acid positions.
