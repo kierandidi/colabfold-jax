@@ -19,6 +19,7 @@ The structure generation code is in 'folding.py'.
 import functools
 from ..common import residue_constants
 from . import common_modules
+from . import fused
 from . import layer_stack
 from . import lddt
 from . import mapping
@@ -58,6 +59,11 @@ def dropout_wrapper(module,
     output_act = input_act
 
   gc = global_config
+  if fused.KERNELS is not None:
+    # inference on the fused kernels: no dropout, and a module that takes the residual adds it in its last kernel
+    if getattr(module, 'takes_residual', False):
+      return module(input_act, mask, residual=output_act, **kwargs)
+    return output_act + module(input_act, mask, **kwargs)
   residual = module(input_act, mask, **kwargs)
 
   if module.config.shared_dropout:
@@ -171,7 +177,9 @@ class Transition(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, act, mask):
+  takes_residual = True
+
+  def __call__(self, act, mask, residual=None):
     """Builds Transition module.
 
     Arguments:
@@ -185,6 +193,19 @@ class Transition(hk.Module):
 
     num_intermediate = int(nc * self.config.num_intermediate_factor)
     mask = jnp.expand_dims(mask, axis=-1)
+
+    kernel = (None if fused.KERNELS is None else
+              fused.ops().transition(fused.KERNELS, act.dtype, nc, num_intermediate))
+    if kernel is not None:
+      # one kernel: LayerNorm, both projections and the residual; the hidden activation stays on chip
+      ln = fused.layer_norm_params('input_layer_norm', nc)
+      t1 = fused.linear_params('transition1', nc, num_intermediate, act.dtype, 'relu')
+      t2 = fused.linear_params('transition2', num_intermediate, nc, act.dtype,
+                               utils.final_init(self.global_config))
+      if residual is act:
+        return kernel(act, *ln, *t1, *t2, mask.reshape(-1), add_input=True)
+      out = kernel(act, *ln, *t1, *t2, mask.reshape(-1))
+      return out if residual is None else residual + out
 
     act = common_modules.LayerNorm(
         axis=[-1],
@@ -211,7 +232,7 @@ class Transition(hk.Module):
         nonbatched_args=[],
         low_memory=self.global_config.subbatch_size is not None)
 
-    return act
+    return act if residual is None else residual + act
 
 
 def glorot_uniform():
@@ -229,6 +250,71 @@ class Attention(hk.Module):
     self.config = config
     self.global_config = global_config
     self.output_dim = output_dim
+
+  def packed_kernel(self, act):
+    """colabfold-kernels' packed-projection attention for self-attention on act, or None."""
+    if fused.KERNELS is None:
+      return None
+    num_head = self.config.num_head
+    key_dim = self.config.get('key_dim', int(act.shape[-1])) // num_head
+    value_dim = self.config.get('value_dim', int(act.shape[-1])) // num_head
+    return fused.ops().packed_attention(fused.KERNELS, act.dtype, key_dim, value_dim)
+
+  def ln_projection_kernel(self, act):
+    """The kernel that layer-norms act and projects q/k/v/gate and the pair bias, or None."""
+    key_dim = self.config.get('key_dim', int(act.shape[-1])) // self.config.num_head
+    return fused.ops().ln_projection(fused.KERNELS, act.dtype, int(act.shape[-1]),
+                                     self.config.num_head * key_dim)
+
+  def packed(self, act, mask, nonbatched_bias=None, column=False, query_ln=None, bias_w=None, residual=None):
+    """Self-attention over the rows of act [X, Y, a], or its columns when column, on colabfold-kernels.
+
+    One projection makes q/k/v/gate, which the attention kernel reads in place: no transposes. mask is [X, Y];
+    nonbatched_bias [h, S, S] for the attended axis S. query_ln (scale, offset) layer-norms the raw act inside the
+    projection, which also makes the bias from bias_w [a, h] when given. residual [X, Y, output_dim] is added to the
+    output in the output projection's kernel.
+    """
+    ops = fused.ops()
+    X, Y, a = act.shape
+    num_head = self.config.num_head
+    key_dim = self.config.get('key_dim', a) // num_head
+    value_dim = self.config.get('value_dim', a) // num_head
+    w = [hk.get_parameter(n, shape=(a, num_head, d), dtype=act.dtype, init=glorot_uniform())
+         for n, d in (('query_w', key_dim), ('key_w', key_dim), ('value_w', value_dim))]
+    gate_bias = None
+    if self.config.gating:
+      w.append(hk.get_parameter('gating_w', shape=(a, num_head, value_dim), dtype=act.dtype,
+                                init=hk.initializers.Constant(0.0)))
+      gate_bias = hk.get_parameter('gating_b', shape=(num_head, value_dim), dtype=act.dtype,
+                                   init=hk.initializers.Constant(1.0))
+    w = jnp.stack(w, axis=1)
+    if query_ln is None:
+      p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
+    else:
+      packed_w = jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim)
+      out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln, packed_w, bias_w,
+                                           f8_slots=(), f8_scales=None)
+      p, b = out[:2]
+      if bias_w is not None:
+        nonbatched_bias = b.reshape(-1, X, Y)
+        if column:
+          nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
+    p = p.reshape(X, Y, -1, num_head, key_dim)
+    kmask = (mask.T if column else mask) > 0
+    out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, sm_scale=key_dim**(-0.5), column=column)
+    o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
+    o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
+                                 dtype=act.dtype, init=o_init)
+    o_bias = hk.get_parameter('output_b', shape=(self.output_dim,), dtype=act.dtype,
+                              init=hk.initializers.Constant(0.0))
+    out = out.reshape(X * Y, -1)
+    o_weights = o_weights.reshape(-1, self.output_dim)
+    proj = ops.output_projection(fused.KERNELS, act.dtype, num_head * value_dim, self.output_dim)
+    if proj is not None:
+      res = [] if residual is None else [residual.reshape(X * Y, -1)]
+      return proj(out, o_weights, o_bias, *res).reshape(X, Y, self.output_dim)
+    out = (jnp.dot(out, o_weights) + o_bias).reshape(X, Y, self.output_dim)
+    return out if residual is None else residual + out
 
   def __call__(self, q_data, m_data, bias, nonbatched_bias=None):
     """Builds Attention module.
@@ -457,11 +543,14 @@ class MSARowAttentionWithPairBias(hk.Module):
     self.config = config
     self.global_config = global_config
 
+  takes_residual = True
+
   def __call__(self,
                msa_act,
                msa_mask,
                pair_act,
-               pair_mask):
+               pair_mask,
+               residual=None):
     """Builds MSARowAttentionWithPairBias module.
 
     Arguments:
@@ -477,6 +566,24 @@ class MSARowAttentionWithPairBias(hk.Module):
     assert len(msa_act.shape) == 3
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_row'
+
+    attn_mod = Attention(
+        c, self.global_config, msa_act.shape[-1])
+    if attn_mod.packed_kernel(msa_act) is not None and attn_mod.ln_projection_kernel(msa_act) is not None:
+      # colabfold-kernels: the query LayerNorm inside the kernel that projects q/k/v/gate; the pair's LayerNorm and
+      # its bias projection in one pass (the normed pair is never written); the residual in the output projection
+      n, cz = pair_act.shape[0], pair_act.shape[-1]
+      init_factor = 1. / jnp.sqrt(int(cz))
+      weights = hk.get_parameter(
+          'feat_2d_weights', shape=(cz, c.num_head), dtype=msa_act.dtype,
+          init=hk.initializers.RandomNormal(stddev=init_factor))
+      feat_2d = fused.ops().ln_projection(fused.KERNELS, pair_act.dtype, cz)
+      if feat_2d is not None:
+        ln = fused.layer_norm_params('feat_2d_norm', cz)
+        nonbatched_bias = feat_2d(pair_act.reshape(-1, cz), *ln, None, weights)[1].reshape(-1, n, n)
+        nonbatched_bias = nonbatched_bias + (1e9 * (pair_mask - 1.0)).astype(nonbatched_bias.dtype)
+        return attn_mod.packed(msa_act, msa_mask, nonbatched_bias,
+                               query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual)
 
     bias = (1e9 * (msa_mask - 1.))[:, None, None, :]
     assert len(bias.shape) == 4
@@ -501,8 +608,6 @@ class MSARowAttentionWithPairBias(hk.Module):
     nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
     nonbatched_bias = nonbatched_bias + (1e9 * (pair_mask - 1.0))
     
-    attn_mod = Attention(
-        c, self.global_config, msa_act.shape[-1])
     msa_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
@@ -510,7 +615,7 @@ class MSARowAttentionWithPairBias(hk.Module):
         nonbatched_args=[nonbatched_bias],
         low_memory=self.global_config.subbatch_size is not None)
 
-    return msa_act
+    return msa_act if residual is None else residual + msa_act
 
 
 class MSAColumnAttention(hk.Module):
@@ -524,9 +629,12 @@ class MSAColumnAttention(hk.Module):
     self.config = config
     self.global_config = global_config
 
+  takes_residual = True
+
   def __call__(self,
                msa_act,
-               msa_mask):
+               msa_mask,
+               residual=None):
     """Builds MSAColumnAttention module.
 
     Arguments:
@@ -542,6 +650,13 @@ class MSAColumnAttention(hk.Module):
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_column'
 
+    attn_mod = Attention(
+        c, self.global_config, msa_act.shape[-1])
+    if attn_mod.packed_kernel(msa_act) is not None and attn_mod.ln_projection_kernel(msa_act) is not None:
+      # colabfold-kernels attend down the columns in place: no transposed copies
+      return attn_mod.packed(msa_act, msa_mask, column=True,
+                             query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual)
+
     msa_act = jnp.swapaxes(msa_act, -2, -3)
     msa_mask = jnp.swapaxes(msa_mask, -1, -2)
 
@@ -552,8 +667,6 @@ class MSAColumnAttention(hk.Module):
         axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
             msa_act)
 
-    attn_mod = Attention(
-        c, self.global_config, msa_act.shape[-1])
     msa_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
@@ -563,7 +676,7 @@ class MSAColumnAttention(hk.Module):
 
     msa_act = jnp.swapaxes(msa_act, -2, -3)
 
-    return msa_act
+    return msa_act if residual is None else residual + msa_act
 
 
 class MSAColumnGlobalAttention(hk.Module):
@@ -634,7 +747,9 @@ class TriangleAttention(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, pair_act, pair_mask):
+  takes_residual = True
+
+  def __call__(self, pair_act, pair_mask, residual=None):
     """Builds TriangleAttention module.
 
     Arguments:
@@ -649,6 +764,21 @@ class TriangleAttention(hk.Module):
     assert len(pair_act.shape) == 3
     assert len(pair_mask.shape) == 2
     assert c.orientation in ['per_row', 'per_column']
+
+    attn_mod = Attention(
+        c, self.global_config, pair_act.shape[-1])
+    if attn_mod.packed_kernel(pair_act) is not None and attn_mod.ln_projection_kernel(pair_act) is not None:
+      # colabfold-kernels: the query LayerNorm inside the kernel that projects q/k/v/gate and the bias, the attention
+      # along either axis in place, the residual in the output projection. Every row shares one key mask
+      column = c.orientation == 'per_column'
+      init_factor = 1. / jnp.sqrt(int(pair_act.shape[-1]))
+      weights = hk.get_parameter(
+          'feat_2d_weights', shape=(pair_act.shape[-1], c.num_head), dtype=pair_act.dtype,
+          init=hk.initializers.RandomNormal(stddev=init_factor))
+      km = jnp.broadcast_to(pair_mask.max(axis=1 if column else 0, keepdims=True), pair_mask.shape)
+      return attn_mod.packed(pair_act, km, column=column,
+                             query_ln=fused.layer_norm_params('query_norm', pair_act.shape[-1]),
+                             bias_w=weights, residual=residual)
 
     if c.orientation == 'per_column':
       pair_act = jnp.swapaxes(pair_act, -2, -3)
@@ -669,8 +799,6 @@ class TriangleAttention(hk.Module):
         init=hk.initializers.RandomNormal(stddev=init_factor))
     nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
 
-    attn_mod = Attention(
-        c, self.global_config, pair_act.shape[-1])
     pair_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
@@ -681,7 +809,7 @@ class TriangleAttention(hk.Module):
     if c.orientation == 'per_column':
       pair_act = jnp.swapaxes(pair_act, -2, -3)
 
-    return pair_act
+    return pair_act if residual is None else residual + pair_act
 
 
 class MaskedMsaHead(hk.Module):
@@ -879,7 +1007,9 @@ class TriangleMultiplication(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, left_act, left_mask):
+  takes_residual = True
+
+  def __call__(self, left_act, left_mask, residual=None):
     """Builds TriangleMultiplication module.
     Arguments:
       left_act: Pair activations, shape [N_res, N_res, c_z]
@@ -889,9 +1019,41 @@ class TriangleMultiplication(hk.Module):
     """
 
     if self.config.fuse_projection_weights:
-      return self._fused_triangle_multiplication(left_act, left_mask)
+      kernel = (None if fused.KERNELS is None else fused.ops().ln_gated_dual_proj(
+          fused.KERNELS, left_act.dtype, left_act.shape[-1], self.config.num_intermediate_channel, tanh_gate=True))
+      if kernel is not None:
+        return self._kernel_triangle_multiplication(kernel, left_act, left_mask, residual)
+      act = self._fused_triangle_multiplication(left_act, left_mask)
     else:
-      return self._triangle_multiplication(left_act, left_mask)
+      act = self._triangle_multiplication(left_act, left_mask)
+    return act if residual is None else residual + act
+
+  @hk.transparent
+  def _kernel_triangle_multiplication(self, ln_gdp, act, mask, residual):
+    """The fused-weight path on colabfold-kernels: left_norm_input inside both kernels (the normed pair is never
+    written out), the operands channel-major for the contraction, and the centre LayerNorm, output projection, gate
+    and residual in one epilogue."""
+    c = self.config
+    gc = self.global_config
+    ci, cz = c.num_intermediate_channel, act.shape[-1]
+    n0, n1 = act.shape[0], act.shape[1]
+    in_ln = fused.layer_norm_params('left_norm_input', cz)
+    p_w, p_b = fused.linear_params('projection', cz, 2 * ci, act.dtype, 'linear')
+    g_w, g_b = fused.linear_params('gate', cz, 2 * ci, act.dtype, utils.final_init(gc), bias_init=1.)
+    lhs, rhs = c.equation.split('->')[0].split(',')
+    left_p, right_p = ln_gdp(act.reshape(-1, cz), *in_ln, p_w, p_b, g_w, g_b, mask.reshape(-1))
+    left_p, right_p = left_p.reshape(ci, n0, n1), right_p.reshape(ci, n0, n1)
+    move = lambda t: t[-1] + t[:-1]          # 'ikc' -> 'cik'
+    # (a sum over N overflows float16: its accumulator is float32)
+    kw = {'preferred_element_type': jnp.float32} if act.dtype == jnp.float16 else {}
+    tri = jnp.einsum(f'{move(lhs)},{move(rhs)}->cij', left_p, right_p, **kw)
+    ln = fused.layer_norm_params('center_norm', ci)
+    out_p = fused.linear_params('output_projection', ci, cz, act.dtype, utils.final_init(gc))
+    gate_p = fused.linear_params('gating_linear', cz, cz, act.dtype, utils.final_init(gc), bias_init=1.)
+    epilogue = fused.ops().trimul_epilogue_ln(fused.KERNELS, act.dtype, tanh_gate=True)
+    out = epilogue(tri.reshape(ci, -1), act.reshape(-1, cz), *in_ln, *ln, *out_p, *gate_p, None,
+                   add_input=residual is act).reshape(n0, n1, cz)
+    return out if residual is None or residual is act else residual + out
 
   @hk.transparent
   def _triangle_multiplication(self, left_act, left_mask):

@@ -338,6 +338,8 @@ def install(enable: bool = True) -> bool:
     diffusion_transformer.TOKEN_ATTENTION = None
     unrolled_stack.HOIST = False
     unrolled_stack.reset()
+    from alphafold3.af2.model import fused as af2_fused_off  # pylint: disable=g-import-not-at-top
+    af2_fused_off.KERNELS = None
     if not enable or not installed():
         _install_pairformer(False)
         if _REAL is not None:
@@ -352,6 +354,10 @@ def install(enable: bool = True) -> bool:
     for m in callers:
         m.tokamax = shim
     diffusion_transformer.TOKEN_ATTENTION = _token_attention
+    # AlphaFold 2 (alphafold3/af2): its own modules take colabfold-kernels through af2/model/fused.py
+    from colabfold_kernels import dispatch as _dispatch  # pylint: disable=g-import-not-at-top
+    from alphafold3.af2.model import fused as af2_fused  # pylint: disable=g-import-not-at-top
+    af2_fused.KERNELS = dict(_dispatch())
     # the diffusion transformers' layers unrolled, their weights and the pair's logits made once a fold
     unrolled_stack.HOIST = True
     return True

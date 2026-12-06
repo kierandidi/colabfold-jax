@@ -1999,6 +1999,13 @@ def main(_):
         _af2_kw['num_msa'] = _NUM_MSA.value
       if _NUM_EXTRA_MSA.value is not None:
         _af2_kw['num_extra_msa'] = _NUM_EXTRA_MSA.value
+      if _FUSED_KERNELS.value:
+        from alphafold3.model.components import fused_kernels  # pylint: disable=g-import-not-at-top
+        if not fused_kernels.install():
+          raise app.UsageError(
+              '--fused_kernels needs colabfold-kernels >= 0.11 '
+              '(pip install colabfold-kernels) and a GPU it has kernels for.')
+        print('--fused_kernels: AlphaFold 2 runs on colabfold-kernels (Pallas)')
       model_runner = af2_inference.AF2ModelRunner(
           spec, device=device, model_dir=model_dir,
           num_recycles=(_NUM_RECYCLES.value if _NUM_RECYCLES.present else 3),
