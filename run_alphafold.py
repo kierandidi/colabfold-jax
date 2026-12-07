@@ -2048,6 +2048,9 @@ def main(_):
           use_dropout=_DROPOUT.value,
           **_af2_kw,
       )
+      # what a prediction's outputs are kept for (the fused path copies nothing else off the device)
+      model_runner.keep_embeddings = _SAVE_EMBEDDINGS.value
+      model_runner.keep_distogram = _SAVE_DISTOGRAM.value
     else:
       # Idempotent after the first run: a directory that already holds a blob is
       # left alone. AlphaFold 3's own parameters are never fetched.

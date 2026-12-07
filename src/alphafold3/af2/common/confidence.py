@@ -167,3 +167,26 @@ def predicted_tm_score(logits, breaks, residue_weights = None,
   per_alignment = (predicted_tm_term * normed_residue_mask).sum(-1)
 
   return (per_alignment * residue_weights).max()
+
+def predicted_tm_term(logits, breaks):
+  """predicted_tm_score's [num_res, num_res] expectation of the TM term over the error bins, in jax: what is left of the
+  score (tm_from_term) needs no bins. d0 is taken over every residue, as predicted_tm_score takes it with no weights."""
+  bin_centers = _calculate_bin_centers(breaks, use_jnp=True)
+  clipped_num_res = max(logits.shape[0], 19)
+  d0 = 1.24 * (clipped_num_res - 15) ** (1. / 3) - 1.8
+  probs = jax.nn.softmax(logits, axis=-1)
+  tm_per_bin = 1. / (1 + jnp.square(bin_centers) / jnp.square(d0))
+  return (probs * tm_per_bin).sum(-1)
+
+
+def tm_from_term(predicted_tm_term, asym_id=None):
+  """The rest of predicted_tm_score (unit residue weights) from predicted_tm_term: pTM, or ipTM given the chains."""
+  num_res = predicted_tm_term.shape[0]
+  if asym_id is None:
+    pair_mask = np.full((num_res, num_res), True)
+  else:
+    pair_mask = asym_id[:, None] != asym_id[None, :]
+  term = predicted_tm_term * pair_mask
+  weights = pair_mask.astype(np.float64)
+  normed = weights / (1e-8 + weights.sum(-1, keepdims=True))
+  return (term * normed).sum(-1).max()

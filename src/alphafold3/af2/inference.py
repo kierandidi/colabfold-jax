@@ -49,6 +49,10 @@ class AF2ModelRunner:
     # drives AF2Runner directly) leaves it off.
     self._use_mlm = use_mlm
     self._use_dropout = use_dropout
+    # what a caller will read of a prediction besides the structure and its confidences (run_alphafold.py sets them
+    # from --save_embeddings / --save_distogram): the fused path leaves the rest on the device
+    self.keep_embeddings = True
+    self.keep_distogram = True
     # TEMPLATES ARE NOT JUST A FEATURE HERE. `use_templates` picks a
     # template-enabled config (model_1_ptm rather than model_3_ptm), KEEPS the
     # template weights (they are dropped by `rm_templates` otherwise), and
@@ -180,16 +184,35 @@ class AF2ModelRunner:
         #  took the triangle contraction at 120 ms of a 522-residue fold where cuBLAS takes 34)
         # ...and returns only what a prediction reads: the features it was given (`inputs`, `seq`) and the
         # recycled state (`prev`) are most of the output's bytes - 0.2 s of host copies a fold at 522 residues
-        def passes(params, inputs, key, mp):
+        # ...and of the three [N, N, bins] arrays - 200 MB at 522 residues, 0.11 s to copy out of a fold that computes
+        # for 1.1 s - only what is asked for: the contact probabilities and the aligned error's two [N, N] reductions
+        # are made here, and the distogram and the representations follow only when a caller keeps them
+        def passes(params, inputs, key, mp, keep_embeddings, keep_distogram):
           out = self._runner.apply(params, inputs, key, model_params=mp)
-          return {k: v for k, v in out.items() if k not in ('inputs', 'seq', 'prev')}
+          out = {k: v for k, v in out.items() if k not in ('inputs', 'seq', 'prev')}
+          if not keep_embeddings:
+            out.pop('representations', None)
+          dgram = out.get('distogram')
+          if dgram and 'logits' in dgram:
+            out['contact_probs'] = _contact_probs_on_device(dgram['logits'], dgram['bin_edges'])
+            if not keep_distogram:
+              out.pop('distogram')
+          pae = out.get('predicted_aligned_error')
+          if pae is not None:
+            out['predicted_aligned_error'] = {
+                'breaks': pae['breaks'],
+                'predicted_aligned_error': af2_confidence.compute_predicted_aligned_error(
+                    pae['logits'], pae['breaks'], use_jnp=True)['predicted_aligned_error'],
+                'tm_term': af2_confidence.predicted_tm_term(pae['logits'], pae['breaks'])}
+          return out
         cache['apply'] = jax.jit(
-            passes,
+            passes, static_argnums=(4, 5),
             compiler_options={'xla_gpu_enable_triton_gemm': False})
       mp_key = ('params', id(model_params))
       if mp_key not in cache:
         cache[mp_key] = (model_params, jax.device_put(model_params))
-      return cache['apply'](params, {**inputs, 'opt': full_opt}, key, cache[mp_key][1])
+      return cache['apply'](params, {**inputs, 'opt': full_opt}, key, cache[mp_key][1],
+                            bool(self.keep_embeddings), bool(self.keep_distogram))
     return self._runner.apply(
         params, {**inputs, 'opt': full_opt}, key, model_params=model_params,
         on_recycle=on_recycle)
@@ -256,7 +279,14 @@ class AF2ModelRunner:
     plddt = af2_confidence.compute_plddt(
         np.asarray(result['predicted_lddt']['logits']))
     pae_out = result.get('predicted_aligned_error')
-    if pae_out is not None:
+    if pae_out is not None and 'tm_term' in pae_out:
+      # the fused path's reductions, made on the device (forward)
+      pae = np.asarray(pae_out['predicted_aligned_error'])
+      term = np.asarray(pae_out['tm_term'])
+      ptm = float(af2_confidence.tm_from_term(term))
+      multi_chain = len(np.unique(asym_id)) > 1
+      iptm = float(af2_confidence.tm_from_term(term, asym_id=asym_id)) if multi_chain else _NAN
+    elif pae_out is not None:
       logits = np.asarray(pae_out['logits'])
       breaks = np.asarray(pae_out['breaks'])
       pae = af2_confidence.compute_predicted_aligned_error(
@@ -348,6 +378,8 @@ class AF2ModelRunner:
 
 def _contact_probs(result, num_tokens):
   """AF2's distogram logits -> P(C-beta distance < 8 A), as AF3 reports."""
+  if 'contact_probs' in result:
+    return np.asarray(result['contact_probs'])[:num_tokens, :num_tokens].astype(np.float32)
   dgram = result.get('distogram')
   if not dgram or 'logits' not in dgram:
     return np.full((num_tokens, num_tokens), _NAN, np.float32)
@@ -358,3 +390,12 @@ def _contact_probs(result, num_tokens):
   # bin i covers [breaks[i-1], breaks[i]); the last bin is open-ended.
   return probs[..., np.concatenate([breaks, [np.inf]]) < 8.0].sum(-1).astype(
       np.float32)
+
+
+def _contact_probs_on_device(logits, breaks):
+  """_contact_probs above, in the compiled prediction: P(C-beta distance < 8 A) from the distogram's logits."""
+  import jax
+  import jax.numpy as jnp
+  probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+  inside = jnp.concatenate([breaks, jnp.full((1,), jnp.inf, breaks.dtype)]) < 8.0
+  return jnp.sum(jnp.where(inside, probs, 0.0), axis=-1)
