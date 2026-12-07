@@ -45,6 +45,7 @@ ROW_GEMM = None
 # and v are (num_tokens, num_head, dim), mask (num_tokens,) and pair_logits (num_head, num_tokens, num_tokens); the
 # kernel may return None for a shape it does not take.
 TOKEN_ATTENTION = None
+TOKEN_PACKED_MAX = 640
 TOKEN_PACKED = None  # (dtype, head_dim) -> colabfold-kernels' packed attention, or None
 ATOM_HALF = None  # the half type the atom transformers run in (components/fused_kernels.py sets it), None: as given
 ATOM_ATTENTION = None  # (dtype, key_dim, value_dim) -> the flash kernel in the heads layout, or None
@@ -556,7 +557,10 @@ def self_attention(
   v_shape = (num_head, value_dim)
   weighted_avg = None
   gated = False
-  if (TOKEN_PACKED is not None and merged is not None and use_gating_query and key_dim == value_dim
+  # (to TOKEN_PACKED_MAX rows: past it the flash kernel below is the faster - OpenDDE's diffusion transformer runs over
+  #  its structural tokens, and a 512-token fold was 1.2 s slower through the packed kernel)
+  if (TOKEN_PACKED is not None and merged is not None and x.shape[0] <= TOKEN_PACKED_MAX and use_gating_query
+      and key_dim == value_dim
       and not kq_norm and rope is None and x.dtype in (jnp.bfloat16, jnp.float16)):
     packed = TOKEN_PACKED(x.dtype, key_dim)
     if packed is not None:
