@@ -299,6 +299,24 @@ def _dequantise_records(records):
   return out
 
 
+# the pair track's stacked weights: every one is read in the compute dtype (the pair activations are half precision and
+# components/utils.bfloat16_getter casts a weight to the dtype it is asked for), so storing them so is exact
+_HALF_PAIR_SCOPES = ('trunk_pairformer/pair_transition/', 'trunk_pairformer/triangle_multiplication_',
+                     'trunk_pairformer/pair_attention', 'msa_stack/pair_transition/',
+                     'msa_stack/triangle_multiplication_', 'msa_stack/pair_attention')
+
+
+def half_pair_track(params, dtype):
+  """params with the pair track's weight matrices stored in dtype: the float32 copy was the largest part of a fold's
+  weights (IntelliFold-2's pair transition alone 576 MB), and the cast the getter made of it a second, half-size copy."""
+  out = {}
+  for scope, d in params.items():
+    half = any(s in scope + '/' for s in _HALF_PAIR_SCOPES)
+    out[scope] = {k: (v.astype(dtype) if half and k == 'weights' and getattr(v, 'ndim', 0) >= 3 else v)
+                  for k, v in d.items()} if isinstance(d, dict) else d
+  return out
+
+
 def get_model_haiku_params(model_dir: epath.PathLike) -> hk.Params:
   """Get the Haiku parameters from a model name."""
   params: dict[str, dict[str, jnp.Array]] = {}

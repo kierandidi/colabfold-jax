@@ -923,6 +923,8 @@ class ModelRunner:
     worse, not surfacing at all.
     """
     loaded = params.get_model_haiku_params(model_dir=self._model_dir)
+    if _FUSED_KERNELS.value:
+      loaded = params.half_pair_track(loaded, utils.compute_dtype(self._model_config.global_config))
     return loaded
 
   # _preinit_tokamax_context MOVED TO platform.preinit_tokamax_context: the
