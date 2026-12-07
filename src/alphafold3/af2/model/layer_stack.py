@@ -24,7 +24,18 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 
-LayerStackCarry = collections.namedtuple('LayerStackCarry', ['x', 'rng'])
+from . import fused
+
+# under the fused kernels, register each block's weights with colabfold_kernels.layered (see the getter below)
+LAYERED = True
+
+
+def _layered():
+  from colabfold_kernels import layered  # pylint: disable=g-import-not-at-top
+  return layered
+
+
+LayerStackCarry = collections.namedtuple('LayerStackCarry', ['x', 'rng', 'i'])
 LayerStackScanned = collections.namedtuple('LayerStackScanned',
                                            ['i', 'args_ys'])
 
@@ -138,18 +149,30 @@ class _LayerStack(hk.Module):
 
           sliced_value = jax.lax.dynamic_index_in_dim(
               value, scanned.i, axis=value.ndim - trailing_dims, keepdims=False)
+          if registering and value.ndim == trailing_dims:
+            # (a kernel that takes this weight reads the layer's block of `value` itself: colabfold_kernels.layered,
+            #  as ColabFold's AlphaFold registers them - the block's slices and the kernels' weight packing then
+            #  leave the loop)
+            _layered().register(sliced_value, value)
           return next_getter(sliced_value)
 
-        with hk.experimental.custom_getter(getter):
-          if rng is None:
-            out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
-          else:
-            rng, rng_ = jax.random.split(rng)
+        def run():
+          with hk.experimental.custom_getter(getter):
+            if rng is None:
+              return self._call_wrapped(carry.x, *scanned.args_ys), None
+            rng_next, rng_ = jax.random.split(rng)
             with hk.with_rng(rng_):
-              out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
-        return LayerStackCarry(x=out_x, rng=rng), z
+              return self._call_wrapped(carry.x, *scanned.args_ys), rng_next
 
-      carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key())
+        registering = False
+        if fused.KERNELS is not None and LAYERED:
+          with _layered().stack(jnp.reshape(carry.i, (1,))) as registering:
+            (out_x, z), rng = run()
+        else:
+          (out_x, z), rng = run()
+        return LayerStackCarry(x=out_x, rng=rng, i=carry.i + 1), z
+
+      carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key(), i=jnp.zeros((), jnp.int32))
       scanned = LayerStackScanned(i=jnp.arange(count, dtype=jnp.int32),
                                   args_ys=args_ys)
 

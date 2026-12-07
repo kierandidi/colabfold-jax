@@ -289,11 +289,15 @@ class Attention(hk.Module):
                                 init=hk.initializers.Constant(0.0)))
       gate_bias = hk.get_parameter('gating_b', shape=(num_head, value_dim), dtype=act.dtype,
                                    init=hk.initializers.Constant(1.0))
+    slot_w = w
     w = jnp.stack(w, axis=1)
+    from colabfold_kernels import layered  # pylint: disable=g-import-not-at-top
     if query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     else:
-      packed_w = jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim)
+      # the slots' weights [slots, a, heads * key_dim]; in a layer stack packed once for every block (layered.map),
+      # and the kernel reads its block's
+      packed_w = layered.map(lambda *ws: jnp.stack(ws).reshape(-1, a, num_head * key_dim), *slot_w)
       stride = (bias_w is not None and not column
                 and ops.attention_bias_stride(fused.KERNELS, act.dtype, Y))
       out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln, packed_w, bias_w,
@@ -316,7 +320,7 @@ class Attention(hk.Module):
     o_bias = hk.get_parameter('output_b', shape=(self.output_dim,), dtype=act.dtype,
                               init=hk.initializers.Constant(0.0))
     out = out.reshape(X * Y, -1)
-    o_weights = o_weights.reshape(-1, self.output_dim)
+    o_weights = layered.map(lambda t: t.reshape(-1, self.output_dim), o_weights)
     proj = ops.output_projection(fused.KERNELS, act.dtype, num_head * value_dim, self.output_dim)
     if proj is not None:
       res = [] if residual is None else [residual.reshape(X * Y, -1)]
