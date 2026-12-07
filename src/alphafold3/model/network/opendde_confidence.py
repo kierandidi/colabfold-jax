@@ -82,8 +82,19 @@ class OpenDDEConfidenceHead(hk.Module):
               zz, pair_mask, single_act=ss, seq_mask=seq_mask,
               extra_pair_bias=extra_pair_bias)
 
-    z, s_single = hk.experimental.layer_stack(
-        self.n_blocks, name='pairformer_stack')(blk)((z, s_trunk))
+    from alphafold3.model.components import unrolled_stack, utils as component_utils  # pylint: disable=g-import-not-at-top
+    half = component_utils.compute_dtype(self.gc)
+    if unrolled_stack.HOIST and half != jnp.float32 and not hk.running_init():
+      # under the fused kernels, in the trunk's half precision (as model.py's structural refiner): no kernel takes a
+      # float32 pair stack
+      wide = (z.dtype, s_trunk.dtype)
+      with component_utils.bfloat16_context():
+        z, s_single = hk.experimental.layer_stack(
+            self.n_blocks, name='pairformer_stack')(blk)((z.astype(half), s_trunk.astype(half)))
+      z, s_single = z.astype(wide[0]), s_single.astype(wide[1])
+    else:
+      z, s_single = hk.experimental.layer_stack(
+          self.n_blocks, name='pairformer_stack')(blk)((z, s_trunk))
 
     # PAE from z; PDE from the symmetrised z.
     pae = hm.Linear(self.b_pae, use_bias=False, name='linear_no_bias_pae')(
