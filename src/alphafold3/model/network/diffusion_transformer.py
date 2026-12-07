@@ -628,14 +628,19 @@ def self_attention(
   #  its structural tokens, and a 512-token fold was 1.2 s slower through the packed kernel)
   if (TOKEN_PACKED is not None and merged is not None and x.shape[0] <= TOKEN_PACKED_MAX and use_gating_query
       and key_dim == value_dim
-      and not kq_norm and rope is None and x.dtype in (jnp.bfloat16, jnp.float16)):
+      and rope is None and x.dtype in (jnp.bfloat16, jnp.float16)):
     packed = TOKEN_PACKED(x.dtype, key_dim)
     if packed is not None:
       # the packed kernel reads q, k, v and the gate where the one product wrote them and applies the gate itself
       hd = num_head * key_dim
-      q_bias = unrolled_stack.outside(
-          lambda b: jnp.concatenate([b.reshape(-1), jnp.zeros((3 * hd,), b.dtype)]), merged['bq'])
-      p = (merged['y'] + q_bias).reshape(1, -1, 4, num_head, key_dim)
+      if kq_norm:
+        # RF3: q and k as normalised above, v and the gate's logits as the product wrote them
+        p = jnp.concatenate([q.reshape(-1, hd).astype(x.dtype), k.reshape(-1, hd).astype(x.dtype),
+                             merged['y'][:, 2 * hd:]], axis=1).reshape(1, -1, 4, num_head, key_dim)
+      else:
+        q_bias = unrolled_stack.outside(
+            lambda b: jnp.concatenate([b.reshape(-1), jnp.zeros((3 * hd,), b.dtype)]), merged['bq'])
+        p = (merged['y'] + q_bias).reshape(1, -1, 4, num_head, key_dim)
       ready = None if TOKEN_PACKED_HALF is None or pair_logits is None else TOKEN_PACKED_HALF(x.shape[0], key_dim)
       if ready is not None:
         # the kernel's float16 softmax (as the pairformer's projection feeds it): p in float16, and the pair's logits
