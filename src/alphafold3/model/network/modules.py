@@ -37,6 +37,8 @@ import tokamax
 # Fused pairformer kernels, installed by ColabFold under --use-fast-kernels; None keeps the stock graph.
 # PACKED_ATTENTION(dtype, head_dim) -> f(p, bias, kmask, gate_bias[, kv], *, sm_scale, column) or None
 PACKED_ATTENTION = None
+# whether the packed kernel's softmax runs in float16 here (components/fused_kernels.py)
+PACKED_HALF = False
 # PAIR_PROJECTIONS(dtype, channels, num_head, head_dim) -> (ln_projection, output_projection) or None, around it:
 # ln_projection(x, ln_scale, ln_offset, w, wb[, keep], seq_len=None, rows=None) -> (p, bias [h, M], kv or None), w None
 # for the bias alone, seq_len the attended length when x is a slab, rows (start, slab) to read a slab's rows of the whole
@@ -439,8 +441,15 @@ class GridSelfAttention(hk.Module):
       return None
     rf3 = self.global_config.model in model_config.TRI_ATT_BIAS
     w, gb = self._qkvg_weights(act, h, d)
-    out = kernel(jnp.einsum('xyc,cghd->xyghd', act, w), bias.astype(act.dtype), kmask.astype(jnp.bool_), gb,
-                 sm_scale=d ** -0.5, column=self.transpose)
+    if PACKED_HALF and act.dtype == jnp.bfloat16:
+      # the kernel's float16 softmax (its faster form on Ampere and Hopper) from a projection the product writes in
+      # float16 itself: no cast pass over it
+      out = kernel(jnp.einsum('xyc,cghd->xyghd', act, w, preferred_element_type=jnp.float16),
+                   bias.astype(jnp.float16), kmask.astype(jnp.bool_), gb.astype(jnp.float16),
+                   sm_scale=d ** -0.5, column=self.transpose)
+    else:
+      out = kernel(jnp.einsum('xyc,cghd->xyghd', act, w), bias.astype(act.dtype), kmask.astype(jnp.bool_), gb,
+                   sm_scale=d ** -0.5, column=self.transpose)
     return hm.Linear(act.shape[-1], use_bias=rf3, initializer=self.global_config.final_init,
                      name='output_projection')(out.reshape(out.shape[:-2] + (-1,)))
 

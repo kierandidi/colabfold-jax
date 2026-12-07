@@ -219,6 +219,7 @@ def _install_pairformer(enable: bool = True) -> bool:
     """Set modules' pairformer hooks from colabfold_kernels.fused_ops, or clear them; False when nothing was set."""
     from alphafold3.model.network import modules  # pylint: disable=g-import-not-at-top
     modules.PACKED_ATTENTION = modules.PAIR_PROJECTIONS = modules.TRIMUL_KERNELS = modules.GLU_TRANSITION = None
+    modules.PACKED_HALF = False
     modules.PAD_KEEP = False
     if not enable:
         return False
@@ -273,6 +274,10 @@ def _install_pairformer(enable: bool = True) -> bool:
         return contract, epilogue
 
     modules.PACKED_ATTENTION = lambda dtype, head_dim: fused_ops.packed_attention(config, dtype, head_dim, head_dim)
+    # (the A100 only: IntelliFold-2 at 512 tokens 9.83 -> 9.64 s and OpenDDE 8.46 -> 8.22 s there; on a GH200
+    #  IntelliFold-2 4.57 -> 4.65 s, OpenDDE 3.79 -> 3.74 s)
+    from colabfold_kernels.device import compute_capability  # pylint: disable=g-import-not-at-top
+    modules.PACKED_HALF = bool(fused_ops.half_attention(config)) and compute_capability() == 80
     modules.PAIR_PROJECTIONS = pair_projections
     modules.TRIMUL_KERNELS = trimul_kernels
     modules.GLU_TRANSITION = lambda dtype, channels, hidden: fused_ops.glu_transition(config, dtype, channels, hidden)
