@@ -626,14 +626,24 @@ def self_attention(
   gated = False
   # (to TOKEN_PACKED_MAX rows: past it the flash kernel below is the faster - OpenDDE's diffusion transformer runs over
   #  its structural tokens, and a 512-token fold was 1.2 s slower through the packed kernel)
-  if (TOKEN_PACKED is not None and merged is not None and x.shape[0] <= TOKEN_PACKED_MAX and use_gating_query
+  if (TOKEN_PACKED is not None and merged is not None and x.shape[0] <= TOKEN_PACKED_MAX
       and key_dim == value_dim
       and rope is None and x.dtype in (jnp.bfloat16, jnp.float16)):
     packed = TOKEN_PACKED(x.dtype, key_dim)
     if packed is not None:
       # the packed kernel reads q, k, v and the gate where the one product wrote them and applies the gate itself
       hd = num_head * key_dim
-      if kq_norm:
+      # no gating query (chai-1): the kernel's gate held at one - a zero slot for its logits and a bias that saturates
+      # the sigmoid (sigmoid(30) is 1 in float16 and bfloat16)
+      packed_gate_bias = gate_bias if use_gating_query else 30.0
+      if not use_gating_query:
+        q_bias = unrolled_stack.outside(lambda b: jnp.concatenate([b.reshape(-1), jnp.zeros((2 * hd,), b.dtype)]),
+                                        merged['bq'])
+        p = jnp.concatenate([(merged['y'] + q_bias) if not kq_norm else
+                             jnp.concatenate([q.reshape(-1, hd).astype(x.dtype), k.reshape(-1, hd).astype(x.dtype),
+                                              merged['y'][:, 2 * hd:]], axis=1),
+                             jnp.zeros((x.shape[0], hd), x.dtype)], axis=1).reshape(1, -1, 4, num_head, key_dim)
+      elif kq_norm:
         # RF3: q and k as normalised above, v and the gate's logits as the product wrote them
         p = jnp.concatenate([q.reshape(-1, hd).astype(x.dtype), k.reshape(-1, hd).astype(x.dtype),
                              merged['y'][:, 2 * hd:]], axis=1).reshape(1, -1, 4, num_head, key_dim)
@@ -647,10 +657,10 @@ def self_attention(
         # - the same at every sampling step - in the form the kernel reads, made once a fold
         weighted_avg = packed(
             p.astype(jnp.float16), unrolled_stack.outside(ready, pair_logits), mask[None] > 0,
-            jnp.full((num_head, key_dim), gate_bias, jnp.float16), sm_scale=key_dim ** (-0.5), column=False,
+            jnp.full((num_head, key_dim), packed_gate_bias, jnp.float16), sm_scale=key_dim ** (-0.5), column=False,
             bias_ready=True)[0].astype(x.dtype)
       else:
-        weighted_avg = packed(p, pair_logits, mask[None] > 0, jnp.full((num_head, key_dim), gate_bias, x.dtype),
+        weighted_avg = packed(p, pair_logits, mask[None] > 0, jnp.full((num_head, key_dim), packed_gate_bias, x.dtype),
                               sm_scale=key_dim ** (-0.5), column=False)[0]
       gated = True
   if (weighted_avg is None and TOKEN_ATTENTION is not None and x.ndim == 2
