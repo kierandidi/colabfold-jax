@@ -686,7 +686,10 @@ class GridSelfAttention(hk.Module):
       out = self._ln_packed_attention(act, p, nonbatched_bias, kv, gate_bias, pair_mask, kernels, residual, keep)
     elif packed:
       out = self._packed_attention(act, nonbatched_bias, pair_mask)
-      out = out if out is None or residual is None else residual + out
+      # (behind a barrier: XLA otherwise folds this sum into every later add of the block, which then reads the earlier
+      #  updates again instead of the sum - OpenDDE's pair, 384 channels at 512 tokens: 0.45, 0.59 and 0.71 ms a block
+      #  for three adds)
+      out = out if out is None or residual is None else jax.lax.optimization_barrier(residual + out)
     if packed and out is not None:
       # the kernels answer in act's layout, and chai1 keeps the ending node's transposed (see below)
       return jnp.swapaxes(out, -2, -3) if self.transpose and self.global_config.model == 'chai1' else out
