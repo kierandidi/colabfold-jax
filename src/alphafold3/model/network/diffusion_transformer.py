@@ -1048,7 +1048,7 @@ class CrossAttTransformer(hk.Module):
 
       # copy the queries activations to the keys layout - or, under the kernels, leave that to cross_attention
       # (keys_gather), which then normalises and projects every atom once
-      late = (ATOM_ATTENTION is not None and unrolled_stack.HOIST and not chai and rope_q is None
+      late = (ATOM_ATTENTION is not None and unrolled_stack.HOIST and rope_q is None
               and not hk.running_init())
       keys_act = queries_act if late else atom_layout.convert(
           queries_to_keys, queries_act, layout_axes=(-3, -2)
