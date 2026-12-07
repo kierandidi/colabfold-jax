@@ -445,6 +445,15 @@ def transition_block(
 
   if merged:
     pass
+  elif (use_glu_kernel and unrolled_stack.HOIST and x.ndim == 2 and not hk.running_init() and single_cond is not None
+        and x.shape[0] <= TOKEN_PACKED_MAX):
+    # a token block's GLU as XLA's GEMM and one element-wise pass: at these few rows a launch costs more than the
+    # product, and the GLU kernel was the slower launch (OpenBind-0 on an A100: 6MRR 0.57 -> 0.54 s, 512 tokens
+    # 1.95 -> 1.94 s)
+    w1, _ = hm.haiku_linear_get_params(
+        x, num_output=num_intermediates * 2, initializer='relu', name=f'{name}ffw_transition1')
+    h = jnp.dot(x, w1.astype(x.dtype))
+    c = (jax.nn.swish(h[:, :num_intermediates].astype(jnp.float32)) * h[:, num_intermediates:]).astype(x.dtype)
   elif use_glu_kernel:
     weights, _ = hm.haiku_linear_get_params(
         x,
