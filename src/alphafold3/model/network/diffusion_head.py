@@ -27,6 +27,7 @@ from alphafold3.constants import residue_names
 from alphafold3.model import feat_batch
 from alphafold3.model import model_config
 from alphafold3.model.components import haiku_modules as hm
+from alphafold3.model.components import unrolled_stack
 from alphafold3.model.components import utils
 from . import atom_cross_attention
 from . import diffusion_transformer
@@ -252,7 +253,6 @@ class DiffusionHead(hk.Module):
     """
     want_pair = parts in ('both', 'pair')
     want_single = parts in ('both', 'single')
-    single_embedding = use_conditioning * embeddings['single']
     pair_full = embeddings['pair']
 
     def pair_rows(rows):
@@ -363,86 +363,94 @@ class DiffusionHead(hk.Module):
     if not want_single:
       return None, pair_cond
 
-    target_feat = embeddings['target_feat']
-    if self.global_config.model in model_config.PAIR_ONLY_TRUNK:
-      # No single track exists, so there is no single_embedding to concatenate:
-      # ESMFold2 conditions on s_inputs alone (451 channels, not 384 + 451).
-      features_1d = target_feat
-    else:
-      features_1d = jnp.concatenate([single_embedding, target_feat], axis=-1)
-    if self.global_config.model in model_config.PADDED_SINGLE_COND:
-      # BOTH OpenFold3 releases plus protenix and rosettafold3, which share the
-      # 449-channel s_inputs layout: see model_config.PADDED_SINGLE_COND for why
-      # the two columns cannot be dropped and what dropping them cost.
-      #
-      # OF3's restype and profile blocks carry 32 classes; AF3's carry 31 (AF3
-      # folds unknown DNA into the shared unknown-nucleic class). Everywhere
-      # else the extra class can simply be dropped from the weights, because a
-      # zero input column contributes nothing to a bare Linear. Here it cannot:
-      # the LayerNorm below maps a zero input to -mean/std, so OF3 always adds a
-      # trained contribution through those two columns and normalises over 833
-      # channels instead of 831. Re-insert them as zeros to match exactly; the
-      # weight converter emits its rows in this same order.
-      num_af3_restypes = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
-      pad = jnp.zeros_like(features_1d[..., :1])
-      pad_profile = pad
-      if self.global_config.model in model_config.HF3_DN_CLASS:
-        # helixfold3's target_feat carries those two columns itself, at its end
-        # (model.hf3_dn_columns): they fill the pads instead of zeros
-        pad, pad_profile = features_1d[..., -2:-1], features_1d[..., -1:]
-        features_1d = features_1d[..., :-2]
-      single_channels = single_embedding.shape[-1]
-      aatype_end = single_channels + num_af3_restypes
-      profile_end = aatype_end + num_af3_restypes
-      features_1d = jnp.concatenate(
-          [
-              features_1d[..., :aatype_end],
-              pad,  # OF3 aatype UNK_DNA
-              features_1d[..., aatype_end:profile_end],
-              pad_profile,  # OF3 profile UNK_DNA
-              features_1d[..., profile_end:],
-          ],
-          axis=-1,
-      )
-    if self.global_config.model in model_config.PAIR_ONLY_TRUNK:
-      # ESMFold2's s_inputs carries 33-class restype and profile blocks where
-      # AF3's carry 31. The extra columns cannot simply be dropped from the
-      # weights the way a zero input column can be dropped from a bias-free
-      # Linear: the LayerNorm below divides by the width and subtracts the mean
-      # over it, so normalising 447 channels instead of 451 rescales the ENTIRE
-      # diffusion conditioning. Same trap as OpenFold3's UNK_DNA columns above.
-      #
-      # And the widening is a PERMUTATION, not a shift. ESMFold2 puts the gap at
-      # class 1, BELOW the residues, where AF3 puts it at 21 between UNK and the
-      # nucleic acids (`converters/esmfold2.esm_class_of_af3` carries the same
-      # table for the weight rows, and dev/oracles/esmfold2_msa_alphabet.py
-      # cross-checks the two). Padding with two leading zeros instead put AF3's
-      # gap column on ESMFold2's first NUCLEIC class and shifted every nucleic
-      # class down one -- which no single-sequence protein fold can see, since
-      # both the gap column and the nucleic columns are then identically zero.
-      features_1d = featurization.widen_s_inputs(features_1d, batch.token_features.is_dna)
-    single_cond = hm.LayerNorm(
-        use_fast_variance=False,
-        # chai is AFFINE here (token_pair_proj.0 / token_in_proj.0 /
-        # fourier_proj.0 all carry a bias). Found by enumerating every
-        # affine LayerNorm in the checkpoint and diffing against the
-        # converter's scale-only scopes: three showed up, all three real.
-        create_offset=model_config.affine_norm(
-            self.global_config.model, 'single_cond_initial_norm'),
-        name='single_cond_initial_norm',
-    )(features_1d)
-    single_cond = hm.Linear(
-        self.config.conditioning.seq_channel,
-        precision='highest',
-        # boltz2's single_conditioner.single_embed is a plain `nn.Linear`, so it
-        # carries a bias where stock AF3's projection does not
-        # (encodersv2.py:142, `s = self.single_embed(self.norm_single(s))`).
-        # This one is NOT inert the way an attention-bias offset is: it is a
-        # constant added to the single conditioning of every token, and it
-        # reaches the whole diffusion module through adaLN.
-        use_bias=self.global_config.model == 'boltz2',
-        name='single_cond_initial_projection',
-    )(single_cond)
+    # (the part of the single conditioning that does not read the noise level - the features, their LayerNorm and
+    #  projection - made where its inputs were made: under the kernels that is once a fold, not once a sampling step)
+    def initial(single, target_feat, *conditioning):
+      single_embedding = (conditioning[0] if conditioning else use_conditioning) * single
+      if self.global_config.model in model_config.PAIR_ONLY_TRUNK:
+        # No single track exists, so there is no single_embedding to concatenate:
+        # ESMFold2 conditions on s_inputs alone (451 channels, not 384 + 451).
+        features_1d = target_feat
+      else:
+        features_1d = jnp.concatenate([single_embedding, target_feat], axis=-1)
+      if self.global_config.model in model_config.PADDED_SINGLE_COND:
+        # BOTH OpenFold3 releases plus protenix and rosettafold3, which share the
+        # 449-channel s_inputs layout: see model_config.PADDED_SINGLE_COND for why
+        # the two columns cannot be dropped and what dropping them cost.
+        #
+        # OF3's restype and profile blocks carry 32 classes; AF3's carry 31 (AF3
+        # folds unknown DNA into the shared unknown-nucleic class). Everywhere
+        # else the extra class can simply be dropped from the weights, because a
+        # zero input column contributes nothing to a bare Linear. Here it cannot:
+        # the LayerNorm below maps a zero input to -mean/std, so OF3 always adds a
+        # trained contribution through those two columns and normalises over 833
+        # channels instead of 831. Re-insert them as zeros to match exactly; the
+        # weight converter emits its rows in this same order.
+        num_af3_restypes = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
+        pad = jnp.zeros_like(features_1d[..., :1])
+        pad_profile = pad
+        if self.global_config.model in model_config.HF3_DN_CLASS:
+          # helixfold3's target_feat carries those two columns itself, at its end
+          # (model.hf3_dn_columns): they fill the pads instead of zeros
+          pad, pad_profile = features_1d[..., -2:-1], features_1d[..., -1:]
+          features_1d = features_1d[..., :-2]
+        single_channels = single_embedding.shape[-1]
+        aatype_end = single_channels + num_af3_restypes
+        profile_end = aatype_end + num_af3_restypes
+        features_1d = jnp.concatenate(
+            [
+                features_1d[..., :aatype_end],
+                pad,  # OF3 aatype UNK_DNA
+                features_1d[..., aatype_end:profile_end],
+                pad_profile,  # OF3 profile UNK_DNA
+                features_1d[..., profile_end:],
+            ],
+            axis=-1,
+        )
+      if self.global_config.model in model_config.PAIR_ONLY_TRUNK:
+        # ESMFold2's s_inputs carries 33-class restype and profile blocks where
+        # AF3's carry 31. The extra columns cannot simply be dropped from the
+        # weights the way a zero input column can be dropped from a bias-free
+        # Linear: the LayerNorm below divides by the width and subtracts the mean
+        # over it, so normalising 447 channels instead of 451 rescales the ENTIRE
+        # diffusion conditioning. Same trap as OpenFold3's UNK_DNA columns above.
+        #
+        # And the widening is a PERMUTATION, not a shift. ESMFold2 puts the gap at
+        # class 1, BELOW the residues, where AF3 puts it at 21 between UNK and the
+        # nucleic acids (`converters/esmfold2.esm_class_of_af3` carries the same
+        # table for the weight rows, and dev/oracles/esmfold2_msa_alphabet.py
+        # cross-checks the two). Padding with two leading zeros instead put AF3's
+        # gap column on ESMFold2's first NUCLEIC class and shifted every nucleic
+        # class down one -- which no single-sequence protein fold can see, since
+        # both the gap column and the nucleic columns are then identically zero.
+        features_1d = featurization.widen_s_inputs(features_1d, batch.token_features.is_dna)
+      single_cond = hm.LayerNorm(
+          use_fast_variance=False,
+          # chai is AFFINE here (token_pair_proj.0 / token_in_proj.0 /
+          # fourier_proj.0 all carry a bias). Found by enumerating every
+          # affine LayerNorm in the checkpoint and diffing against the
+          # converter's scale-only scopes: three showed up, all three real.
+          create_offset=model_config.affine_norm(
+              self.global_config.model, 'single_cond_initial_norm'),
+          name='single_cond_initial_norm',
+      )(features_1d)
+      single_cond = hm.Linear(
+          self.config.conditioning.seq_channel,
+          precision='highest',
+          # boltz2's single_conditioner.single_embed is a plain `nn.Linear`, so it
+          # carries a bias where stock AF3's projection does not
+          # (encodersv2.py:142, `s = self.single_embed(self.norm_single(s))`).
+          # This one is NOT inert the way an attention-bias offset is: it is a
+          # constant added to the single conditioning of every token, and it
+          # reaches the whole diffusion module through adaLN.
+          use_bias=self.global_config.model == 'boltz2',
+          name='single_cond_initial_projection',
+      )(single_cond)
+      return single_cond
+
+    single_cond = unrolled_stack.outside(
+        initial, embeddings['single'], embeddings['target_feat'],
+        *((use_conditioning,) if hasattr(use_conditioning, 'shape') else ()))
 
     if getattr(self.global_config, 'trained_fourier', False):
       # Models with an independently-trained Fourier embedding (OpenFold3,
