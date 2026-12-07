@@ -813,6 +813,12 @@ make_model_config = config_factory.make_model_config
 # (Tried for AlphaFold 3, OpenBind-0, RoseTTAFold3, Chai-1 and OpenDDE as well: 0-2% faster and their folds of 5CAJ
 # with its alignment moved 0.1-0.5 A from the plain path's - they draw their rows - and Protenix-2 and Mol-1 failed.)
 _LIVE_MSA_MODELS = ('boltz2',)
+# ...and for these only an alignment of at most this many live rows (a single sequence): there the cut drops padding
+# alone. With a deep alignment the model's draw of rows runs over the bucket and picks differently (OpenBind-0 on 5CAJ
+# with 7,907 rows: 0.05 -> 0.39 A from the uncut fold), which is a different sample, not a faster one.
+# (not Protenix-2 and Mol-1: something of theirs is still built at the full depth, and the trace fails on its shape)
+_LIVE_MSA_SHALLOW_MODELS = ('openbind0', 'alphafold3', 'rosettafold3', 'chai1', 'opendde', 'intellifold2')
+_LIVE_MSA_SHALLOW_ROWS = 16
 _MSA_ROW_BUCKETS = (16, 64, 256, 1024, 2048, 4096, 8192, 16384)
 
 
@@ -820,7 +826,8 @@ def _live_msa_rows(feats, config):
   """`feats` with the alignment cut to its live rows' bucket, and config.evoformer.num_msa set to it, for the models
   in _LIVE_MSA_MODELS. The model is traced per input shape and reads num_msa when it is, so each bucket's trace sees
   its own depth; the model's own draw of rows is then over the bucket's rows, which hold every live one."""
-  if config.global_config.model not in _LIVE_MSA_MODELS or 'msa_mask' not in feats:
+  model = config.global_config.model
+  if model not in _LIVE_MSA_MODELS + _LIVE_MSA_SHALLOW_MODELS or 'msa_mask' not in feats:
     return feats
   mask = np.asarray(feats['msa_mask'])
   full = mask.shape[0]
@@ -828,6 +835,9 @@ def _live_msa_rows(feats, config):
     object.__setattr__(config, '_full_num_msa', config.evoformer.num_msa)
   live = np.flatnonzero(mask.reshape(full, -1).any(axis=1))
   rows = int(live[-1]) + 1 if live.size else 1
+  if model in _LIVE_MSA_SHALLOW_MODELS and rows > _LIVE_MSA_SHALLOW_ROWS:
+    config.evoformer.num_msa = config._full_num_msa  # pylint: disable=protected-access
+    return feats
   bucket = min(next((b for b in _MSA_ROW_BUCKETS if b >= rows), full), full, config._full_num_msa)  # pylint: disable=protected-access
   config.evoformer.num_msa = bucket
   if bucket >= full:
