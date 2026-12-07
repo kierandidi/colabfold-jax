@@ -266,13 +266,15 @@ class Attention(hk.Module):
     return fused.ops().ln_projection(fused.KERNELS, act.dtype, int(act.shape[-1]),
                                      self.config.num_head * key_dim)
 
-  def packed(self, act, mask, nonbatched_bias=None, column=False, query_ln=None, bias_w=None, residual=None):
+  def packed(self, act, mask, nonbatched_bias=None, column=False, query_ln=None, bias_w=None, residual=None,
+             bias_ready=False):
     """Self-attention over the rows of act [X, Y, a], or its columns when column, on colabfold-kernels.
 
     One projection makes q/k/v/gate, which the attention kernel reads in place: no transposes. mask is [X, Y];
     nonbatched_bias [h, S, S] for the attended axis S. query_ln (scale, offset) layer-norms the raw act inside the
     projection, which also makes the bias from bias_w [a, h] when given. residual [X, Y, output_dim] is added to the
-    output in the output projection's kernel.
+    output in the output projection's kernel. bias_ready: nonbatched_bias comes laid out as the attention kernel
+    reads it (fused_ops.attention_bias_stride), which saves that kernel's wrapper a padding pass over it.
     """
     ops = fused.ops()
     X, Y, a = act.shape
@@ -292,16 +294,22 @@ class Attention(hk.Module):
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     else:
       packed_w = jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim)
+      stride = (bias_w is not None and not column
+                and ops.attention_bias_stride(fused.KERNELS, act.dtype, Y))
       out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln, packed_w, bias_w,
-                                           f8_slots=(), f8_scales=None)
+                                           f8_slots=(), f8_scales=None,
+                                           **({'bias_rows': (Y, stride)} if stride else {}))
       p, b = out[:2]
-      if bias_w is not None:
+      if stride:  # the bias as the attention kernel reads it: no pass over it there
+        nonbatched_bias, bias_ready = b.reshape(-1, X, stride), True
+      elif bias_w is not None:
         nonbatched_bias = b.reshape(-1, X, Y)
         if column:
           nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
     p = p.reshape(X, Y, -1, num_head, key_dim)
-    kmask = (mask.T if column else mask) > 0
-    out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, sm_scale=key_dim**(-0.5), column=column)
+    kmask = fused.key_mask(mask, column)   # (made outside the layer stack: it depends on the mask alone)
+    out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, sm_scale=key_dim**(-0.5), column=column,
+                                  **({'bias_ready': True} if bias_ready else {}))
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
@@ -580,10 +588,16 @@ class MSARowAttentionWithPairBias(hk.Module):
       feat_2d = fused.ops().ln_projection(fused.KERNELS, pair_act.dtype, cz)
       if feat_2d is not None:
         ln = fused.layer_norm_params('feat_2d_norm', cz)
-        nonbatched_bias = feat_2d(pair_act.reshape(-1, cz), *ln, None, weights)[1].reshape(-1, n, n)
-        nonbatched_bias = nonbatched_bias + (1e9 * (pair_mask - 1.0)).astype(nonbatched_bias.dtype)
+        # ...written as the attention kernel reads it where it has such a layout. The pair mask this module adds to
+        # the bias elsewhere (-1e9 where it is zero) is left to the key mask here: for a pair mask that is the outer
+        # product of the residue mask - every prediction - the two mask the same keys, and a padded QUERY's row of
+        # -1e9 overflows the kernel's half-precision softmax into NaN (found when the residue axis was padded to 8).
+        stride = fused.ops().attention_bias_stride(fused.KERNELS, pair_act.dtype, n)
+        nonbatched_bias = feat_2d(pair_act.reshape(-1, cz), *ln, None, weights,
+                                  **({'bias_rows': (n, stride)} if stride else {}))[1].reshape(-1, n, stride or n)
         return attn_mod.packed(msa_act, msa_mask, nonbatched_bias,
-                               query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual)
+                               query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual,
+                               bias_ready=bool(stride))
 
     bias = (1e9 * (msa_mask - 1.))[:, None, None, :]
     assert len(bias.shape) == 4
@@ -653,8 +667,11 @@ class MSAColumnAttention(hk.Module):
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1])
     if attn_mod.packed_kernel(msa_act) is not None and attn_mod.ln_projection_kernel(msa_act) is not None:
-      # colabfold-kernels attend down the columns in place: no transposed copies
-      return attn_mod.packed(msa_act, msa_mask, column=True,
+      # colabfold-kernels attend down the columns in place: no transposed copies. A column with no live row at all
+      # (a padded residue) keeps every key: with none its softmax is 0 / 0, and that position, masked everywhere
+      # downstream, would still carry a NaN into what multiplies it by the mask
+      keys = fused.outside(lambda m: jnp.where(m.max(axis=0, keepdims=True) > 0, m, 1.0).astype(m.dtype), msa_mask)
+      return attn_mod.packed(msa_act, keys, column=True,
                              query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual)
 
     msa_act = jnp.swapaxes(msa_act, -2, -3)
@@ -775,7 +792,8 @@ class TriangleAttention(hk.Module):
       weights = hk.get_parameter(
           'feat_2d_weights', shape=(pair_act.shape[-1], c.num_head), dtype=pair_act.dtype,
           init=hk.initializers.RandomNormal(stddev=init_factor))
-      km = jnp.broadcast_to(pair_mask.max(axis=1 if column else 0, keepdims=True), pair_mask.shape)
+      km = fused.outside(
+          lambda m: jnp.broadcast_to(m.max(axis=1 if column else 0, keepdims=True), m.shape), pair_mask)
       return attn_mod.packed(pair_act, km, column=column,
                              query_ln=fused.layer_norm_params('query_norm', pair_act.shape[-1]),
                              bias_w=weights, residual=residual)
@@ -1923,6 +1941,16 @@ class EmbeddingsAndEvoformer(hk.Module):
       extra_msa_activations = common_modules.Linear(c.extra_msa_channel,
                                                     name='extra_msa_activations')(extra_msa_feat).astype(dtype)
       extra_msa_mask = extra_msa_mask.astype(dtype)
+      # On the fused kernels the residue axis goes to a multiple of 8 for both stacks (as ColabFold's AlphaFold pads
+      # it): the kernels' wrappers otherwise pad what they are handed at every call - 40 ms of a 522-residue fold.
+      # The padding is masked like any other and cut off after the main stack.
+      kernel_res = pair_activations.shape[0]
+      kernel_pad = (-kernel_res) % 8 if fused.KERNELS is not None and "cov_mask" not in batch else 0
+      if kernel_pad:
+        extra_msa_activations = jnp.pad(extra_msa_activations, ((0, 0), (0, kernel_pad), (0, 0)))
+        extra_msa_mask = jnp.pad(extra_msa_mask, ((0, 0), (0, kernel_pad)))
+        pair_activations = jnp.pad(pair_activations, ((0, kernel_pad), (0, kernel_pad), (0, 0)))
+        mask_2d = jnp.pad(mask_2d, ((0, kernel_pad), (0, kernel_pad)))
       extra_evoformer_input = {'msa': extra_msa_activations, 'pair': pair_activations}
       extra_masks = {'msa': extra_msa_mask, 'pair': mask_2d,
                      'opm_first': batch.get('opm_first', jnp.float32(1.0))}
@@ -2028,10 +2056,17 @@ class EmbeddingsAndEvoformer(hk.Module):
         evoformer_output, _ = evoformer_stack((evoformer_input, safe_subkey))
         return evoformer_output
 
+      if kernel_pad:
+        evoformer_input['msa'] = jnp.pad(evoformer_input['msa'], ((0, 0), (0, kernel_pad), (0, 0)))
+        evoformer_masks['msa'] = jnp.pad(evoformer_masks['msa'], ((0, 0), (0, kernel_pad)))
       evoformer_output = run_evoformer(evoformer_input)
 
       msa_activations = evoformer_output['msa']
       pair_activations = evoformer_output['pair']
+      if kernel_pad:
+        msa_activations = msa_activations[:, :kernel_res]
+        pair_activations = pair_activations[:kernel_res, :kernel_res]
+        mask_2d = mask_2d[:kernel_res, :kernel_res]
       
       single_activations = common_modules.Linear(
           c.seq_channel, name='single_activations')(msa_activations[0])

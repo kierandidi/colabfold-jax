@@ -35,3 +35,20 @@ def layer_norm_params(scope, channels):
   with hk.experimental.name_scope(scope):
     return (hk.get_parameter('scale', (channels,), jnp.float32, hk.initializers.Constant(1.)),
             hk.get_parameter('offset', (channels,), jnp.float32, hk.initializers.Constant(0.)))
+
+
+def outside(fn, *arrays):
+  """fn(*arrays) where the arrays were made, when that is outside what is being traced (a layer stack's body): what
+  depends only on a mask is then made once, not in every block."""
+  from colabfold_kernels import layered  # pylint: disable=g-import-not-at-top
+  return layered.outside(fn, *arrays)
+
+
+def key_mask(mask, column=False):
+  """The packed attention's key mask for mask [X, Y] - bool, the attended axis last, with its key_lead - made once."""
+  from colabfold_kernels.packed_attn import key_lead  # pylint: disable=g-import-not-at-top
+
+  def make(mask):
+    keys = (mask.T if column else mask) > 0
+    return keys, key_lead(keys)
+  return outside(make, mask)
