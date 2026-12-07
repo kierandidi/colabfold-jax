@@ -43,7 +43,7 @@ import numpy as np
 SIGMA_DATA = 16.0
 
 # above SPLIT token pairs the pair conditioning is built in row slabs of at most SLAB pairs (151 GB unsplit at 6k)
-PAIR_COND_SPLIT, PAIR_COND_SLAB = 1 << 22, 1 << 18
+PAIR_COND_SPLIT, PAIR_COND_SLAB = 1 << 19, 1 << 18
 
 
 def _pair_slab(n):

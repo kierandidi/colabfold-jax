@@ -120,7 +120,7 @@ def make_backbone_rigid(
 
 
 # a fused template embedder above this many bytes of [T, N, N, C] stack embeds its slots one at a time
-TEMPLATE_VMAP_BYTES = 4 * 2 ** 30
+TEMPLATE_VMAP_BYTES = 2 ** 28
 
 
 class _Shared(hk.Module):
