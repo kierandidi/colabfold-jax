@@ -840,7 +840,6 @@ def cross_attention(
   chai = global_config.model == 'chai1'
   assert len(mask_q.shape) == len(x_q.shape) - 1, f'{mask_q.shape}, {x_q.shape}'
   assert len(mask_k.shape) == len(x_k.shape) - 1, f'{mask_k.shape}, {x_k.shape}'
-  assert keys_gather is None or keys_from_queries is None
   # bias: ... x heads (1) x query x key
   if global_config.model in model_config.KEY_MASKED_ATOM_ATTENTION:
     # AF3 multiplies the two mask terms, so a pair is only penalised when the query
@@ -1097,24 +1096,31 @@ class CrossAttTransformer(hk.Module):
       # per-block layernorm_z weights genuinely differ). Same forward path.
       rosettafold3 = self.global_config.model == 'rosettafold3'
       def od_block(queries_act):
-        pa = hm.LayerNorm(name='pair_input_layer_norm', use_fast_variance=False,
-                          create_offset=False)(pair_cond)
-        pl = hm.Linear(self.config.attention.num_head,
-                       name='pair_logits_projection')(pa)
-        pl = jnp.transpose(pl, [0, 3, 1, 2])   # (subsets, heads, queries, keys)
-        keys_act = atom_layout.convert(queries_to_keys, queries_act,
-                                       layout_axes=(-3, -2))
+        def block_logits(pair_cond):
+          pa = hm.LayerNorm(name='pair_input_layer_norm', use_fast_variance=False,
+                            create_offset=False)(pair_cond)
+          pl = hm.Linear(self.config.attention.num_head,
+                         name='pair_logits_projection')(pa)
+          return jnp.transpose(pl, [0, 3, 1, 2])   # (subsets, heads, queries, keys)
+        # (the pair conditioning is the same at every sampling step: under the kernels a block's logits are made once)
+        pl = unrolled_stack.outside(block_logits, pair_cond)
+        # under the kernels the keys are normalised and projected in the queries' layout and gathered after
+        # (cross_attention's keys_gather): the chained form's second LayerNorm then reads the first's output as it is
+        late = ATOM_ATTENTION is not None and unrolled_stack.HOIST and not hk.running_init()
+        keys_act = queries_act if late else atom_layout.convert(
+            queries_to_keys, queries_act, layout_axes=(-3, -2))
         # rf3 keeps AF3's parallel normalisation; opendde/protenix chain them,
         # so hand cross_attention the gather and let it run between the two.
-        _kfq = None if rosettafold3 else (
+        _kfq = None if rosettafold3 else ((lambda xq: xq) if late else (
             lambda xq: atom_layout.convert(queries_to_keys, xq,
-                                           layout_axes=(-3, -2)))
+                                           layout_axes=(-3, -2))))
         attn = cross_attention(
             x_q=queries_act, x_k=keys_act, mask_q=queries_mask, mask_k=keys_mask,
             config=self.config.attention, global_config=self.global_config,
             pair_logits=pl, single_cond_q=queries_single_cond,
-            single_cond_k=keys_single_cond, name=self.name, kq_norm=rosettafold3,
-            keys_from_queries=_kfq)
+            single_cond_k=queries_single_cond if late else keys_single_cond,
+            name=self.name, kq_norm=rosettafold3,
+            keys_from_queries=_kfq, keys_gather=queries_to_keys if late else None)
         if rosettafold3:
           # RF3 no_residual: transition reads the pre-attention act; one residual.
           queries_act = queries_act + attn + transition_block(
