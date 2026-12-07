@@ -79,12 +79,18 @@ def _pair_dropout(act, use_dropout, rate=0.25, columnwise=False):
   column-wise over axis 1 (j). Uses hk.next_rng_key(), which hk layer_stack
   splits per block.
   """
+  if use_dropout is False:
+    # statically off (prediction): the identity itself, the key still drawn so later draws do not shift. Through the
+    # arithmetic below a half-precision pair came back float32 (keep_rate is a float32 array), and a block that adds
+    # its updates up from here - chai-1's parallel one - then did every pair-sized add and mask in float32
+    hk.next_rng_key()
+    return act
   r = jnp.where(use_dropout, rate, 0.0)
   keep_rate = 1.0 - r
   shape = list(act.shape)
   shape[1 if columnwise else 0] = 1
   keep = jax.random.bernoulli(hk.next_rng_key(), keep_rate, shape=shape)
-  return act * keep / keep_rate
+  return (act * keep / keep_rate).astype(act.dtype)
 
 
 def get_shard_size(
