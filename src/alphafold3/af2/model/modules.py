@@ -179,17 +179,21 @@ class Transition(hk.Module):
 
   takes_residual = True
 
-  def __call__(self, act, mask, residual=None):
+  def __call__(self, act, mask, residual=None, normed_act=None):
     """Builds Transition module.
 
     Arguments:
       act: A tensor of queries of size [batch_size, N_res, N_channel].
       mask: A tensor denoting the mask of size [batch_size, N_res].
+      normed_act: LayerNorm(act) already made (by the MSA column attention's output projection: EvoformerIteration).
 
     Returns:
       A float32 tensor of size [batch_size, N_res, N_channel].
     """
     _, _, nc = act.shape
+    if mask is None:
+      # (the input LayerNorm's scale and offset, for the module before this one to emit: EvoformerIteration)
+      return fused.layer_norm_params('input_layer_norm', nc)
 
     num_intermediate = int(nc * self.config.num_intermediate_factor)
     mask = jnp.expand_dims(mask, axis=-1)
@@ -202,6 +206,12 @@ class Transition(hk.Module):
       t1 = fused.linear_params('transition1', nc, num_intermediate, act.dtype, 'relu')
       t2 = fused.linear_params('transition2', num_intermediate, nc, act.dtype,
                                utils.final_init(self.global_config))
+      if normed_act is not None and residual is act:
+        # the first projection a GEMM on the normed rows, the rest one kernel (colabfold_kernels' split_transition)
+        split = fused.ops().split_transition(fused.KERNELS, act.dtype, nc, num_intermediate,
+                                             act.shape[0] * act.shape[1])
+        return split[0](act.reshape(-1, nc), normed_act.reshape(-1, nc), *t1, *t2, mask.reshape(-1),
+                        eps=1e-5).reshape(act.shape)
       if residual is act:
         return kernel(act, *ln, *t1, *t2, mask.reshape(-1), add_input=True)
       out = kernel(act, *ln, *t1, *t2, mask.reshape(-1))
@@ -267,7 +277,7 @@ class Attention(hk.Module):
                                      self.config.num_head * key_dim)
 
   def packed(self, act, mask, nonbatched_bias=None, column=False, query_ln=None, bias_w=None, residual=None,
-             bias_ready=False):
+             bias_ready=False, normed_act=None, next_ln=None):
     """Self-attention over the rows of act [X, Y, a], or its columns when column, on colabfold-kernels.
 
     One projection makes q/k/v/gate, which the attention kernel reads in place: no transposes. mask is [X, Y];
@@ -297,7 +307,11 @@ class Attention(hk.Module):
     single = (X if column else Y) == 1 and key_dim == value_dim
     if single:
       w, slot_w, bias_w = w[:, 2:], slot_w[2:], None
-    if query_ln is None:
+    if normed_act is not None:
+      # the LayerNorm the module before emitted with its output (EvoformerIteration's chain): the projection is a
+      # plain GEMM of it, in its dtype (float16 where the attention's softmax is)
+      p = jnp.dot(normed_act.reshape(-1, a), w.reshape(a, -1).astype(normed_act.dtype))
+    elif query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     else:
       # the slots' weights [slots, a, heads * key_dim]; in a layer stack packed once for every block (layered.map),
@@ -333,6 +347,13 @@ class Attention(hk.Module):
                               init=hk.initializers.Constant(0.0))
     out = out.reshape(X * Y, -1)
     o_weights = layered.map(lambda t: t.reshape(-1, self.output_dim), o_weights)
+    if next_ln is not None:
+      # (out, LN(out)): the next module's LayerNorm emitted from the rows the output projection holds
+      proj_ln = ops.output_projection_ln(fused.KERNELS, act.dtype, num_head * value_dim, self.output_dim)
+      assert proj_ln is not None and residual is not None
+      s_ln, o_ln, dt = next_ln
+      m_out, y = proj_ln(out, o_weights, o_bias, residual.reshape(X * Y, -1), s_ln, o_ln, eps=1e-5, ln_dtype=dt)
+      return m_out.reshape(X, Y, self.output_dim), y.reshape(X, Y, self.output_dim)
     proj = ops.output_projection(fused.KERNELS, act.dtype, num_head * value_dim, self.output_dim)
     if proj is not None:
       res = [] if residual is None else [residual.reshape(X * Y, -1)]
@@ -574,7 +595,8 @@ class MSARowAttentionWithPairBias(hk.Module):
                msa_mask,
                pair_act,
                pair_mask,
-               residual=None):
+               residual=None,
+               next_ln=None):
     """Builds MSARowAttentionWithPairBias module.
 
     Arguments:
@@ -613,7 +635,8 @@ class MSARowAttentionWithPairBias(hk.Module):
                                   **({'bias_rows': (n, stride)} if stride else {}))[1].reshape(-1, n, stride or n)
         return attn_mod.packed(msa_act, msa_mask, nonbatched_bias,
                                query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual,
-                               bias_ready=bool(stride))
+                               bias_ready=bool(stride),
+                               **({} if next_ln is None else {'next_ln': next_ln}))
 
     bias = (1e9 * (msa_mask - 1.))[:, None, None, :]
     assert len(bias.shape) == 4
@@ -664,7 +687,9 @@ class MSAColumnAttention(hk.Module):
   def __call__(self,
                msa_act,
                msa_mask,
-               residual=None):
+               residual=None,
+               normed_act=None,
+               next_ln=None):
     """Builds MSAColumnAttention module.
 
     Arguments:
@@ -676,6 +701,9 @@ class MSAColumnAttention(hk.Module):
     """
     c = self.config
 
+    if msa_mask is None:
+      # (the query LayerNorm's scale and offset, for the row attention to emit: EvoformerIteration)
+      return fused.layer_norm_params('query_norm', msa_act.shape[-1])
     assert len(msa_act.shape) == 3
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_column'
@@ -687,8 +715,13 @@ class MSAColumnAttention(hk.Module):
       # (a padded residue) keeps every key: with none its softmax is 0 / 0, and that position, masked everywhere
       # downstream, would still carry a NaN into what multiplies it by the mask
       keys = fused.outside(lambda m: jnp.where(m.max(axis=0, keepdims=True) > 0, m, 1.0).astype(m.dtype), msa_mask)
+      chain = {} if next_ln is None else {'next_ln': next_ln}
+      if normed_act is not None:
+        # the query LayerNorm the row attention's output projection emitted: no pass of the MSA for it here
+        return attn_mod.packed(msa_act, keys, column=True, residual=residual, normed_act=normed_act, **chain)
       return attn_mod.packed(msa_act, keys, column=True,
-                             query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual)
+                             query_ln=fused.layer_norm_params('query_norm', msa_act.shape[-1]), residual=residual,
+                             **chain)
 
     msa_act = jnp.swapaxes(msa_act, -2, -3)
     msa_mask = jnp.swapaxes(msa_mask, -1, -2)
@@ -1520,6 +1553,27 @@ class EvoformerIteration(hk.Module):
           safe_key=next(sub_keys), output_act=pair_act)
     pair_for_msa = pair_act
 
+    # On the fused kernels each MSA module's output projection emits the next one's LayerNorm from the rows it holds
+    # (the column attention's, then the transition's where colabfold-kernels splits it): a LayerNorm pass over the
+    # MSA saved each. As ColabFold's AlphaFold chains them, without its link from one block to the next.
+    cm = int(msa_act.shape[-1])
+    rows = msa_act.shape[0]
+    col_ln = trans_ln = None
+    column_mod = (MSAColumnAttention(c.msa_column_attention, gc, name='msa_column_attention')
+                  if not self.is_extra_msa else
+                  MSAColumnGlobalAttention(c.msa_column_attention, gc, name='msa_column_global_attention'))
+    transition_mod = Transition(c.msa_transition, gc, name='msa_transition')
+    if (fused.KERNELS is not None and not self.is_extra_msa and cm == 256 and rows > 1
+        and msa_act.dtype == jnp.bfloat16
+        and fused.ops().output_projection_ln(fused.KERNELS, msa_act.dtype, cm, cm) is not None
+        and Attention(c.msa_column_attention, gc, cm).ln_projection_kernel(msa_act) is not None):
+      half = jnp.float16 if fused.ops().half_attention(fused.KERNELS) else msa_act.dtype
+      col_ln = (*column_mod(msa_act, None), half)
+      if fused.ops().split_transition(fused.KERNELS, msa_act.dtype, cm,
+                                      int(cm * c.msa_transition.num_intermediate_factor),
+                                      rows * msa_act.shape[1]) is not None:
+        trans_ln = (*transition_mod(msa_act, None), jnp.float16)
+
     msa_act = dropout_wrapper_fn(
         MSARowAttentionWithPairBias(
             c.msa_row_attention_with_pair_bias, gc,
@@ -1528,25 +1582,25 @@ class EvoformerIteration(hk.Module):
         msa_mask_dict["msa"],
         safe_key=next(sub_keys),
         pair_act=pair_for_msa,
-        pair_mask=pair_mask)
-
-    if not self.is_extra_msa:
-      attn_mod = MSAColumnAttention(
-          c.msa_column_attention, gc, name='msa_column_attention')
-    else:
-      attn_mod = MSAColumnGlobalAttention(
-          c.msa_column_attention, gc, name='msa_column_global_attention')
-    msa_act = dropout_wrapper_fn(
-        attn_mod,
-        msa_act,
-        msa_mask_dict["msa"],
-        safe_key=next(sub_keys))
+        pair_mask=pair_mask,
+        **({} if col_ln is None else {'next_ln': col_ln}))
+    msa_act, col_normed = msa_act if col_ln is not None else (msa_act, None)
 
     msa_act = dropout_wrapper_fn(
-        Transition(c.msa_transition, gc, name='msa_transition'),
+        column_mod,
         msa_act,
         msa_mask_dict["msa"],
-        safe_key=next(sub_keys))
+        safe_key=next(sub_keys),
+        **({} if col_normed is None else {'normed_act': col_normed}),
+        **({} if trans_ln is None or col_normed is None else {'next_ln': trans_ln}))
+    msa_act, trans_normed = msa_act if (trans_ln is not None and col_normed is not None) else (msa_act, None)
+
+    msa_act = dropout_wrapper_fn(
+        transition_mod,
+        msa_act,
+        msa_mask_dict["msa"],
+        safe_key=next(sub_keys),
+        **({} if trans_normed is None else {'normed_act': trans_normed}))
 
     if not opm_first:
       # OPM after the MSA stack (the "last" placement)
