@@ -680,6 +680,10 @@ def _on_rocm():
   return 'rocm' in jax.devices()[0].client.platform_version
 
 
+# the unrolled quaternion solve in place of cuSOLVER's SVD (set by --fused_kernels; see _horn_rotation_unrolled)
+HORN_UNROLLED = False
+
+
 def _horn_rotation(h, sweeps=16):
   """The rotation `r` maximising tr(r^T h) for a 3x3 cross-covariance h, as Kabsch's SVD gives it, by Horn's
   quaternion method: the top eigenvector of a symmetric 4x4 by cyclic Jacobi sweeps, elementwise in a loop. A quaternion
@@ -715,6 +719,45 @@ def _horn_rotation(h, sweeps=16):
                     jnp.stack([2 * (x * z + w * y), 2 * (y * z - w * x), w * w - x * x - y * y + z * z])])
 
 
+def _horn_rotation_unrolled(h, sweeps=8):
+  """_horn_rotation with every rotation written as masked elementwise updates of the 4x4, so XLA fuses each sweep into a
+  kernel. cuSOLVER's batched SVD of the 3x3 was some 25 small launches a sampling
+  step, ~100 us of a 1.8 ms Boltz-2 step on a GH200."""
+  (sxx, sxy, sxz), (syx, syy, syz), (szx, szy, szz) = h[0], h[1], h[2]
+  n = jnp.stack([jnp.stack([sxx + syy + szz, syz - szy, szx - sxz, sxy - syx]),
+                 jnp.stack([syz - szy, sxx - syy - szz, sxy + syx, szx + sxz]),
+                 jnp.stack([szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy]),
+                 jnp.stack([sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz])])
+  v = jnp.eye(4, dtype=h.dtype)
+  idx = jnp.arange(4)
+  def cols(m, p, q, c, s):
+    a, b = m[:, p:p + 1], m[:, q:q + 1]
+    return jnp.where(idx[None] == p, c * a - s * b, jnp.where(idx[None] == q, s * a + c * b, m))
+  def rows(m, p, q, c, s):
+    a, b = m[p:p + 1], m[q:q + 1]
+    return jnp.where(idx[:, None] == p, c * a - s * b, jnp.where(idx[:, None] == q, s * a + c * b, m))
+  def sweep(_, nv):
+    n, v = nv
+    for p in range(3):
+      for q in range(p + 1, 4):
+        apq = n[p, q]
+        theta = (n[q, q] - n[p, p]) / jnp.where(apq == 0, 1.0, 2 * apq)
+        t = jnp.where(apq == 0, 0.0, jnp.sign(theta) / (jnp.abs(theta) + jnp.sqrt(theta * theta + 1)))
+        c = 1 / jnp.sqrt(t * t + 1)
+        s = c * t
+        n = rows(cols(n, p, q, c, s), p, q, c, s)
+        v = cols(v, p, q, c, s)
+    return n, v
+  # (a loop over the sweeps, each sweep's six rotations one fusion: unrolled whole, the sampler's compile doubled)
+  n, v = jax.lax.fori_loop(0, sweeps, sweep, (n, v))
+  d = jnp.diagonal(n)
+  top = (d >= jnp.max(d)) & (jnp.cumsum(d >= jnp.max(d)) == 1)
+  w, x, y, z = jnp.sum(jnp.where(top[None], v, 0.0), axis=1)
+  return jnp.stack([jnp.stack([w * w + x * x - y * y - z * z, 2 * (x * y + w * z), 2 * (x * z - w * y)]),
+                    jnp.stack([2 * (x * y - w * z), w * w - x * x + y * y - z * z, 2 * (y * z + w * x)]),
+                    jnp.stack([2 * (x * z + w * y), 2 * (y * z - w * x), w * w - x * x - y * y + z * z])])
+
+
 def _kabsch(mob, ref, w):
   """Weighted rigid align of `mob` onto `ref`, over the dense atom layout."""
   wm = w[..., None].astype(mob.dtype)
@@ -724,6 +767,8 @@ def _kabsch(mob, ref, w):
   h = (a * wm.reshape(-1, 1)).T @ b
   if _on_rocm():
     rot = _horn_rotation(h)
+  elif HORN_UNROLLED:
+    rot = _horn_rotation_unrolled(h)
   else:
     u, _, vt = jnp.linalg.svd(h)
     d = jnp.sign(jnp.linalg.det(u @ vt))
