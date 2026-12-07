@@ -45,6 +45,7 @@ ROW_GEMM = None
 # and v are (num_tokens, num_head, dim), mask (num_tokens,) and pair_logits (num_head, num_tokens, num_tokens); the
 # kernel may return None for a shape it does not take.
 TOKEN_ATTENTION = None
+ATOM_HALF = None  # the half type the atom transformers run in (components/fused_kernels.py sets it), None: as given
 ATOM_ATTENTION = None  # (dtype, key_dim, value_dim) -> the flash kernel in the heads layout, or None
 
 
@@ -910,7 +911,8 @@ def cross_attention(
   kernel = None
   if ATOM_ATTENTION is not None and x_q.ndim == 3 and key_dim == value_dim and not hk.running_init():
     # the atoms' activations are float32; the kernel takes q, k, v and the bias in half and accumulates in float32
-    kernel = ATOM_ATTENTION(jnp.bfloat16, key_dim, value_dim)
+    kdtype = x_q.dtype if x_q.dtype in (jnp.bfloat16, jnp.float16) else jnp.bfloat16
+    kernel = ATOM_ATTENTION(kdtype, key_dim, value_dim)
   if kernel is not None:
     # the flash kernel with every (subset, head) as a head of one row: its bias is a head's own (queries, keys), which
     # is what a subset's pair logits and masks are. The bias is the same at every sampling step.
@@ -919,10 +921,10 @@ def cross_attention(
       total = jnp.broadcast_to(bias, (subsets, config.num_head, queries, keys)).astype(jnp.float32)
       if pair:
         total = total + pair[0].astype(jnp.float32)
-      return jnp.clip(total, -2e4, 2e4).reshape(-1, queries, keys).astype(jnp.bfloat16)
+      return jnp.clip(total, -2e4, 2e4).reshape(-1, queries, keys).astype(kdtype)
     total = unrolled_stack.outside(_bias, bias, *(() if pair_logits is None else (pair_logits,)))
-    heads = lambda a: jnp.swapaxes(a.astype(jnp.bfloat16), 1, 2).reshape(1, subsets * config.num_head, a.shape[1], -1)
-    out = kernel(heads(q), heads(k), heads(v), jnp.zeros((1, 1, 1, keys), jnp.bfloat16), total, key_dim ** (-0.5))
+    heads = lambda a: jnp.swapaxes(a.astype(kdtype), 1, 2).reshape(1, subsets * config.num_head, a.shape[1], -1)
+    out = kernel(heads(q), heads(k), heads(v), jnp.zeros((1, 1, 1, keys), kdtype), total, key_dim ** (-0.5))
     weighted_avg = jnp.swapaxes(out.reshape(subsets, config.num_head, queries, value_dim), 1, 2).astype(x_q.dtype)
   else:
     logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
@@ -981,6 +983,14 @@ class CrossAttTransformer(hk.Module):
       rope_k: tuple[jnp.ndarray, jnp.ndarray] | None = None,
   ) -> jnp.ndarray:
     chai = self.global_config.model == 'chai1'
+    restore = None
+    if ATOM_HALF is not None and unrolled_stack.HOIST and queries_act.dtype == jnp.float32 and not hk.running_init():
+      # the atoms' stack in the trunk's half precision (its inputs arrive float32 and nothing casts them): the
+      # conditioning cast once a fold where it does not change with the step
+      restore = queries_act.dtype
+      half = lambda a: None if a is None else unrolled_stack.outside(lambda b: b.astype(ATOM_HALF), a)
+      queries_act = queries_act.astype(ATOM_HALF)
+      queries_single_cond, keys_single_cond, pair_cond = half(queries_single_cond), half(keys_single_cond), half(pair_cond)
 
     def block(queries_act, pair_logits):
       # chai's atom stack is PARALLEL and re-masks at the top of every block:
@@ -1078,7 +1088,8 @@ class CrossAttTransformer(hk.Module):
               queries_single_cond, name=self.name,
               mask=_trans_mask(self.global_config, queries_mask))
         return queries_act
-      return unrolled_stack.stack(self.config.num_blocks)(od_block)(queries_act)
+      out = unrolled_stack.stack(self.config.num_blocks)(od_block)(queries_act)
+      return out if restore is None else out.astype(restore)
 
     # Precompute pair logits for performance.
     # chai shares this LayerNorm across the stack too (one
@@ -1104,4 +1115,4 @@ class CrossAttTransformer(hk.Module):
     stacked, _ = unrolled_stack.stack(
         self.config.num_blocks, with_per_layer_inputs=True
     )(block)(queries_act, pair_logits)
-    return stacked
+    return stacked if restore is None else stacked.astype(restore)

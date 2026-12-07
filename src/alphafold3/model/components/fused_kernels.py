@@ -354,6 +354,7 @@ def install(enable: bool = True) -> bool:
     from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
     diffusion_transformer.TOKEN_ATTENTION = None
     diffusion_transformer.ATOM_ATTENTION = None
+    diffusion_transformer.ATOM_HALF = None
     diffusion_transformer.ROW_GEMM = None
     unrolled_stack.HOIST = False
     unrolled_stack.reset()
@@ -374,6 +375,8 @@ def install(enable: bool = True) -> bool:
         m.tokamax = shim
     diffusion_transformer.TOKEN_ATTENTION = _token_attention
     diffusion_transformer.ATOM_ATTENTION = _atom_attention
+    import jax.numpy as jnp  # pylint: disable=g-import-not-at-top
+    diffusion_transformer.ATOM_HALF = jnp.float16
     if TOKEN_BLOCK_KERNELS and importlib.util.find_spec('colabfold_kernels.row_gemm') is not None:
         from colabfold_kernels import row_gemm  # pylint: disable=g-import-not-at-top
         diffusion_transformer.ROW_GEMM = row_gemm
