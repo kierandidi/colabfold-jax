@@ -719,8 +719,10 @@ class Transformer(hk.Module):
                 pair_hat, self.config.attention.num_head, pair_cond.dtype,
                 create_offset), [2, 0, 1]), pair_hat)
         if extra_pair_bias is not None:
-          block_pair_logits = block_pair_logits + extra_pair_bias[None].astype(
-              block_pair_logits.dtype)
+          # (neither changes with the sampling step: added where they were made. In the step, every block's sum -
+          #  heads x tokens x tokens each - was written at every step: 800 MB a step at 1,024 structural tokens)
+          block_pair_logits = unrolled_stack.outside(
+              lambda logits, extra: logits + extra[None].astype(logits.dtype), block_pair_logits, extra_pair_bias)
         fused = _kernel_block(
             act, mask, block_pair_logits, single_cond, self.config.attention,
             self.config.num_intermediate_factor, self.global_config, self.name)
