@@ -1011,8 +1011,20 @@ class Model(hk.Module):
               zz, pair_mask, single_act=ss, seq_mask=seq_mask,
               extra_pair_bias=attn_bias)
 
-    z_struct, s_struct = hk.experimental.layer_stack(
-        4, name='structural_token_refiner')(blk)((z_struct, s_struct))
+    from alphafold3.model.components import unrolled_stack, utils as component_utils  # pylint: disable=g-import-not-at-top
+    half = component_utils.compute_dtype(gc)
+    if unrolled_stack.HOIST and half != jnp.float32 and not hk.running_init():
+      # under the fused kernels the refiner runs in the trunk's half precision, as the trunk's own pairformer does:
+      # in float32 no kernel takes its four blocks, and they are four times a trunk block each (the structural
+      # tokens are twice the residues)
+      wide = (z_struct.dtype, s_struct.dtype)
+      with component_utils.bfloat16_context():
+        z_struct, s_struct = hk.experimental.layer_stack(
+            4, name='structural_token_refiner')(blk)((z_struct.astype(half), s_struct.astype(half)))
+      z_struct, s_struct = z_struct.astype(wide[0]), s_struct.astype(wide[1])
+    else:
+      z_struct, s_struct = hk.experimental.layer_stack(
+          4, name='structural_token_refiner')(blk)((z_struct, s_struct))
     return s_struct, z_struct, tf_struct, attn_bias
 
   def __call__(
