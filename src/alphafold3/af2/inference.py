@@ -178,8 +178,13 @@ class AF2ModelRunner:
       if 'apply' not in cache:
         # (cuBLAS for every GEMM, as ColabFold compiles AlphaFold 2 with its fast kernels: XLA's own Triton GEMM
         #  took the triangle contraction at 120 ms of a 522-residue fold where cuBLAS takes 34)
+        # ...and returns only what a prediction reads: the features it was given (`inputs`, `seq`) and the
+        # recycled state (`prev`) are most of the output's bytes - 0.2 s of host copies a fold at 522 residues
+        def passes(params, inputs, key, mp):
+          out = self._runner.apply(params, inputs, key, model_params=mp)
+          return {k: v for k, v in out.items() if k not in ('inputs', 'seq', 'prev')}
         cache['apply'] = jax.jit(
-            lambda params, inputs, key, mp: self._runner.apply(params, inputs, key, model_params=mp),
+            passes,
             compiler_options={'xla_gpu_enable_triton_gemm': False})
       mp_key = ('params', id(model_params))
       if mp_key not in cache:
