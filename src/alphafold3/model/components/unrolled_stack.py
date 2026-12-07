@@ -73,8 +73,21 @@ def _outer_trace(arrays):
   from jax._src import core  # pylint: disable=g-import-not-at-top
   traces = {id(a._trace): a._trace for a in arrays if isinstance(a, core.Tracer)}  # pylint: disable=protected-access
   if len(traces) > 1:
-    return None
-  trace = next(iter(traces.values())) if traces else core.eval_trace
+    # values made at different depths (a mask from the sampler's own trace, pair logits hoisted out to the fold's): the
+    # innermost of them, if every other encloses it - what it reads from further out it closes over, as any nested
+    # function does
+    def ancestors(t):
+      seen = []
+      while t is not None and len(seen) < 64:
+        seen.append(id(t))
+        t = getattr(t, 'parent_trace', None)
+      return seen
+    inner = max(traces.values(), key=lambda t: len(ancestors(t)))
+    if not all(i in ancestors(inner) for i in traces):
+      return None
+    trace = inner
+  else:
+    trace = next(iter(traces.values())) if traces else core.eval_trace
   if trace is core.trace_ctx.trace:
     return None
   if not (trace is core.eval_trace or type(trace).__name__ == 'DynamicJaxprTrace'):

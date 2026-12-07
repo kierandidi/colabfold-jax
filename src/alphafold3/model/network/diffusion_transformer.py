@@ -908,15 +908,19 @@ def cross_attention(
     # rule. Note AF3's own token-level `self_attention` already masks keys alone
     # (`1e9 * (mask - 1)`); the AND form appears ONLY here, where the sliding
     # guarantee was what made it safe.
-    bias = utils.mask_bias(lambda q, k: -1e9 * (
+    make_bias = lambda mq, mk: utils.mask_bias(lambda q, k: -1e9 * (
         (1.0 - q)[..., None, :, None] + (1.0 - k)[..., None, None, :]
-    ), mask_q, mask_k)
+    ), mq, mk)
   else:
-    bias = utils.mask_bias(lambda q, k: (
+    make_bias = lambda mq, mk: utils.mask_bias(lambda q, k: (
         1e9
         * (q - 1.0)[..., None, :, None]
         * (k - 1.0)[..., None, None, :]
-    ), mask_q, mask_k)
+    ), mq, mk)
+  # (made where the masks were made: in a sampling step this bias is the same every step, and made in the step it also
+  #  kept the sum with the pair logits below there - every atom block's bias rebuilt at every step, 165 us of a 4.4 ms
+  #  step for OpenBind-0 at 512 tokens)
+  bias = unrolled_stack.outside(make_bias, mask_q, mask_k)
 
   if pair_mask is not None:
     # chai-1 restricts ATOM attention to atoms of the same token: its
@@ -925,7 +929,7 @@ def cross_attention(
     # every atom attend across the whole 32/128 window, which spreads the
     # softmax over ~80 keys where chai opens ~9 -- an attenuated, blurred
     # average whose damage is intra-residue geometry, not the fold.
-    bias = jnp.where(pair_mask[..., None, :, :], bias, -1e9)
+    bias = unrolled_stack.outside(lambda b, m: jnp.where(m[..., None, :, :], b, -1e9), bias, pair_mask)
 
   x_q = adaptive_layernorm(x_q, single_cond_q, name=f'{name}q',
                            global_config=global_config, atom=True)
@@ -981,7 +985,7 @@ def cross_attention(
   # einsum in float32.
   q = q.astype(jnp.float32)
   k = k.astype(jnp.float32)
-  bias = bias.astype(jnp.float32)
+  bias = unrolled_stack.outside(lambda b: b.astype(jnp.float32), bias)  # (where it was made: a cast in the step is a value of the step)
 
   if rope_q is not None:
     # ESMFold2's atom attention has no pair bias and no learned positional term:
