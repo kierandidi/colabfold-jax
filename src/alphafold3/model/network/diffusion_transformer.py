@@ -405,7 +405,10 @@ def transition_block(
         initializer='relu',
         name=f'{name}ffw_transition1',
     )
-    weights = jnp.reshape(weights, (len(weights), 2, num_intermediates))
+    # (where the weights were made: the reshape, and the two halves the kernel's shim cuts out of it, are then not
+    #  repeated in every block of every sampling step)
+    weights = unrolled_stack.outside(
+        lambda w: jnp.reshape(w, (len(w), 2, num_intermediates)), weights)
     c = tokamax.gated_linear_unit(x=x, weights=weights, activation=jax.nn.swish)
   else:
     x = hm.Linear(

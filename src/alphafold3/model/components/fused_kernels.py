@@ -182,7 +182,8 @@ def gated_linear_unit(x, weights, activation=None, precision=None, **kwargs):
                      f"no kernel for {x.dtype} at [{channels}, {two}, {out_dim}]")(
             x=x, weights=weights, activation=activation, precision=precision)
 
-    gate, projection = weights[:, 0, :], weights[:, 1, :]
+    from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
+    gate, projection = unrolled_stack.outside(lambda w: (w[:, 0, :], w[:, 1, :]), weights)
     zero = jnp.zeros((out_dim,), jnp.float32)
     lead = x.shape[:-1]
     flat = jnp.reshape(x, (-1, channels))
