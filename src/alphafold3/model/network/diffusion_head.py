@@ -613,7 +613,11 @@ class DiffusionHead(hk.Module):
       dtype = utils.compute_dtype(self.global_config, sampler=True)
       act = jnp.asarray(act, dtype=dtype)
       trunk_single_cond = jnp.asarray(trunk_single_cond, dtype=dtype)
-      trunk_pair_cond = jnp.asarray(trunk_pair_cond, dtype=dtype)
+      # (the pair conditioning is the same at every sampling step: cast where it was made, so that what the transformer
+      #  makes of it - its LayerNorm, every block's attention logits - is made once a fold too. Cast here, in the
+      #  step, it was a new array each step and all of that ran 200 times)
+      from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
+      trunk_pair_cond = unrolled_stack.outside(lambda p: jnp.asarray(p, dtype=dtype), trunk_pair_cond)
       sequence_mask = jnp.asarray(sequence_mask, dtype=dtype)
 
       transformer = diffusion_transformer.Transformer(
