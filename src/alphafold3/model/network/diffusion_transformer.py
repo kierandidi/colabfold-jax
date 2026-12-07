@@ -826,14 +826,21 @@ def cross_attention(
     keys_from_queries=None,
     rope_q: tuple[jnp.ndarray, jnp.ndarray] | None = None,
     rope_k: tuple[jnp.ndarray, jnp.ndarray] | None = None,
+    keys_gather=None,
 ) -> jnp.ndarray:
-  """Multihead self-attention."""
+  """Multihead self-attention.
+
+  keys_gather: x_k and single_cond_k come in the QUERIES' layout and k and v are gathered to the keys' after their
+  projections - the keys' adaptive LayerNorm and two projections are per atom, and a key window repeats every atom
+  four times. A padded key is zero either way (the LayerNorm of zeros is zero and neither projection has a bias).
+  """
   # chai-1's atom transformers drop BOTH the gating_query and the output
   # projection: the raw concatenated heads are multiplied by the conditioning
   # gate and that is the whole output. See adaptive_zero_init(project=False).
   chai = global_config.model == 'chai1'
   assert len(mask_q.shape) == len(x_q.shape) - 1, f'{mask_q.shape}, {x_q.shape}'
   assert len(mask_k.shape) == len(x_k.shape) - 1, f'{mask_k.shape}, {x_k.shape}'
+  assert keys_gather is None or keys_from_queries is None
   # bias: ... x heads (1) x query x key
   if global_config.model in model_config.KEY_MASKED_ATOM_ATTENTION:
     # AF3 multiplies the two mask terms, so a pair is only penalised when the query
@@ -907,6 +914,9 @@ def cross_attention(
   k = hm.Linear(
       (config.num_head, key_dim), use_bias=False, name=f'{name}k_projection'
   )(x_k)
+  to_keys = (lambda a: a) if keys_gather is None else (
+      lambda a: atom_layout.convert(keys_gather, a, layout_axes=(-4, -3)))
+  k = to_keys(k)
 
   # RF3 kq_norm: LayerNorm on q and k over the flattened (num_head*key_dim) axis.
   if kq_norm:
@@ -931,9 +941,9 @@ def cross_attention(
     # at the query positions. None for every other model.
     q, k = _rope_qk(q, k, rope_q, rope_k, global_config)
 
-  v = hm.Linear(
+  v = to_keys(hm.Linear(
       (config.num_head, value_dim), use_bias=False, name=f'{name}v_projection'
-  )(x_k)
+  )(x_k))
   kernel = None
   if ATOM_ATTENTION is not None and x_q.ndim == 3 and key_dim == value_dim and not hk.running_init():
     # the atoms' activations are float32; the kernel takes q, k, v and the bias in half and accumulates in float32
@@ -942,7 +952,7 @@ def cross_attention(
   if kernel is not None:
     # the flash kernel with every (subset, head) as a head of one row: its bias is a head's own (queries, keys), which
     # is what a subset's pair logits and masks are. The bias is the same at every sampling step.
-    subsets, queries, keys = x_q.shape[0], x_q.shape[1], x_k.shape[1]
+    subsets, queries, keys = x_q.shape[0], x_q.shape[1], k.shape[1]
     def _bias(bias, *pair):
       total = jnp.broadcast_to(bias, (subsets, config.num_head, queries, keys)).astype(jnp.float32)
       if pair:
@@ -1037,8 +1047,11 @@ class CrossAttTransformer(hk.Module):
             queries_act.dtype)
       block_in = queries_act
 
-      # copy the queries activations to the keys layout
-      keys_act = atom_layout.convert(
+      # copy the queries activations to the keys layout - or, under the kernels, leave that to cross_attention
+      # (keys_gather), which then normalises and projects every atom once
+      late = (ATOM_ATTENTION is not None and unrolled_stack.HOIST and not chai and rope_q is None
+              and not hk.running_init())
+      keys_act = queries_act if late else atom_layout.convert(
           queries_to_keys, queries_act, layout_axes=(-3, -2)
       )
       # cross attention
@@ -1047,11 +1060,12 @@ class CrossAttTransformer(hk.Module):
           x_k=keys_act,  # pyrefly: ignore[bad-argument-type]
           mask_q=queries_mask,
           mask_k=keys_mask,
+          keys_gather=queries_to_keys if late else None,
           config=self.config.attention,
           global_config=self.global_config,
           pair_logits=pair_logits,
           single_cond_q=queries_single_cond,
-          single_cond_k=keys_single_cond,
+          single_cond_k=queries_single_cond if late else keys_single_cond,
           name=self.name,
           pair_mask=pair_mask,
           rope_q=rope_q,
