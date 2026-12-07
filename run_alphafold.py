@@ -477,6 +477,14 @@ _FUSED_KERNELS = flags.DEFINE_bool(
     ' goes to --flash_attention_implementation / --glu_kernel as before. See'
     ' alphafold3/model/components/fused_kernels.py.',
 )
+_ESM_RESIDENT = flags.DEFINE_bool(
+    'esm_resident',
+    False,
+    'ESMFold2 and chai-1: keep the language-model tower\'s weights on the '
+    'accelerator between fold inputs (6.4 GB for ESM-C 6B) instead of uploading '
+    'them for every one - 1.6 s of a 512-token ESMFold2.1 prediction on an A100. '
+    'For a process that folds several inputs and has the memory to spare.',
+)
 _CHAI_ONE_CALL = flags.DEFINE_bool(
     'chai_one_call',
     False,
@@ -1252,6 +1260,7 @@ def _resolve_esm(use_esm, fold_input, model_runner):
     return None, None
   from alphafold3.model import weights as weights_lib
   from alphafold3.model import esm
+  esm.RESIDENT = esm.RESIDENT or _ESM_RESIDENT.value
 
   model_name = model_runner.model_name
   sequences = _protein_sequences(fold_input)

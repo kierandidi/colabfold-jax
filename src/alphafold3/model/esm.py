@@ -392,16 +392,24 @@ def forward(ids, p, dims, all_states=None):
 #
 #     AF3_ESM_DEVICE_CACHE=1        keep them resident
 #     esm.release_device_cache()    hand the memory back
+#     esm.RESIDENT = True           the same, from code (run_alphafold --esm_resident)
 _DEVICE_CACHE = {}
+_DIMS_CACHE = {}
+RESIDENT = False
 
 
 def release_device_cache():
   """Drop any device-resident tower weights. Safe to call when none are held."""
   _DEVICE_CACHE.clear()
+  _DIMS_CACHE.clear()
+
+
+def _resident():
+  return RESIDENT or os.environ.get('AF3_ESM_DEVICE_CACHE') == '1'
 
 
 def _to_device(params, key):
-  if os.environ.get('AF3_ESM_DEVICE_CACHE') != '1':
+  if not _resident():
     return params
   if key not in _DEVICE_CACHE:
     _DEVICE_CACHE[key] = {k: jax.device_put(np.asarray(v))
@@ -555,11 +563,15 @@ def load(model_dir=None, family='esmc', tower=None):
   # The unpacked cache, if a previous run left one. Everything below this point
   # -- decompress, parse, restack, dequantise the small tensors -- produces
   # exactly what it stores.
+  if _resident() and path in _DEVICE_CACHE:
+    # (resident: not the 6 GB read back off the disk cache either, a third of a second a call)
+    return _DEVICE_CACHE[path], _DIMS_CACHE[path]
   cache = _cache_dir(path)
   cached = _read_cache(cache) if (cache and os.environ.get('AF3_ESM_CACHE', '1')
                                   != '0') else None
   if cached is not None:
-    return _to_device(cached, path), _dims_from(cached, family)
+    _DIMS_CACHE[path] = _dims_from(cached, family)
+    return _to_device(cached, path), _DIMS_CACHE[path]
 
   per_block = collections.defaultdict(dict)
   p = {}
@@ -598,7 +610,8 @@ def load(model_dir=None, family='esmc', tower=None):
       p[key] = np.asarray(arr, np.float32)
   if cache and os.environ.get('AF3_ESM_CACHE', '1') != '0':
     _write_cache(cache, p)
-  return _to_device(p, path), _dims_from(p, family)
+  _DIMS_CACHE[path] = _dims_from(p, family)
+  return _to_device(p, path), _DIMS_CACHE[path]
 
 
 def _dims_from(p, family):
@@ -612,7 +625,7 @@ def _dims_from(p, family):
 
 
 def embed(sequences, model_dir=None, family='esmc', tower=None,
-          mask_x=False):
+          mask_x=False, on_device=False):
   """-> the array the consumer wants, BOS/EOS stripped.
 
   ESM-C: (sum(len(s)), n_layers + 1, d_model), every state, for ESMFold2's layer mix.
@@ -630,7 +643,9 @@ def embed(sequences, model_dir=None, family='esmc', tower=None,
   rows = []
   for seq in sequences:
     ids = lm_input_ids(sequence_ids(seq, family, mask_x=mask_x))
-    out = np.asarray(forward(ids, p, dims))
+    out = forward(ids, p, dims)
+    if not on_device:
+      out = np.asarray(out)
     if family == 'esmc':
       rows.append(out[:, 1:-1, :].transpose(1, 0, 2))
     else:
@@ -669,6 +684,10 @@ def embed(sequences, model_dir=None, family='esmc', tower=None,
     # This used to raise rather than fold: the wrapping was described in a
     # docstring and never implemented, while a comment in run_alphafold said it
     # WAS implemented but ungated. It was neither.
+  if on_device:
+    # (the states stay on the accelerator for a consumer that is there too - ESMFold2's shim: 406 MiB at 512 tokens,
+    #  0.2 s to the host and as long back)
+    return jnp.concatenate(rows, axis=0).astype(jnp.float32)
   return np.concatenate(rows, axis=0).astype(np.float32)
 
 
@@ -804,7 +823,7 @@ def lm_pair_for(model_name, sequences, model_dir=None):
   # default_dir at fp32 whatever the MODEL's precision is: a tower is only ever
   # int8 (converters.esm_lm.QUANT_SCHEME), so it has one directory, not one per
   # precision.
-  hidden = embed(list(sequences), weights_lib.default_dir(tower), 'esmc', tower)
+  hidden = embed(list(sequences), weights_lib.default_dir(tower), 'esmc', tower, on_device=True)
   return shim(hidden, load_shim_params(
       model_dir or weights_lib.default_dir(model_name), model_name))
 
