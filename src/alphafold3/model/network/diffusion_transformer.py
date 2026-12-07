@@ -495,8 +495,32 @@ def self_attention(
   value_dim = value_dim // num_head
 
   qk_shape = (num_head, key_dim)
-  q = hm.Linear(qk_shape, use_bias=True, name=f'{name}q_projection')(x)
-  k = hm.Linear(qk_shape, use_bias=False, name=f'{name}k_projection')(x)
+  merged = None
+  if unrolled_stack.HOIST and x.ndim == 2 and not hk.running_init():
+    # q, k, v and the gate's logits as ONE product of x with the four weights side by side (put side by side once a
+    # fold, where the weights live): four launches of a small GEMM a block become one. The parameters are created
+    # under the names the four hm.Linear below create them.
+    def _weights(module, shape, bias=None):
+      with hk.name_scope(f'{name}{module}'):
+        w = hk.get_parameter('weights', shape, x.dtype, hk.initializers.Constant(0.0))
+        return w if bias is None else (w, hk.get_parameter('bias', bias, x.dtype, hk.initializers.Constant(0.0)))
+    wq, bq = _weights('q_projection', (num_channels,) + qk_shape, qk_shape)
+    ws = [wq, _weights('k_projection', (num_channels,) + qk_shape),
+          _weights('v_projection', (num_channels, num_head, value_dim))]
+    if use_gating_query:
+      ws.append(_weights('gating_query', (num_channels, num_head * value_dim)))
+    w_all = unrolled_stack.outside(
+        lambda *ws: jnp.concatenate([w.reshape(num_channels, -1) for w in ws], axis=1), *ws)
+    y = jnp.dot(x, w_all)
+    nq, nv = num_head * key_dim, num_head * value_dim
+    merged = dict(
+        q=(y[:, :nq] + bq.reshape(-1)).reshape((-1,) + qk_shape), k=y[:, nq:2 * nq].reshape((-1,) + qk_shape),
+        v=y[:, 2 * nq:2 * nq + nv].reshape(-1, num_head, value_dim),
+        gate=y[:, 2 * nq + nv:] if use_gating_query else None)
+    q, k = merged['q'], merged['k']
+  else:
+    q = hm.Linear(qk_shape, use_bias=True, name=f'{name}q_projection')(x)
+    k = hm.Linear(qk_shape, use_bias=False, name=f'{name}k_projection')(x)
 
   # RF3 kq_norm: LayerNorm on q and k over the FLATTENED (num_head*key_dim) axis
   # (not per-head), applied after projection and before the key_dim scaling. Only
@@ -524,7 +548,8 @@ def self_attention(
       and x.dtype in (jnp.bfloat16, jnp.float16)):
     kernel = TOKEN_ATTENTION(x.dtype, key_dim, value_dim)
     if kernel is not None:
-      v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
+      v = (merged['v'] if merged is not None else
+           hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x))
       weighted_avg = kernel(q, k, v, mask, pair_logits, key_dim ** (-0.5))
   if weighted_avg is None:
     # In some situations the gradient norms can blow up without running this
@@ -539,7 +564,8 @@ def self_attention(
     weights = jnp.asarray(weights, dtype=x.dtype)
 
     v_shape = (num_head, value_dim)
-    v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
+    v = (merged['v'] if merged is not None else
+         hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x))
     weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
   weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
 
@@ -547,7 +573,7 @@ def self_attention(
   # gate is the conditioning one below. Its trunk pairformer DOES gate here
   # (with the +1 offset), so this cannot be a model-wide branch.
   if use_gating_query:
-    gate_logits = hm.Linear(
+    gate_logits = merged['gate'] if merged is not None else hm.Linear(
         num_head * value_dim,
         bias_init=1.0,
         initializer='zeros',
