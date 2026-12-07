@@ -723,11 +723,14 @@ class GridSelfAttention(hk.Module):
     return act if residual is None else residual + act
 
 
-# the f32 gated projection size above which the triangle multiplication runs by channel blocks
-TRIMUL_BLOCK_BYTES = 8 * 2 ** 30
+# the f32 gated projection size above which the triangle multiplication runs by channel blocks (the fused kernels write
+# bf16 halves, a quarter of it: OpenDDE at 1,024 residues - 2,016 structural tokens, 12.5 GB by this count - folds
+# 33.3 -> 32.0 s on an A100 through them, with the same scratch)
+TRIMUL_BLOCK_BYTES = 16 * 2 ** 30
 # the pair size (its own dtype, 96 GB card; device_scale shrinks it) above which a blocked triangle multiplication's
-# epilogue runs in row slabs in place: 3.4% slower at 2,560 tokens, where nothing needs the memory
-TRIMUL_SLAB_PAIR_BYTES = 8 * 2 ** 30
+# epilogue runs in row slabs in place: 3.4% slower at 2,560 tokens, where nothing needs the memory; level at 2,016
+# (OpenDDE at 1,024 residues), where it takes 3.3 GB off the fold's scratch (24.0 -> 20.7 GiB)
+TRIMUL_SLAB_PAIR_BYTES = 2 * 2 ** 30
 # an epilogue slab, in f32 bytes of its [C, rows, N] input
 TRIMUL_SLAB_BYTES = 2 ** 30
 # the MSA size (its own dtype, 96 GB card) above which the MSA update and the outer product mean's projections run
