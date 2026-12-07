@@ -225,7 +225,10 @@ def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
           eps=0.1 if chai else 1e-5,
       )(x)
     if esm:
-      single_cond = jax.nn.silu(single_cond)
+      # (once for the conditioning, where it was made: an atom block's conditioning does not change with the sampling
+      #  step, and a SiLU taken here, in the step, made everything projected from it part of the step)
+      single_cond = unrolled_stack.shared(
+          (single_cond,), 'silu', lambda: unrolled_stack.outside(jax.nn.silu, single_cond))
     if (not (chai or esm) and unrolled_stack.HOIST and single_cond.ndim >= 2
         and not hk.running_init()):
       # every block's conditioning at once (see _stack_linear): the conditioning's normalisation is shared, and each
@@ -237,8 +240,9 @@ def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
       single_scale = _stack_linear(cond_hat, f'{name}single_cond_scale', x.shape[-1], True, scale=ln_scale)
       single_bias = _stack_linear(cond_hat, f'{name}single_cond_bias', x.shape[-1], False, scale=ln_scale)
       return jax.nn.sigmoid(single_scale) * x + single_bias
-    if chai and unrolled_stack.HOIST and single_cond.ndim >= 2 and not hk.running_init():
-      # chai-1: no LayerNorm on the conditioning and an identity-centred scale; every block's two projections at once
+    if (chai or esm) and unrolled_stack.HOIST and single_cond.ndim >= 2 and not hk.running_init():
+      # chai-1 and ESMFold2's atom blocks: no LayerNorm on the conditioning and an identity-centred scale; every
+      # block's two projections at once - and once a fold where the conditioning does not change with the step
       single_scale = _stack_linear(single_cond, f'{name}single_cond_scale', x.shape[-1], False)
       single_bias = _stack_linear(single_cond, f'{name}single_cond_bias', x.shape[-1], False)
       return (single_scale + 1.0) * x + single_bias
@@ -302,12 +306,16 @@ def adaptive_zero_init(
     # same fused projection supplies the scale and shift in adaptive_layernorm
     # above, which is why only the gate slot needed the branch.
     output = hm.Linear(num_channels, name=f'{name}transition2')(x)
-    cond = hm.Linear(
-        output.shape[-1],
-        initializer='zeros',
-        use_bias=False,
-        name=f'{name}adaptive_zero_cond',
-    )(jax.nn.silu(single_cond))
+    silu_cond = unrolled_stack.shared(
+        (single_cond,), 'silu', lambda: unrolled_stack.outside(jax.nn.silu, single_cond))
+    cond = _stack_linear(silu_cond, f'{name}adaptive_zero_cond', output.shape[-1], False)
+    if cond is None:
+      cond = hm.Linear(
+          output.shape[-1],
+          initializer='zeros',
+          use_bias=False,
+          name=f'{name}adaptive_zero_cond',
+      )(silu_cond)
     output = cond * output
   else:
     output = hm.Linear(num_channels, name=f'{name}transition2')(x)
