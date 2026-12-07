@@ -798,6 +798,39 @@ _bfloat16_default = config_factory.bfloat16_default
 make_model_config = config_factory.make_model_config
 
 
+# Models whose MSA module reads every row of the batch's padded alignment and takes its rows in order (no sampling of
+# its own): for these the rows past the last live one are all masked padding, and --fused_kernels hands the model the
+# live rows only, rounded up to a bucket. Boltz-2 reads its whole merged MSA, 16,384 rows: padded to that, a
+# 512-token fold with no alignment at all spent 0.4 s of 2.3 on the padding on an H100 and did not fit a 40 GB A100.
+# (Tried for AlphaFold 3, OpenBind-0, RoseTTAFold3, Chai-1 and OpenDDE as well: 0-2% faster and their folds of 5CAJ
+# with its alignment moved 0.1-0.5 A from the plain path's - they draw their rows - and Protenix-2 and Mol-1 failed.)
+_LIVE_MSA_MODELS = ('boltz2',)
+_MSA_ROW_BUCKETS = (16, 64, 256, 1024, 2048, 4096, 8192, 16384)
+
+
+def _live_msa_rows(feats, config):
+  """`feats` with the alignment cut to its live rows' bucket, and config.evoformer.num_msa set to it, for the models
+  in _LIVE_MSA_MODELS. The model is traced per input shape and reads num_msa when it is, so each bucket's trace sees
+  its own depth; the model's own draw of rows is then over the bucket's rows, which hold every live one."""
+  if config.global_config.model not in _LIVE_MSA_MODELS or 'msa_mask' not in feats:
+    return feats
+  mask = np.asarray(feats['msa_mask'])
+  full = mask.shape[0]
+  if not hasattr(config, '_full_num_msa'):
+    object.__setattr__(config, '_full_num_msa', config.evoformer.num_msa)
+  live = np.flatnonzero(mask.reshape(full, -1).any(axis=1))
+  rows = int(live[-1]) + 1 if live.size else 1
+  bucket = min(next((b for b in _MSA_ROW_BUCKETS if b >= rows), full), full, config._full_num_msa)  # pylint: disable=protected-access
+  config.evoformer.num_msa = bucket
+  if bucket >= full:
+    return feats
+  feats = dict(feats)
+  for name in ('msa', 'msa_mask', 'deletion_matrix'):
+    if name in feats and np.asarray(feats[name]).shape[0] == full:
+      feats[name] = np.asarray(feats[name])[:bucket]
+  return feats
+
+
 class ModelRunner:
   """Helper class to run structure prediction stages."""
 
@@ -1006,6 +1039,8 @@ class ModelRunner:
   ) -> model.ModelResult:
     """Computes a forward pass of the model on a featurised example."""
     featurised_example = utils.remove_invalidly_typed_feats(featurised_example)
+    if _FUSED_KERNELS.value:
+      featurised_example = _live_msa_rows(featurised_example, self._model_config)
     if self._device is None or self._device == jax.devices()[0]:
       # Host arrays straight into the jitted call, which puts them on its own
       # (the default) device. Put there leaf by leaf first, each of a batch's
