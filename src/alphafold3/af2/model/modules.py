@@ -292,6 +292,11 @@ class Attention(hk.Module):
     slot_w = w
     w = jnp.stack(w, axis=1)
     from colabfold_kernels import layered  # pylint: disable=g-import-not-at-top
+    # one position attended (a single-sequence MSA's columns): the softmax over one key is 1, so the output is the
+    # gated value - only those two slots are projected and no attention runs
+    single = (X if column else Y) == 1 and key_dim == value_dim
+    if single:
+      w, slot_w, bias_w = w[:, 2:], slot_w[2:], None
     if query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     else:
@@ -310,10 +315,17 @@ class Attention(hk.Module):
         nonbatched_bias = b.reshape(-1, X, Y)
         if column:
           nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
-    p = p.reshape(X, Y, -1, num_head, key_dim)
-    kmask = fused.key_mask(mask, column)   # (made outside the layer stack: it depends on the mask alone)
-    out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, sm_scale=key_dim**(-0.5), column=column,
-                                  **({'bias_ready': True} if bias_ready else {}))
+    if single:
+      p = p.reshape(X * Y, -1, num_head, value_dim)
+      out = p[:, 0].astype(jnp.float32)
+      if gate_bias is not None:
+        out = out * jax.nn.sigmoid(p[:, 1].astype(jnp.float32) + gate_bias.astype(jnp.float32))
+      out = out.astype(act.dtype)
+    else:
+      p = p.reshape(X, Y, -1, num_head, key_dim)
+      kmask = fused.key_mask(mask, column)   # (made outside the layer stack: it depends on the mask alone)
+      out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, sm_scale=key_dim**(-0.5), column=column,
+                                    **({'bias_ready': True} if bias_ready else {}))
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
