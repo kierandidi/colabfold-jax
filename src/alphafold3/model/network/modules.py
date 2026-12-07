@@ -1432,12 +1432,29 @@ class PairFormerIteration(hk.Module):
     if self.with_single:
       assert self.config.single_attention is not None
       # chai reads the pair rep entering the block here, not the updated one
-      pair_logits = hm.Linear(
-          self.config.single_attention.num_head,
-          name='single_pair_logits_projection',
-      )(hm.LayerNorm(name='single_pair_logits_norm')(pair_in if parallel else act))
-
-      pair_logits = jnp.transpose(pair_logits, [2, 0, 1])
+      logits_in = pair_in if parallel else act
+      pair_logits = None
+      if (PAIR_PROJECTIONS is not None and logits_in.dtype in (jnp.bfloat16, jnp.float16)
+          and not hk.running_init()):
+        # the LayerNorm and the projection to the heads in one kernel pass over the pair (the pair attention's own
+        # bias kernel): apart, the normed pair was written out, converted to float32 whole and reduced twice - at 256
+        # channels and 512 tokens 1.2 ms a block
+        channels = logits_in.shape[-1]
+        projections = PAIR_PROJECTIONS(logits_in.dtype, channels, 4, channels // 4)
+        if projections is not None:
+          with hk.name_scope('single_pair_logits_norm'):
+            ln = (hk.get_parameter('scale', (channels,), jnp.float32, init=jnp.ones),
+                  hk.get_parameter('offset', (channels,), jnp.float32, init=jnp.zeros))
+          wb, _ = hm.haiku_linear_get_params(
+              logits_in, num_output=self.config.single_attention.num_head, name='single_pair_logits_projection')
+          _, bias, _ = projections[0](logits_in.reshape(-1, channels), *ln, None, wb.astype(logits_in.dtype))
+          pair_logits = bias.reshape(-1, *logits_in.shape[:2])
+      if pair_logits is None:
+        pair_logits = hm.Linear(
+            self.config.single_attention.num_head,
+            name='single_pair_logits_projection',
+        )(hm.LayerNorm(name='single_pair_logits_norm')(logits_in))
+        pair_logits = jnp.transpose(pair_logits, [2, 0, 1])
 
       # OpenDDE's structural-token refiner adds a precomputed pair attention bias
       # (from the token-expander's structural relationships) to the single-attention
