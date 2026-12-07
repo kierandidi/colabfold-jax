@@ -817,7 +817,7 @@ _LIVE_MSA_MODELS = ('boltz2',)
 # alone. With a deep alignment the model's draw of rows runs over the bucket and picks differently (OpenBind-0 on 5CAJ
 # with 7,907 rows: 0.05 -> 0.39 A from the uncut fold), which is a different sample, not a faster one.
 # (not Protenix-2 and Mol-1: something of theirs is still built at the full depth, and the trace fails on its shape)
-_LIVE_MSA_SHALLOW_MODELS = ('openbind0', 'alphafold3', 'rosettafold3', 'chai1', 'opendde', 'intellifold2')
+_LIVE_MSA_SHALLOW_MODELS = ('openbind0', 'alphafold3', 'rosettafold3', 'chai1', 'opendde', 'intellifold2', 'protenix2', 'mol1')
 _LIVE_MSA_SHALLOW_ROWS = 16
 _MSA_ROW_BUCKETS = (16, 64, 256, 1024, 2048, 4096, 8192, 16384)
 

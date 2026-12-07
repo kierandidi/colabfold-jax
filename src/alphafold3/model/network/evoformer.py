@@ -736,6 +736,9 @@ class Evoformer(hk.Module):
     """Processes MSA and returns updated pair activations."""
     dtype = pair_activations.dtype
     if rows_keep is not None:
+      # (drawn for the model's full depth; an alignment cut to its live rows - run_alphafold._live_msa_rows - keeps
+      #  the first of them, and their draws)
+      rows_keep = rows_keep[:msa_batch.mask.shape[0]]
       msa_batch = dataclasses.replace(
           msa_batch, mask=msa_batch.mask * rows_keep[:, None].astype(msa_batch.mask.dtype))
     chai1 = self.global_config.model == 'chai1'
