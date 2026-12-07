@@ -45,6 +45,7 @@ ROW_GEMM = None
 # and v are (num_tokens, num_head, dim), mask (num_tokens,) and pair_logits (num_head, num_tokens, num_tokens); the
 # kernel may return None for a shape it does not take.
 TOKEN_ATTENTION = None
+TOKEN_PACKED = None  # (dtype, head_dim) -> colabfold-kernels' packed attention, or None
 ATOM_HALF = None  # the half type the atom transformers run in (components/fused_kernels.py sets it), None: as given
 ATOM_ATTENTION = None  # (dtype, key_dim, value_dim) -> the flash kernel in the heads layout, or None
 
@@ -227,6 +228,11 @@ def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
       single_scale = _stack_linear(cond_hat, f'{name}single_cond_scale', x.shape[-1], True, scale=ln_scale)
       single_bias = _stack_linear(cond_hat, f'{name}single_cond_bias', x.shape[-1], False, scale=ln_scale)
       return jax.nn.sigmoid(single_scale) * x + single_bias
+    if chai and unrolled_stack.HOIST and single_cond.ndim >= 2 and not hk.running_init():
+      # chai-1: no LayerNorm on the conditioning and an identity-centred scale; every block's two projections at once
+      single_scale = _stack_linear(single_cond, f'{name}single_cond_scale', x.shape[-1], False)
+      single_bias = _stack_linear(single_cond, f'{name}single_cond_bias', x.shape[-1], False)
+      return (single_scale + 1.0) * x + single_bias
     if not (chai or esm):
       single_cond = hm.LayerNorm(
           name=f'{name}single_cond_layer_norm',
@@ -260,6 +266,9 @@ def adaptive_zero_init(
   """
   if not project:
     assert single_cond is not None, 'project=False only makes sense with a gate'
+    cond = _stack_linear(single_cond, f'{name}adaptive_zero_cond', x.shape[-1], True, bias_init=-2.0, sigmoid=True)
+    if cond is not None:
+      return cond * x
     cond = hm.Linear(
         x.shape[-1],
         initializer='zeros',
@@ -518,7 +527,7 @@ def self_attention(
     merged = dict(
         q=(y[:, :nq] + bq.reshape(-1)).reshape((-1,) + qk_shape), k=y[:, nq:2 * nq].reshape((-1,) + qk_shape),
         v=y[:, 2 * nq:2 * nq + nv].reshape(-1, num_head, value_dim),
-        gate=y[:, 2 * nq + nv:] if use_gating_query else None)
+        gate=y[:, 2 * nq + nv:] if use_gating_query else None, y=y, bq=bq)
     q, k = merged['q'], merged['k']
   else:
     q = hm.Linear(qk_shape, use_bias=True, name=f'{name}q_projection')(x)
@@ -546,7 +555,20 @@ def self_attention(
 
   v_shape = (num_head, value_dim)
   weighted_avg = None
-  if (TOKEN_ATTENTION is not None and x.ndim == 2
+  gated = False
+  if (TOKEN_PACKED is not None and merged is not None and use_gating_query and key_dim == value_dim
+      and not kq_norm and rope is None and x.dtype in (jnp.bfloat16, jnp.float16)):
+    packed = TOKEN_PACKED(x.dtype, key_dim)
+    if packed is not None:
+      # the packed kernel reads q, k, v and the gate where the one product wrote them and applies the gate itself
+      hd = num_head * key_dim
+      q_bias = unrolled_stack.outside(
+          lambda b: jnp.concatenate([b.reshape(-1), jnp.zeros((3 * hd,), b.dtype)]), merged['bq'])
+      p = (merged['y'] + q_bias).reshape(1, -1, 4, num_head, key_dim)
+      weighted_avg = packed(p, pair_logits, mask[None] > 0, jnp.full((num_head, key_dim), gate_bias, x.dtype),
+                            sm_scale=key_dim ** (-0.5), column=False)[0]
+      gated = True
+  if (weighted_avg is None and TOKEN_ATTENTION is not None and x.ndim == 2
       and x.dtype in (jnp.bfloat16, jnp.float16)):
     kernel = TOKEN_ATTENTION(x.dtype, key_dim, value_dim)
     if kernel is not None:
@@ -574,7 +596,7 @@ def self_attention(
   # chai-1's diffusion transformers have no gating_query at all -- their only
   # gate is the conditioning one below. Its trunk pairformer DOES gate here
   # (with the +1 offset), so this cannot be a model-wide branch.
-  if use_gating_query:
+  if use_gating_query and not gated:
     gate_logits = merged['gate'] if merged is not None else hm.Linear(
         num_head * value_dim,
         bias_init=1.0,

@@ -333,6 +333,12 @@ def _token_attention(dtype, key_dim, value_dim):
     return attention
 
 
+def _token_packed(dtype, head_dim):
+    """diffusion_transformer.TOKEN_PACKED: the packed attention kernel, without the pairformer's padding trim."""
+    from colabfold_kernels import dispatch as _dispatch, fused_ops  # pylint: disable=g-import-not-at-top
+    return fused_ops.packed_attention(dict(_dispatch(), trim_padding=False), dtype, head_dim, head_dim)
+
+
 def _atom_attention(dtype, key_dim, value_dim):
     """diffusion_transformer.ATOM_ATTENTION: the flash kernel over (1, heads, S, dim) with a bias a head."""
     from colabfold_kernels import dispatch as _dispatch, fused_ops  # pylint: disable=g-import-not-at-top
@@ -354,6 +360,7 @@ def install(enable: bool = True) -> bool:
     from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
     diffusion_transformer.TOKEN_ATTENTION = None
     diffusion_transformer.ATOM_ATTENTION = None
+    diffusion_transformer.TOKEN_PACKED = None
     diffusion_transformer.ATOM_HALF = None
     diffusion_transformer.ROW_GEMM = None
     unrolled_stack.HOIST = False
@@ -375,6 +382,7 @@ def install(enable: bool = True) -> bool:
         m.tokamax = shim
     diffusion_transformer.TOKEN_ATTENTION = _token_attention
     diffusion_transformer.ATOM_ATTENTION = _atom_attention
+    diffusion_transformer.TOKEN_PACKED = _token_packed
     import jax.numpy as jnp  # pylint: disable=g-import-not-at-top
     diffusion_transformer.ATOM_HALF = jnp.float16
     if TOKEN_BLOCK_KERNELS and importlib.util.find_spec('colabfold_kernels.row_gemm') is not None:
