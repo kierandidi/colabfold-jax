@@ -188,7 +188,15 @@ class AF2ModelRunner:
         # for 1.1 s - only what is asked for: the contact probabilities and the aligned error's two [N, N] reductions
         # are made here, and the distogram and the representations follow only when a caller keeps them
         def passes(params, inputs, key, mp, keep_embeddings, keep_distogram):
-          out = self._runner.apply(params, inputs, key, model_params=mp)
+          # every float32 parameter in bfloat16 once, here: what the model asks for in bfloat16 it then takes from
+          # this tree (utils.bfloat16_getter), and what it does not ask for is never computed
+          fused.HALF_PARAMS = {
+              f'{module}/{name}': (v.astype(jnp.bfloat16) if v.dtype == jnp.float32 else None)
+              for module, leaves in mp.items() for name, v in leaves.items()}
+          try:
+            out = self._runner.apply(params, inputs, key, model_params=mp)
+          finally:
+            fused.HALF_PARAMS = None
           out = {k: v for k, v in out.items() if k not in ('inputs', 'seq', 'prev')}
           if not keep_embeddings:
             out.pop('representations', None)

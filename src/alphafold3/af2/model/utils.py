@@ -36,7 +36,16 @@ def bfloat16_getter(next_getter, value, context):
   """Casts float32 to bfloat16 when bfloat16 was originally requested."""
   if context.original_dtype == jnp.bfloat16:
     assert value.dtype == jnp.float32
-    value = value.astype(jnp.bfloat16)
+    from . import fused  # pylint: disable=g-import-not-at-top
+    half = None if fused.HALF_PARAMS is None else fused.HALF_PARAMS.get(context.full_name)
+    if half is not None and half.shape == value.shape:
+      # under the kernels: the parameter as it was cast once, outside every loop (inference.py). haiku's scan hands a
+      # layer stack's body its own copy of the stacked parameters, so a cast made here ran in every block and its
+      # result was no stack colabfold_kernels.layered could register (layer_stack.py) - every block then sliced and
+      # packed its own weights. The same idea as ColabFold's AlphaFold (its half_precision.precast).
+      value = half
+    else:
+      value = value.astype(jnp.bfloat16)
   return next_getter(value)
 
 @contextlib.contextmanager

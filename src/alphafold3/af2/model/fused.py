@@ -15,6 +15,9 @@ import jax.numpy as jnp
 from . import common_modules
 
 KERNELS = None
+# {'module/name': the parameter in bfloat16}, made where the parameters enter the compiled prediction (inference.py)
+# and read by utils.bfloat16_getter while that prediction is traced; None otherwise
+HALF_PARAMS = None
 
 
 def ops():
