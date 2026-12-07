@@ -299,20 +299,25 @@ def _dequantise_records(records):
   return out
 
 
-# the pair track's stacked weights: every one is read in the compute dtype (the pair activations are half precision and
-# components/utils.bfloat16_getter casts a weight to the dtype it is asked for), so storing them so is exact
-_HALF_PAIR_SCOPES = ('trunk_pairformer/pair_transition/', 'trunk_pairformer/triangle_multiplication_',
-                     'trunk_pairformer/pair_attention', 'msa_stack/pair_transition/',
-                     'msa_stack/triangle_multiplication_', 'msa_stack/pair_attention')
+# Stacked weight matrices (a layer stack's, rank 3 and up) are asked for in the compute dtype - the activations they
+# multiply are half precision and components/utils.bfloat16_getter casts a weight to the dtype it is asked for - so
+# storing them so is exact. Not these, which a float32 activation reads: the atom transformers' conditioning
+# projections and the pair-logit projections (found by storing every stacked weight half under a getter that reported
+# each one asked for in another dtype: none else in AlphaFold 3's lineage), and Mol-1's confidence pairformer and single track, which
+# run in float32.
+_FLOAT32_WEIGHTS = ('single_cond_scale', 'single_cond_bias', 'adaptive_zero_cond', 'pair_logits', 'confidence_pairformer',
+                    'single_attention', 'single_transition')
 
 
-def half_pair_track(params, dtype):
-  """params with the pair track's weight matrices stored in dtype: the float32 copy was the largest part of a fold's
-  weights (IntelliFold-2's pair transition alone 576 MB), and the cast the getter made of it a second, half-size copy."""
+def half_stacked_weights(params, dtype):
+  """params with the layer stacks' weight matrices stored in dtype. The float32 copies were most of a fold's weights
+  (IntelliFold-2's 3.2 GB), and the getter's cast of them a second, half-size copy for the whole forward."""
+  if any(scope.startswith('alphafold/') for scope in params):   # AlphaFold 2's own modules: not this getter's
+    return params
   out = {}
   for scope, d in params.items():
-    half = any(s in scope + '/' for s in _HALF_PAIR_SCOPES)
-    out[scope] = {k: (v.astype(dtype) if half and k == 'weights' and getattr(v, 'ndim', 0) >= 3 else v)
+    keep = any(f in scope for f in _FLOAT32_WEIGHTS)
+    out[scope] = {k: (v.astype(dtype) if not keep and k == 'weights' and getattr(v, 'ndim', 0) >= 3 else v)
                   for k, v in d.items()} if isinstance(d, dict) else d
   return out
 
