@@ -423,12 +423,29 @@ def transition_block(
   # the ConditionedTransitionBlock-vs-Transition distinction -- else the conditioner
   # transitions would ask for an a_to_b param the checkpoint doesn't have.
   a_to_b = None
-  if global_config.model == 'boltz2' and single_cond is not None:
+  merged = (global_config.model == 'boltz2' and single_cond is not None and use_glu_kernel and unrolled_stack.HOIST
+            and x.ndim == 2 and not hk.running_init())
+  if merged:
+    # the GLU's two products and Boltz-2's up-gate as ONE product of x with the three weights side by side (put side
+    # by side once a fold): a GLU kernel and a GEMM a block become one GEMM and an element-wise pass. The parameters
+    # are created under the names the two modules below create them.
+    with hk.name_scope(f'{name}ffw_a_to_b'):
+      w3 = hk.get_parameter('weights', (num_channels, num_intermediates), x.dtype, hk.initializers.Constant(0.0))
+    w1, _ = hm.haiku_linear_get_params(
+        x, num_output=num_intermediates * 2, initializer='relu', name=f'{name}ffw_transition1')
+    w = unrolled_stack.outside(lambda w1, w3: jnp.concatenate([w1.astype(w3.dtype), w3], axis=1), w1, w3)
+    h = jnp.dot(x, w)
+    # transition1's output splits as jnp.split(., 2): the activation's half, then the half it multiplies
+    c = (jax.nn.swish(h[:, :num_intermediates].astype(jnp.float32)) * h[:, num_intermediates:2 * num_intermediates]
+         * h[:, 2 * num_intermediates:]).astype(x.dtype)
+  elif global_config.model == 'boltz2' and single_cond is not None:
     a_to_b = hm.Linear(
         num_intermediates, use_bias=False, name=f'{name}ffw_a_to_b'
     )(x)
 
-  if use_glu_kernel:
+  if merged:
+    pass
+  elif use_glu_kernel:
     weights, _ = hm.haiku_linear_get_params(
         x,
         num_output=num_intermediates * 2,
