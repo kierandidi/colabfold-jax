@@ -51,6 +51,12 @@ TOKEN_PACKED_MAX = 640
 TOKEN_PACKED_HALF = None
 TOKEN_PACKED = None  # (dtype, head_dim) -> colabfold-kernels' packed attention, or None
 ATOM_HALF = None  # the half type the atom transformers run in (components/fused_kernels.py sets it), None: as given
+# ...its GEMM operands and attention only: the activation each block adds into stays float32, as colabfold-cuda keeps it. The
+# stack's adaptive LayerNorms read that float32 activation and hand their output on in ATOM_HALF (_ATOM_OPERAND, set while
+# an atom transformer is being traced). Carried in float16 the residual itself was 1.5x the float32 run's own run-to-run
+# spread at the last sampling steps and up to 1.7 A a step off above sigma 300 A (OpenBind-0, 6MRR, each step restarted from
+# the float32 run's state); with a float32 residual both are at that spread.
+_ATOM_OPERAND = None
 ATOM_ATTENTION = None  # (dtype, key_dim, value_dim) -> the flash kernel in the heads layout, or None
 
 
@@ -184,7 +190,23 @@ def _kernel_block(act, mask, pair_logits, single_cond, config, num_intermediate_
   return rg.row_gemm(h, w2, prep='none', epi='gres', z=zero, res=act, name='transition_down')
 
 
+def _with_operand(dtype, fn):
+  """fn(), traced with the atom transformers' operand type set to dtype."""
+  global _ATOM_OPERAND
+  before, _ATOM_OPERAND = _ATOM_OPERAND, dtype
+  try:
+    return fn()
+  finally:
+    _ATOM_OPERAND = before
+
+
 def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
+  """Adaptive LayerNorm; inside an atom transformer under ATOM_HALF, its output in that type (see _ATOM_OPERAND)."""
+  y = _adaptive_layernorm(x, single_cond, name, global_config, atom)
+  return y.astype(_ATOM_OPERAND) if _ATOM_OPERAND is not None and y.dtype == jnp.float32 else y
+
+
+def _adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
   """Adaptive LayerNorm."""
   # Adopted from Scalable Diffusion Models with Transformers
   # https://arxiv.org/abs/2212.09748
@@ -1048,14 +1070,13 @@ class CrossAttTransformer(hk.Module):
       rope_k: tuple[jnp.ndarray, jnp.ndarray] | None = None,
   ) -> jnp.ndarray:
     chai = self.global_config.model == 'chai1'
-    restore = None
+    restore = operand = None
     if ATOM_HALF is not None and unrolled_stack.HOIST and queries_act.dtype == jnp.float32 and not hk.running_init():
-      # the atoms' stack in the trunk's half precision (its inputs arrive float32 and nothing casts them): the
-      # conditioning cast once a fold where it does not change with the step
+      # the atoms' stack's products and attention in half precision (see _ATOM_OPERAND). Its conditioning stays float32:
+      # the adaptive LayerNorms' modulations and the pair logits are made from it in float32 - once a fold where they
+      # do not change with the step - and only what they are applied to is handed on in half
       restore = queries_act.dtype
-      half = lambda a: None if a is None else unrolled_stack.outside(lambda b: b.astype(ATOM_HALF), a)
-      queries_act = queries_act.astype(ATOM_HALF)
-      queries_single_cond, keys_single_cond, pair_cond = half(queries_single_cond), half(keys_single_cond), half(pair_cond)
+      operand = ATOM_HALF
 
     def block(queries_act, pair_logits):
       # chai's atom stack is PARALLEL and re-masks at the top of every block:
@@ -1164,7 +1185,7 @@ class CrossAttTransformer(hk.Module):
               queries_single_cond, name=self.name,
               mask=_trans_mask(self.global_config, queries_mask))
         return queries_act
-      out = unrolled_stack.stack(self.config.num_blocks)(od_block)(queries_act)
+      out = _with_operand(operand, lambda: unrolled_stack.stack(self.config.num_blocks)(od_block)(queries_act))
       return out if restore is None else out.astype(restore)
 
     # Precompute pair logits for performance.
@@ -1188,7 +1209,7 @@ class CrossAttTransformer(hk.Module):
       return jnp.transpose(pair_logits, [3, 0, 4, 1, 2])
     pair_logits = unrolled_stack.outside(logits, pair_cond)
 
-    stacked, _ = unrolled_stack.stack(
+    stacked, _ = _with_operand(operand, lambda: unrolled_stack.stack(
         self.config.num_blocks, with_per_layer_inputs=True
-    )(block)(queries_act, pair_logits)
+    )(block)(queries_act, pair_logits))
     return stacked if restore is None else stacked.astype(restore)
