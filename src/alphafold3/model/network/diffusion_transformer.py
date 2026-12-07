@@ -58,6 +58,9 @@ ATOM_HALF = None  # the half type the atom transformers run in (components/fused
 # the float32 run's state); with a float32 residual both are at that spread.
 _ATOM_OPERAND = None
 ATOM_ATTENTION = None  # (dtype, key_dim, value_dim) -> the flash kernel in the heads layout, or None
+# ATOM_LOCAL_ATTENTION(queries, keys, head_dim) -> f(q, k, v, idx, gather_mask, bias, *, scale), the atom attention with
+# its key windows gathered inside the kernel (k and v in the queries' layout), or None
+ATOM_LOCAL_ATTENTION = None
 
 
 def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None, sigmoid=False):
@@ -1010,7 +1013,13 @@ def cross_attention(
   k = hm.Linear(
       (config.num_head, key_dim), use_bias=False, name=f'{name}k_projection'
   )(x_k)
-  to_keys = (lambda a: a) if keys_gather is None else (
+  # k and v left in the queries' layout when a kernel reads the key windows itself (its gather is convert's: the rows
+  # by index, times the mask); not with RF3's key norm or ESMFold2's rotary, which act on the gathered keys
+  local = None
+  if (ATOM_LOCAL_ATTENTION is not None and keys_gather is not None and not kq_norm and rope_q is None
+      and x_q.ndim == 3 and key_dim == value_dim and not hk.running_init()):
+    local = ATOM_LOCAL_ATTENTION(x_q.shape[1], keys_gather.gather_idxs.shape[-1], key_dim)
+  to_keys = (lambda a: a) if keys_gather is None or local is not None else (
       lambda a: atom_layout.convert(keys_gather, a, layout_axes=(-4, -3)))
   k = to_keys(k)
 
@@ -1041,11 +1050,23 @@ def cross_attention(
       (config.num_head, value_dim), use_bias=False, name=f'{name}v_projection'
   )(x_k))
   kernel = None
-  if ATOM_ATTENTION is not None and x_q.ndim == 3 and key_dim == value_dim and not hk.running_init():
+  if local is not None:
+    subsets, queries, keys = x_q.shape[0], x_q.shape[1], keys_gather.gather_idxs.shape[-1]
+    def _local_bias(bias, *pair):
+      total = jnp.broadcast_to(bias, (subsets, config.num_head, queries, keys)).astype(jnp.float32)
+      if pair:
+        total = total + pair[0].astype(jnp.float32)
+      return jnp.clip(total, -2e4, 2e4).reshape(-1, queries, keys).astype(jnp.float16)
+    total = unrolled_stack.outside(_local_bias, bias, *(() if pair_logits is None else (pair_logits,)))
+    weighted_avg = local(q, k, v, keys_gather.gather_idxs, keys_gather.gather_mask, total,
+                         scale=key_dim ** (-0.5)).astype(x_q.dtype)
+  elif ATOM_ATTENTION is not None and x_q.ndim == 3 and key_dim == value_dim and not hk.running_init():
     # the atoms' activations are float32; the kernel takes q, k, v and the bias in half and accumulates in float32
     kdtype = x_q.dtype if x_q.dtype in (jnp.bfloat16, jnp.float16) else jnp.bfloat16
     kernel = ATOM_ATTENTION(kdtype, key_dim, value_dim)
-  if kernel is not None:
+  if local is not None:
+    pass
+  elif kernel is not None:
     # the flash kernel with every (subset, head) as a head of one row: its bias is a head's own (queries, keys), which
     # is what a subset's pair logits and masks are. The bias is the same at every sampling step.
     subsets, queries, keys = x_q.shape[0], x_q.shape[1], k.shape[1]

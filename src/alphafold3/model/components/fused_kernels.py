@@ -368,6 +368,20 @@ def _atom_attention(dtype, key_dim, value_dim):
     return fused_ops.attention(_dispatch(), dtype, key_dim, value_dim, layout="heads")
 
 
+def _atom_local_attention(queries, keys, head_dim):
+    """diffusion_transformer.ATOM_LOCAL_ATTENTION: the atom attention reading its key windows by index (local_attn)."""
+    from colabfold_kernels.device import compute_capability  # pylint: disable=g-import-not-at-top
+    try:
+        from colabfold_kernels import local_attn  # pylint: disable=g-import-not-at-top
+    except ImportError:
+        return None
+    # (the A100: 88 -> 56 us a call, the gathers it saves included; OpenBind-0 1.95 -> 1.93 s, Protenix-2 3.83 -> 3.78 s at 512
+    #  tokens; level on a GH200, where the flash kernel is not the bottleneck)
+    if compute_capability() != 80 or not local_attn.supported(queries, keys, head_dim):
+        return None
+    return local_attn.local_attention
+
+
 def install(enable: bool = True) -> bool:
     """Put colabfold-kernels under the model, or take it out again. True when the kernels are in.
 
@@ -383,6 +397,7 @@ def install(enable: bool = True) -> bool:
     from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
     diffusion_transformer.TOKEN_ATTENTION = None
     diffusion_transformer.ATOM_ATTENTION = None
+    diffusion_transformer.ATOM_LOCAL_ATTENTION = None
     diffusion_transformer.TOKEN_PACKED = None
     diffusion_transformer.TOKEN_PACKED_HALF = None
     diffusion_transformer.ATOM_HALF = None
@@ -406,6 +421,7 @@ def install(enable: bool = True) -> bool:
         m.tokamax = shim
     diffusion_transformer.TOKEN_ATTENTION = _token_attention
     diffusion_transformer.ATOM_ATTENTION = _atom_attention
+    diffusion_transformer.ATOM_LOCAL_ATTENTION = _atom_local_attention
     diffusion_transformer.TOKEN_PACKED = _token_packed
     diffusion_transformer.TOKEN_PACKED_HALF = _token_packed_half
     import jax.numpy as jnp  # pylint: disable=g-import-not-at-top
