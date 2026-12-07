@@ -84,20 +84,25 @@ def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None, 
       b_all = rest.pop(0) if use_bias else None
       if scale is not None:
         w_all = rest.pop(0).astype(jnp.float32)[..., :, None] * w_all.astype(jnp.float32)
-      return w_all.astype(dtype), None if b_all is None else b_all.astype(dtype)
+      # every block's weights side by side, [k, blocks * c]: one plain product, no batched one and no transpose
+      blocks = w_all.shape[:-2]
+      w_flat = jnp.moveaxis(w_all.reshape((-1, cs, num_out)), 0, 1).reshape(cs, -1)
+      return w_flat.astype(dtype), None if b_all is None else b_all.reshape(-1).astype(dtype), blocks
     return unrolled_stack.outside(fold, *roots)
-  w_all, b_all = unrolled_stack.shared(roots, ('weights', str(dtype)), weights)
+  w_all, b_all, blocks = unrolled_stack.shared(roots, ('weights', str(dtype)), weights)
 
   def project():
     # (where x was made: an atom transformer's conditioning does not depend on the sampling step, so its projections
     #  are then made once a fold; a token transformer's does, and they are made here, once a step)
     def product(x):
-      y = jnp.einsum('nk,...kc->...nc', x.reshape(-1, cs), w_all)
-      y = y if b_all is None else y + b_all[..., None, :]
+      y = jnp.dot(x.reshape(-1, cs), w_all)
+      y = y if b_all is None else y + b_all
       return jax.nn.sigmoid(y) if sigmoid else y
     return unrolled_stack.outside(product, x_in)
   # (keyed on the caller's array: the reshape above makes a new one at every call)
-  return unrolled_stack.shared((x_in, w_all), ('project', sigmoid), project)[index].reshape(lead + (num_out,))
+  flat = int(np.ravel_multi_index(index, blocks)) * num_out
+  return unrolled_stack.shared((x_in, w_all), ('project', sigmoid), project)[:, flat:flat + num_out].reshape(
+      lead + (num_out,))
 
 
 def _kernel_block(act, mask, pair_logits, single_cond, config, num_intermediate_factor, global_config, name):
