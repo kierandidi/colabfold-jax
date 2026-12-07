@@ -1688,8 +1688,21 @@ def _attach_lm_pair(batch, lm_pair, fold_input=None):
   A pair rep covering only the protein tokens is scattered into the full token grid with zeros elsewhere. Native
   ESMFold2 instead runs its shim over every token, zero hidden states off protein; `_attach_lm_hidden` does that.
   """
-  lm = np.asarray(lm_pair, np.float32)
   n = np.asarray(batch['token_index']).shape[-1]
+  if fold_input is not None and not isinstance(lm_pair, np.ndarray) and hasattr(lm_pair, 'devices'):
+    # a device array (esm.lm_pair_for's) stays on the device: through the host it was a 268 MB copy at 512 tokens, a
+    # numpy scatter of it once per seed and the upload again inside inference - 0.13 s of a 2.2 s ESMFold2.1 fold
+    import jax.numpy as jnp  # pylint: disable=g-import-not-at-top
+    idxs, rows, n_residues = _protein_lm_indices(batch, fold_input)
+    if tuple(lm_pair.shape[:2]) != (n_residues, n_residues):
+      raise ValueError(f'lm_pair is {tuple(lm_pair.shape[:2])} but expected '
+                       f'{n_residues} input protein residues on both axes')
+    lm = jnp.asarray(lm_pair, jnp.float32)
+    if not (n_residues == n and np.array_equal(idxs, np.arange(n)) and np.array_equal(rows, np.arange(n))):
+      lm = jnp.zeros((n, n, lm.shape[-1]), jnp.float32).at[jnp.ix_(idxs, idxs)].set(lm[jnp.ix_(rows, rows)])
+    batch['lm_pair'] = lm
+    return batch
+  lm = np.asarray(lm_pair, np.float32)
   if fold_input is not None:
     idxs, rows, n_residues = _protein_lm_indices(batch, fold_input)
     if lm.shape[:2] != (n_residues, n_residues):
