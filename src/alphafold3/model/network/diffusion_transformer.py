@@ -45,6 +45,7 @@ ROW_GEMM = None
 # and v are (num_tokens, num_head, dim), mask (num_tokens,) and pair_logits (num_head, num_tokens, num_tokens); the
 # kernel may return None for a shape it does not take.
 TOKEN_ATTENTION = None
+ATOM_ATTENTION = None  # (dtype, key_dim, value_dim) -> the flash kernel in the heads layout, or None
 
 
 def _stack_linear(x, module_name, num_out, use_bias, bias_init=0.0, scale=None, sigmoid=False):
@@ -903,16 +904,33 @@ def cross_attention(
     # at the query positions. None for every other model.
     q, k = _rope_qk(q, k, rope_q, rope_k, global_config)
 
-  logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
-  if pair_logits is not None:
-    logits += pair_logits
-  weights = jax.nn.softmax(logits, axis=-1)
-  weights = jnp.asarray(weights, dtype=x_q.dtype)
-
   v = hm.Linear(
       (config.num_head, value_dim), use_bias=False, name=f'{name}v_projection'
   )(x_k)
-  weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
+  kernel = None
+  if ATOM_ATTENTION is not None and x_q.ndim == 3 and key_dim == value_dim and not hk.running_init():
+    # the atoms' activations are float32; the kernel takes q, k, v and the bias in half and accumulates in float32
+    kernel = ATOM_ATTENTION(jnp.bfloat16, key_dim, value_dim)
+  if kernel is not None:
+    # the flash kernel with every (subset, head) as a head of one row: its bias is a head's own (queries, keys), which
+    # is what a subset's pair logits and masks are. The bias is the same at every sampling step.
+    subsets, queries, keys = x_q.shape[0], x_q.shape[1], x_k.shape[1]
+    def _bias(bias, *pair):
+      total = jnp.broadcast_to(bias, (subsets, config.num_head, queries, keys)).astype(jnp.float32)
+      if pair:
+        total = total + pair[0].astype(jnp.float32)
+      return jnp.clip(total, -2e4, 2e4).reshape(-1, queries, keys).astype(jnp.bfloat16)
+    total = unrolled_stack.outside(_bias, bias, *(() if pair_logits is None else (pair_logits,)))
+    heads = lambda a: jnp.swapaxes(a.astype(jnp.bfloat16), 1, 2).reshape(1, subsets * config.num_head, a.shape[1], -1)
+    out = kernel(heads(q), heads(k), heads(v), jnp.zeros((1, 1, 1, keys), jnp.bfloat16), total, key_dim ** (-0.5))
+    weighted_avg = jnp.swapaxes(out.reshape(subsets, config.num_head, queries, value_dim), 1, 2).astype(x_q.dtype)
+  else:
+    logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
+    if pair_logits is not None:
+      logits += pair_logits
+    weights = jax.nn.softmax(logits, axis=-1)
+    weights = jnp.asarray(weights, dtype=x_q.dtype)
+    weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
   weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
 
   if not chai:

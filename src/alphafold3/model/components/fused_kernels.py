@@ -333,6 +333,12 @@ def _token_attention(dtype, key_dim, value_dim):
     return attention
 
 
+def _atom_attention(dtype, key_dim, value_dim):
+    """diffusion_transformer.ATOM_ATTENTION: the flash kernel over (1, heads, S, dim) with a bias a head."""
+    from colabfold_kernels import dispatch as _dispatch, fused_ops  # pylint: disable=g-import-not-at-top
+    return fused_ops.attention(_dispatch(), dtype, key_dim, value_dim, layout="heads")
+
+
 def install(enable: bool = True) -> bool:
     """Put colabfold-kernels under the model, or take it out again. True when the kernels are in.
 
@@ -347,6 +353,7 @@ def install(enable: bool = True) -> bool:
     from alphafold3.model.network import diffusion_transformer  # pylint: disable=g-import-not-at-top
     from alphafold3.model.components import unrolled_stack  # pylint: disable=g-import-not-at-top
     diffusion_transformer.TOKEN_ATTENTION = None
+    diffusion_transformer.ATOM_ATTENTION = None
     diffusion_transformer.ROW_GEMM = None
     unrolled_stack.HOIST = False
     unrolled_stack.reset()
@@ -366,6 +373,7 @@ def install(enable: bool = True) -> bool:
     for m in callers:
         m.tokamax = shim
     diffusion_transformer.TOKEN_ATTENTION = _token_attention
+    diffusion_transformer.ATOM_ATTENTION = _atom_attention
     if TOKEN_BLOCK_KERNELS and importlib.util.find_spec('colabfold_kernels.row_gemm') is not None:
         from colabfold_kernels import row_gemm  # pylint: disable=g-import-not-at-top
         diffusion_transformer.ROW_GEMM = row_gemm
