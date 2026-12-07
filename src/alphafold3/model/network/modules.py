@@ -581,9 +581,16 @@ class GridSelfAttention(hk.Module):
     kernels = self._ln_projection_kernels(act) if packed else None
     # past the chunking length only the fused path stays packed: whole, or a slab of rows (columns) at a time once
     # the projection outgrows packed_slab_bytes (parameters fetched once: a repeated hk.name_scope gets a fresh name)
-    packed = packed and (chunk_size is None or kernels is not None)
-    fused = self._projection_params(act) if kernels is not None and chunk_size is not None else None
     slab_bytes, part_bytes = packed_slab_bytes()
+    # ...and the unfused one (LayerNorm, one product, the packed kernel) while its whole projection fits what a slab
+    # may take: at 384 and 512 channels no fused projection kernel exists, and the stock path beyond this point -
+    # separate q/k/v products, whole-pair transposes, the attention a chunk at a time - was 2.2 s of an 11.2 s
+    # IntelliFold-2 fold at 512 tokens on an A100
+    heads = self.config.num_head
+    width = heads * (self.config.qkv_dim or max(act.shape[-1] // heads, 16))
+    whole = act.shape[0] * act.shape[1] * 4 * width * act.dtype.itemsize <= slab_bytes
+    packed = packed and (chunk_size is None or kernels is not None or whole)
+    fused = self._projection_params(act) if kernels is not None and chunk_size is not None else None
     slabs = fused is not None and act.shape[0] * act.shape[1] * fused[2][0].size * act.dtype.itemsize > slab_bytes
     if slabs:
       nonbatched_bias = self._pair_bias(act, kernels[1], fused, keep)
