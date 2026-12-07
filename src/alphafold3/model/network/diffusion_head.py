@@ -159,6 +159,11 @@ class SampleConfig(base_config.BaseConfig):
   noise_scale: float = 1.003
   step_scale: float = 1.5
   num_samples: int = 1
+  # chai-1 only: one denoiser call a step in place of chai-lab's two. Taking the
+  # second call's prediction as the first's makes its slope the first's exactly,
+  # and the step is then the exponential update at scale 2:
+  # x = noisy + ((sigma / t_hat)^2 - 1) (noisy - D). colabfold-cuda's default.
+  chai_one_call: bool = False
   # Keep every denoising step, not just the last one.
   return_trajectory: bool = False
   # Return the step body and initial carry instead of running the loop, so the
@@ -837,7 +842,11 @@ def make_denoising_body(denoising_step, mask, config, global_config, chai,
     grad = (positions_noisy - positions_denoised) / t_hat
 
     d_t = noise_level - t_hat
-    if chai:
+    if chai and config.chai_one_call:
+      positions_out = positions_noisy + (
+          jnp.square(noise_level / t_hat) - 1.0) * (
+              positions_noisy - positions_denoised)
+    elif chai:
       # chai's second-order step, copied verbatim rather than tidied. Note it
       # ADDS the averaged correction to the already-Euler-updated position
       # instead of replacing the Euler term, so the total move is

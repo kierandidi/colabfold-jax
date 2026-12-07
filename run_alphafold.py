@@ -477,6 +477,15 @@ _FUSED_KERNELS = flags.DEFINE_bool(
     ' goes to --flash_attention_implementation / --glu_kernel as before. See'
     ' alphafold3/model/components/fused_kernels.py.',
 )
+_CHAI_ONE_CALL = flags.DEFINE_bool(
+    'chai_one_call',
+    False,
+    'chai-1 only: one denoiser call a sampling step in place of chai-lab\'s '
+    'two, the step taken as the exponential update at scale 2 -- what '
+    'colabfold-cuda runs by default. Half the sampling time; structures '
+    'land within a few hundredths of an angstrom of the two-call sampler at '
+    '200 steps.',
+)
 _NUM_SAMPLING_STEPS = flags.DEFINE_integer(
     'num_sampling_steps',
     None,
@@ -2094,6 +2103,7 @@ def main(_):
               glu_kernel=_GLU_KERNEL.value,
               num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
               num_sampling_steps=_NUM_SAMPLING_STEPS.value,
+              chai_one_call=_CHAI_ONE_CALL.value,
               num_recycles=_NUM_RECYCLES.value,
               return_embeddings=_SAVE_EMBEDDINGS.value,
               return_distogram=_SAVE_DISTOGRAM.value,

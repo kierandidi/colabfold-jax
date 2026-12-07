@@ -56,6 +56,7 @@ def make_model_config(
     glu_kernel: str = 'auto',
     num_diffusion_samples: int = 5,
     num_sampling_steps: int | None = None,
+    chai_one_call: bool = False,
     num_recycles: int = 10,
     return_embeddings: bool = False,
     return_distogram: bool = False,
@@ -88,6 +89,8 @@ def make_model_config(
   # IDENTICAL structures, which is how this was caught.
   if num_sampling_steps is not None:
     config.heads.diffusion.eval.steps = num_sampling_steps
+  if chai_one_call:
+    config.heads.diffusion.eval.chai_one_call = True
   # HOW MANY MSA ROWS THE TRUNK SEES. Featurisation always hands over a fixed
   # 16384-row buffer (pipeline.msa_crop_size) and the trunk subsamples to this,
   # keeping the query at row 0. Lowering it is the one MSA knob a user can turn.
