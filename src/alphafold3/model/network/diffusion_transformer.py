@@ -46,6 +46,9 @@ ROW_GEMM = None
 # kernel may return None for a shape it does not take.
 TOKEN_ATTENTION = None
 TOKEN_PACKED_MAX = 640
+# TOKEN_PACKED_HALF(rows, head_dim) -> f(pair logits [heads, rows, rows]) making the packed kernel's ready float16 bias, or None
+# where the kernel's softmax is not the float16 one
+TOKEN_PACKED_HALF = None
 TOKEN_PACKED = None  # (dtype, head_dim) -> colabfold-kernels' packed attention, or None
 ATOM_HALF = None  # the half type the atom transformers run in (components/fused_kernels.py sets it), None: as given
 ATOM_ATTENTION = None  # (dtype, key_dim, value_dim) -> the flash kernel in the heads layout, or None
@@ -574,8 +577,17 @@ def self_attention(
       q_bias = unrolled_stack.outside(
           lambda b: jnp.concatenate([b.reshape(-1), jnp.zeros((3 * hd,), b.dtype)]), merged['bq'])
       p = (merged['y'] + q_bias).reshape(1, -1, 4, num_head, key_dim)
-      weighted_avg = packed(p, pair_logits, mask[None] > 0, jnp.full((num_head, key_dim), gate_bias, x.dtype),
-                            sm_scale=key_dim ** (-0.5), column=False)[0]
+      ready = None if TOKEN_PACKED_HALF is None or pair_logits is None else TOKEN_PACKED_HALF(x.shape[0], key_dim)
+      if ready is not None:
+        # the kernel's float16 softmax (as the pairformer's projection feeds it): p in float16, and the pair's logits
+        # - the same at every sampling step - in the form the kernel reads, made once a fold
+        weighted_avg = packed(
+            p.astype(jnp.float16), unrolled_stack.outside(ready, pair_logits), mask[None] > 0,
+            jnp.full((num_head, key_dim), gate_bias, jnp.float16), sm_scale=key_dim ** (-0.5), column=False,
+            bias_ready=True)[0].astype(x.dtype)
+      else:
+        weighted_avg = packed(p, pair_logits, mask[None] > 0, jnp.full((num_head, key_dim), gate_bias, x.dtype),
+                              sm_scale=key_dim ** (-0.5), column=False)[0]
       gated = True
   if (weighted_avg is None and TOKEN_ATTENTION is not None and x.ndim == 2
       and x.dtype in (jnp.bfloat16, jnp.float16)):

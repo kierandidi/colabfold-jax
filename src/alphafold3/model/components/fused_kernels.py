@@ -339,6 +339,23 @@ def _token_packed(dtype, head_dim):
     return fused_ops.packed_attention(dict(_dispatch(), trim_padding=False), dtype, head_dim, head_dim)
 
 
+def _token_packed_half(rows, head_dim):
+    """diffusion_transformer.TOKEN_PACKED_HALF: the packed kernel's ready bias where its softmax runs in float16."""
+    from colabfold_kernels import dispatch as _dispatch, fused_ops, packed_attn  # pylint: disable=g-import-not-at-top
+    config = dict(_dispatch(), trim_padding=False)
+    from colabfold_kernels.device import compute_capability  # pylint: disable=g-import-not-at-top
+    # (the A100 only: OpenBind-0 at 512 tokens 2.28 -> 2.25 s there, 1.19 -> 1.21 s on a GH200)
+    if not fused_ops.half_attention(config) or compute_capability() != 80:
+        return None
+    stride = packed_attn.bias_stride(rows)
+
+    def ready(bias):
+        import jax.numpy as jnp
+        half = (bias.astype(jnp.float32) * -packed_attn.LOG2E).astype(jnp.float16)
+        return jnp.pad(half, ((0, 0), (0, 0), (0, stride - rows)))
+    return ready
+
+
 def _atom_attention(dtype, key_dim, value_dim):
     """diffusion_transformer.ATOM_ATTENTION: the flash kernel over (1, heads, S, dim) with a bias a head."""
     from colabfold_kernels import dispatch as _dispatch, fused_ops  # pylint: disable=g-import-not-at-top
@@ -361,6 +378,7 @@ def install(enable: bool = True) -> bool:
     diffusion_transformer.TOKEN_ATTENTION = None
     diffusion_transformer.ATOM_ATTENTION = None
     diffusion_transformer.TOKEN_PACKED = None
+    diffusion_transformer.TOKEN_PACKED_HALF = None
     diffusion_transformer.ATOM_HALF = None
     diffusion_transformer.ROW_GEMM = None
     unrolled_stack.HOIST = False
@@ -383,6 +401,7 @@ def install(enable: bool = True) -> bool:
     diffusion_transformer.TOKEN_ATTENTION = _token_attention
     diffusion_transformer.ATOM_ATTENTION = _atom_attention
     diffusion_transformer.TOKEN_PACKED = _token_packed
+    diffusion_transformer.TOKEN_PACKED_HALF = _token_packed_half
     import jax.numpy as jnp  # pylint: disable=g-import-not-at-top
     diffusion_transformer.ATOM_HALF = jnp.float16
     if TOKEN_BLOCK_KERNELS and importlib.util.find_spec('colabfold_kernels.row_gemm') is not None:
