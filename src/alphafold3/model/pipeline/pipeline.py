@@ -194,6 +194,8 @@ class WholePdbPipeline:
       templates_by_chain_id: Mapping[str, Sequence[folding_input.Template]],
       random_seed: int | None = None,
       ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
+      query_sequence_by_chain_id: Mapping[str, str] | None = None,
+      entity_aliases: Mapping[str, str] | None = None,
   ) -> feat_batch.Batch:
     """Computes features for a structure and associated MSAs/templates."""
     if random_seed is None:
@@ -324,6 +326,7 @@ class WholePdbPipeline:
     # Extract per-token features
     batch_token_features = features.TokenFeatures.compute_features(
         all_tokens=all_tokens,
+        entity_aliases=entity_aliases,
         padding_shapes=padding_shapes,
     )
 
@@ -367,6 +370,7 @@ class WholePdbPipeline:
         logging_name=logging_name,
         max_paired_sequence_per_species=self._config.max_paired_sequence_per_species,
         resolve_msa_overlaps=self._config.resolve_msa_overlaps,
+        query_sequence_by_chain_id=query_sequence_by_chain_id,
     )
 
     # Create template features
@@ -479,7 +483,7 @@ class WholePdbPipeline:
     if self._config.ccd_leaving_atoms:
       # read before cleaning, which drops the polymer-polymer bonds
       res_name_of = dict(zip(zip(struct.chain_id.tolist(), struct.res_id.tolist()), struct.res_name.tolist()))
-      ccd_leaving = structure_cleaning.declared_bond_leaving_atoms(fold_input.bonded_atom_pairs, res_name_of, ccd)
+      ccd_leaving = structure_cleaning.declared_bond_leaving_atoms(fold_input.covalent_bond_pairs, res_name_of, ccd)
       if self._config.ccd_leaving_atoms == 'polymer':
         # boltz parses a ligand whole: its side of a declared bond keeps the CCD leaving atoms
         ligand = set(struct.chain_id[np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))].tolist())
@@ -558,6 +562,9 @@ class WholePdbPipeline:
         templates_by_chain_id=templates_by_chain_id,
         random_seed=random_seed,
         ccd_leaving=ccd_leaving,
+        query_sequence_by_chain_id={c.id: c._sequence for c in fold_input.protein_chains}
+            if fold_input.residue_type_aliases else None,
+        entity_aliases=features.equivalent_residue_aliases(fold_input.residue_type_aliases, ccd),
     )
     np_example = batch.as_data_dict()
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 
 import numpy as np
+from alphafold3.constants import residue_names
 
 
 def _key_window(batch, policy, k_size=None, prefix=''):
@@ -2551,7 +2552,11 @@ def _modified_restype_protein_unknown(batch, fold_input, nucleic_unknown=False):
     if grp is None:
       continue                  # the cleaning dropped this chain
     for _code, residue in mods:
-      aatype[(asym == grp) & (resi == int(residue))] = 30 if nucleic else 20   # protein UNK
+      numbering = (fold_input.residue_numbering or {}).get(chain.id)
+      rid = int(residue) if numbering is None else numbering[int(residue) - 1]
+      parent = dict(fold_input.residue_type_aliases).get(_code)
+      value = residue_names.POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP.get(parent, 30 if nucleic else 20)
+      aatype[(asym == grp) & (resi == rid)] = value
   batch['aatype'] = aatype
   return batch
 

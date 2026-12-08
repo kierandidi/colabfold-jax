@@ -91,6 +91,10 @@ def apply(fold_input, policy):
     if not isinstance(chain, fi.ProteinChain) or not chain.templates:
       chains.append(chain)
       continue
+    # Authored coordinate targets already specify the exact residue mapping.
+    if chain.id in fold_input.coordinate_template_chains:
+      chains.append(chain)
+      continue
     query = getattr(chain, '_sequence', chain.sequence)
     kept, seen = [], set()
     for t in chain.templates:

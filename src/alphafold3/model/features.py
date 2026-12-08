@@ -128,8 +128,28 @@ jax.tree_util.register_dataclass(
 )
 
 
+def equivalent_residue_aliases(
+    aliases: Sequence[tuple[str, str]], ccd: chemical_components.Ccd
+) -> dict[str, str]:
+  """Group generated protein aliases by named atoms and exact reference chemistry."""
+  representatives = {}
+  result = {}
+  for alias, parent in aliases:
+    if parent not in residue_names.PROTEIN_TYPES:
+      continue
+    mol = rdkit_utils.mol_from_ccd_cif(ccd[alias])
+    names = tuple(sorted(atom.GetProp('atom_name') for atom in mol.GetAtoms()))
+    indices = {name: index + 1 for index, name in enumerate(names)}
+    for atom in mol.GetAtoms():
+      atom.SetAtomMapNum(indices[atom.GetProp('atom_name')])
+    key = (parent, names, Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True))
+    result[alias] = representatives.setdefault(key, alias)
+  return result
+
+
 def _compute_asym_entity_and_sym_id(
     all_tokens: atom_layout.AtomLayout,
+    entity_aliases: Mapping[str, str] | None = None,
 ) -> Chains:
   """Compute asym_id, entity_id and sym_id.
 
@@ -141,6 +161,7 @@ def _compute_asym_entity_and_sym_id(
   """
 
   # Find identical sequences and assign entity_id and sym_id to every chain.
+  entity_aliases = entity_aliases or {}
   seq_to_entity_id_sym_id = {}
   seen_chain_ids = set()
   chain_ids = []
@@ -151,7 +172,7 @@ def _compute_asym_entity_and_sym_id(
     if chain_id not in seen_chain_ids:
       asym_id = len(seen_chain_ids) + 1
       seen_chain_ids.add(chain_id)
-      seq = ','.join(all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
+      seq = tuple(entity_aliases.get(name, name) for name in all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
       if seq not in seq_to_entity_id_sym_id:
         entity_id = len(seq_to_entity_id_sym_id) + 1
         sym_id = 1
@@ -477,6 +498,7 @@ class MSA:
       logging_name: str,
       max_paired_sequence_per_species: int,
       resolve_msa_overlaps: bool = True,
+      query_sequence_by_chain_id: Mapping[str, str] | None = None,
   ) -> Self:
     """Compute the msa features."""
     seen_entities = {}
@@ -487,7 +509,8 @@ class MSA:
         name=logging_name,
     )
     prot = substruct.filter_to_entity_type(protein=True)
-    num_unique_chains = len(set(prot.chain_single_letter_sequence().values()))
+    query_sequences = substruct.chain_single_letter_sequence() | (query_sequence_by_chain_id or {})
+    num_unique_chains = len({query_sequences[c] for c in prot.chain_single_letter_sequence()})
     need_msa_pairing = num_unique_chains > 1
 
     np_chains_list = []
@@ -502,7 +525,7 @@ class MSA:
       three_letter_sequence = ','.join(chain_tokens.res_name.tolist())
       chain_num_tokens = len(chain_tokens.atom_name)
       if chain_type in mmcif_names.POLYMER_CHAIN_TYPES:
-        sequence = substruct.chain_single_letter_sequence()[b_chain_id]
+        sequence = query_sequences[b_chain_id]
         if chain_type in mmcif_names.NUCLEIC_ACID_CHAIN_TYPES:
           # Only allow nucleic residue types for nucleic chains (can have some
           # protein residues in e.g. tRNA, but that causes MSA search failures).
@@ -1022,6 +1045,7 @@ class TokenFeatures:
       cls,
       all_tokens: atom_layout.AtomLayout,
       padding_shapes: PaddingShapes,
+      entity_aliases: Mapping[str, str] | None = None,
   ) -> Self:
     """Compute the per-token features."""
 
@@ -1049,7 +1073,7 @@ class TokenFeatures:
     aatype = np.array(aatype, dtype=np.int32)
 
     mask = np.ones(all_tokens.shape[0], dtype=bool)
-    chains = _compute_asym_entity_and_sym_id(all_tokens)
+    chains = _compute_asym_entity_and_sym_id(all_tokens, entity_aliases)
     m = dict(zip(chains.chain_id, chains.asym_id))
     asym_id = np.array([m[c] for c in all_tokens.chain_id], dtype=np.int32)
 
