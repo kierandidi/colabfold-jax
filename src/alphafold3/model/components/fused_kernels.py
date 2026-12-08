@@ -215,6 +215,30 @@ _XLA = {"dot_product_attention": _xla_attention,
 INCOMING = "ckj,cki->cij"
 
 
+# FP8 for the triangle multiplication's projection and contraction (colabfold_kernels.fp8_tri): 'auto' takes it where
+# colabfold-cuda does (8-bit MMAs, compute capability 8.9 on: L4, RTX, Blackwell; not Hopper, where its FP8 forms
+# measured slower), True/False force it. An approximation: off, the fold is the one an A100 makes. Set before install().
+FP8 = 'auto'
+
+
+def _hadamard(d):
+    """The orthonormal d x d Sylvester Hadamard matrix, d a power of two."""
+    import numpy as np  # pylint: disable=g-import-not-at-top
+    h = np.ones((1, 1))
+    while h.shape[0] < d:
+        h = np.block([[h, h], [h, -h]])
+    return h / np.sqrt(d)
+
+
+def fp8_on() -> bool:
+    """FP8 here: FP8 itself, or under 'auto' an NVIDIA card of compute capability 8.9 on other than Hopper."""
+    from colabfold_kernels import fp8_tri  # pylint: disable=g-import-not-at-top
+    if FP8 != 'auto':
+        return bool(FP8) and fp8_tri.available()
+    from colabfold_kernels.device import compute_capability  # pylint: disable=g-import-not-at-top
+    return fp8_tri.available() and compute_capability() // 10 != 9
+
+
 def _install_pairformer(enable: bool = True) -> bool:
     """Set modules' pairformer hooks from colabfold_kernels.fused_ops, or clear them; False when nothing was set."""
     from alphafold3.model.network import modules  # pylint: disable=g-import-not-at-top
@@ -229,7 +253,7 @@ def _install_pairformer(enable: bool = True) -> bool:
         return False
     # trim_padding: the packed attention skips the key blocks, query blocks and rows the bucket's padding adds; the
     # pairformer masks padding everywhere downstream, so the zeros it leaves in padded rows are never read
-    config = dict(dispatch(), fp8=False, trim_padding=True)
+    config = dict(dispatch(), fp8=fp8_on(), trim_padding=True)
 
     def pair_projections(dtype, channels, num_head, head_dim):
         project = fused_ops.ln_projection(config, dtype, channels, num_head * head_dim)
@@ -239,6 +263,22 @@ def _install_pairformer(enable: bool = True) -> bool:
 
         def ln_projection(x, ln_scale, ln_offset, w, wb, *keep, seq_len=None, rows=None):
             f8_slots, f8_scales = (), None
+            if fp8_on():
+                # the slots the attention reads in e4m3 (fused_ops.fp8_attention_slots: q pre-scaled and k for Milot's
+                # Mosaic GPU kernel on sm_12x, k and v for Triton's), as ColabFold's AF2 asks for them; the pair is
+                # square, so its key length is its side
+                f8 = fused_ops.fp8_attention_slots(config, dtype, head_dim, seq_len or int(round(x.shape[0] ** 0.5)))
+                if f8:
+                    f8_slots, f8_scales = f8
+                    if 1 in f8_slots and head_dim & (head_dim - 1) == 0:
+                        # q and k rotated by one Hadamard per head: the logits as before, the outliers e4m3 rounds
+                        # spread out (AF2's modules.py)
+                        import jax.numpy as jnp  # pylint: disable=g-import-not-at-top
+                        c = w.shape[1]
+                        hd = jnp.asarray(_hadamard(head_dim), jnp.float32)
+                        rot = lambda m: (m.astype(jnp.float32).reshape(c, num_head, head_dim) @ hd).reshape(
+                            c, num_head * head_dim).astype(m.dtype)
+                        w = jnp.stack([rot(w[0]), rot(w[1]), w[2], w[3]])
             # rows (start, slab): the slab's rows of the whole pair x, read in place
             extra, kw = (keep, {}) if rows is None else ((keep[0] if keep else None, rows[0]), {'slab': rows[1]})
             p, bias, *kv = project(x, ln_scale, ln_offset, w, wb, *extra, f8_slots=f8_slots, f8_scales=f8_scales, **kw)
@@ -247,15 +287,33 @@ def _install_pairformer(enable: bool = True) -> bool:
         return ln_projection, output_projection
 
     def trimul_kernels(dtype, channels, hidden):
+        from colabfold_kernels import fp8_tri  # pylint: disable=g-import-not-at-top
         project = fused_ops.ln_gated_dual_proj(config, dtype, channels, hidden)
-        epilogue = fused_ops.trimul_epilogue_ln(config, dtype)
-        if project is None or epilogue is None:
+        bf16_epilogue = fused_ops.trimul_epilogue_ln(config, dtype)
+        if project is None or bf16_epilogue is None:
             return None
+
+        def epilogue(x_cm, x, *args, **kwargs):
+            # the e4m3 epilogue (fp8_tri.epilogue: both LayerNorms in the kernel, no statistics pass) with the FP8 product
+            if x.shape[0] >= 8192 and fp8_tri.epilogue_supported(x.shape[0], x_cm.shape[0], x.shape[1], args[4].shape[1]):
+                if fp8_on():
+                    return fp8_tri.epilogue(x_cm, x, *args, **kwargs)
+                if fp8_tri.bf16_epilogue_wins(x_cm.shape[0], x.shape[1]):
+                    # ...or the same kernel in bfloat16 where it beats the epilogue and its statistics pass
+                    return fp8_tri.epilogue(x_cm, x, *args, fp8=False, **kwargs)
+            return bf16_epilogue(x_cm, x, *args, **kwargs)
         # the contraction over the bucket's live tokens only; the projection then writes nothing past them
         live_con = fused_ops.live_contraction(config, dtype)
 
         def contract(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, equation):
             import jax.numpy as jnp
+            if fp8_on() and fp8_tri.supported(x.shape[0], channels, hidden) and x.shape[0] == x.shape[1]:
+                # the projection and the contraction on e4m3 MMAs (colabfold_kernels.fp8_tri, Pallas), as colabfold-cuda
+                # runs them on these cards: incoming edges read the pair transposed, and their right operand is the
+                # product's left
+                incoming = equation == INCOMING
+                a, b = fp8_tri.project(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, transpose=incoming)
+                return fp8_tri.contract(b, a) if incoming else fp8_tri.contract(a, b)
             if live_con is not None:
                 live_contract, align = live_con
                 last = lambda alive: jnp.max(jnp.where(alive, jnp.arange(alive.shape[0]) + 1, 0))
@@ -280,7 +338,20 @@ def _install_pairformer(enable: bool = True) -> bool:
     modules.PACKED_HALF = bool(fused_ops.half_attention(config)) and compute_capability() == 80
     modules.PAIR_PROJECTIONS = pair_projections
     modules.TRIMUL_KERNELS = trimul_kernels
-    modules.GLU_TRANSITION = lambda dtype, channels, hidden: fused_ops.glu_transition(config, dtype, channels, hidden)
+    def glu_transition(dtype, channels, hidden):
+        kernel = fused_ops.glu_transition(config, dtype, channels, hidden)
+        from colabfold_kernels import fp8_glu  # pylint: disable=g-import-not-at-top
+        if kernel is None or not fp8_on():
+            return kernel
+
+        def transition(x, *args, **kwargs):
+            # e4m3 MMAs (colabfold_kernels.fp8_glu, Pallas) where colabfold-cuda takes its FP8 transition
+            if fp8_glu.supported(channels, hidden, x.size // channels) and x.size // channels >= 8192:
+                return fp8_glu.glu_transition(x, *args, **kwargs)
+            return kernel(x, *args, **kwargs)
+        return transition
+
+    modules.GLU_TRANSITION = glu_transition
     # the projections, the epilogue and the transition skip padded row blocks given the pair mask
     modules.PAD_KEEP = True
     return True

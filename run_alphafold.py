@@ -477,6 +477,16 @@ _FUSED_KERNELS = flags.DEFINE_bool(
     ' goes to --flash_attention_implementation / --glu_kernel as before. See'
     ' alphafold3/model/components/fused_kernels.py.',
 )
+_FP8 = flags.DEFINE_enum(
+    'fp8',
+    'auto',
+    ['auto', 'on', 'off'],
+    'With --fused_kernels: the triangle multiplication\'s projection and'
+    ' contraction on e4m3 tensor cores (colabfold-kernels\' fp8_tri, Pallas).'
+    ' auto takes it where colabfold-cuda does: a card with 8-bit MMAs (compute'
+    ' capability 8.9 on: L4, RTX, Blackwell), not Hopper. An approximation;'
+    ' off folds as an A100 does.',
+)
 _ESM_RESIDENT = flags.DEFINE_bool(
     'esm_resident',
     False,
@@ -2098,6 +2108,7 @@ def main(_):
 
       if _FUSED_KERNELS.value:
         from alphafold3.model.components import fused_kernels  # pylint: disable=g-import-not-at-top
+        fused_kernels.FP8 = {'auto': 'auto', 'on': True, 'off': False}[_FP8.value]
         if not fused_kernels.install():
           raise app.UsageError(
               '--fused_kernels needs colabfold-kernels >= 0.11 '
