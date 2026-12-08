@@ -1,7 +1,6 @@
-"""Translate a normalized annotated CIF into AF3 or OpenBind input.
+"""Translate annotated CIFs into shared folding inputs using AtomWorks.
 
-Uses AtomWorks I/O, without importing RFD4, Torch, or a model runner. Both weight
-families use this adapter; OpenBind retains its atomized-residue input policy.
+Model-specific template and atom policies are selected by predictor name.
 """
 
 from __future__ import annotations
@@ -23,13 +22,16 @@ from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
 from atomworks.io.tools.rdkit import atom_array_to_rdkit
+from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.atom_array_plus import as_atom_array
+from atomworks.io.utils.bonds import hash_atom_array
 from atomworks.io.utils.ccd import (
-    atom_array_from_bundled_ccd_code, atom_array_from_ccd_code, custom_ccd_residues, get_available_ccd_codes,
+    atom_array_from_bundled_ccd_code,
+    atom_array_from_ccd_code,
+    custom_ccd_residues,
+    get_available_ccd_codes,
 )
 from atomworks.io.utils.io_utils import read_any
-from atomworks.io.utils.annotator import ensure_annotations
-from atomworks.io.utils.bonds import hash_atom_array
 from biotite.structure import AtomArray, get_all_residue_positions
 from biotite.structure.io.pdbx import CIFBlock, CIFCategory, CIFFile
 from biotite.structure.io.pdbx.convert import (
@@ -37,13 +39,13 @@ from biotite.structure.io.pdbx.convert import (
     PDBX_BOND_TYPE_TO_TYPE_ID,
 )
 from biotite.structure.residues import apply_residue_wise, residue_iter
-
 from rdkit import Chem
 
 from alphafold3.common import folding_input
-from alphafold3.data.tools import rdkit_utils
-from alphafold3.data import templates as template_search, structure_stores, parsers
 from alphafold3.constants import chemical_components, mmcif_names, residue_names
+from alphafold3.data import parsers, structure_stores
+from alphafold3.data import templates as template_search
+from alphafold3.data.tools import rdkit_utils
 
 _ATOMIZED_CODE_FORMAT = "L:{index}"
 _CHEM_COMP_BOND_EMPTY_LOOP = (

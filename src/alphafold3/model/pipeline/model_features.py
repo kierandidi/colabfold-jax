@@ -1660,7 +1660,7 @@ def _protein_lm_indices(batch, fold_input=None):
 
   Towers concatenate one row per protein residue in input-chain order. Cleaning
   can reorder or remove chains, and atomisation repeats a residue across tokens.
-  Resolve both by chain ID and 1-based residue index. Without fold_input, retain
+  Resolve both by chain ID and input residue numbering. Without fold_input, retain
   the legacy contract: LM residues already follow the batch's chain order.
   """
   idxs = np.flatnonzero(np.asarray(batch['is_protein']).astype(bool))
@@ -1681,17 +1681,17 @@ def _protein_lm_indices(batch, fold_input=None):
     length = len(chain.sequence)
     group = asym_of.get(str(chain.id))
     if group is not None:
-      sources[group] = (offset, length)
+      numbering = (fold_input.residue_numbering or {}).get(chain.id, range(1, length + 1))
+      sources[group] = {int(residue): offset + i for i, residue in enumerate(numbering)}
     # Dropped chains still occupy rows in the tower's concatenated output.
     offset += length
   order = []
   for group, residue in zip(asym.tolist(), resi.tolist()):
     if group not in sources:
       raise ValueError(f'no input protein chain for batch asym_id {group}')
-    start, length = sources[group]
-    if not 1 <= residue <= length:
-      raise ValueError(f'residue {residue} outside input protein chain of length {length}')
-    order.append(start + residue - 1)
+    if residue not in sources[group]:
+      raise ValueError(f'residue {residue} absent from input protein chain {group}')
+    order.append(sources[group][residue])
   return idxs, np.asarray(order, np.int64), offset
 
 
