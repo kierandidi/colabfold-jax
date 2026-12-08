@@ -95,6 +95,12 @@ SOURCES = {
         url='https://huggingface.co/aurekaresearch/OpenDDE/resolve/'
             'eddd563ce96571f784012edd8f045181c8f8627d/opendde.pt',
         file='opendde.pt'),
+    # OpenDDE-v2 (OpenDDE 2.0.0, its default model), pinned to the revision its release notes name; under the
+    # OpenDDE-v2 Community License (LICENSE-OpenDDE-v2.md in the same repository).
+    'opendde_v2': dict(
+        url='https://huggingface.co/aurekaresearch/OpenDDE/resolve/'
+            'e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt',
+        file='opendde_v2.pt'),
     # BioEmu2 (Microsoft Research, MIT): the bioemu2-preview release. Its
     # config.yaml lives beside it; the converter needs only the EMA weights.
     'bioemu2': dict(

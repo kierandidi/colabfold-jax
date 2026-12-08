@@ -20,6 +20,7 @@ _ENTRY_POINTS = {
                  'esmfold2_lm300m')},
     'intellifold2': ('intellifold2', 'convert_intellifold2_weights'),
     'opendde': ('opendde', 'convert_opendde_weights'),
+    'opendde_v2': ('opendde', 'convert_opendde_v2_weights'),
     'boltz2': ('boltz2', 'convert_boltz2_weights'),
     'protenix2': ('protenix2', 'convert_protenix2_weights'),
     # same module and the same mapping: Protenix model types differ only in

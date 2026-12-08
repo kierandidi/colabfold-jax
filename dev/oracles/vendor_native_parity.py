@@ -57,8 +57,10 @@ VENDORS = {
                   'protenix_upstream_runner.py'),
     # OpenDDE v1.1.0 in protenix's venv: every pin in its pyproject (torch
     # 2.7.1, numpy 2.4.1, rdkit 2025.9.3, biotite 1.4.0, ...) is met exactly.
-    'opendde': (_H + '/venv_protenix/bin/python', _H + '/OpenDDE',
+    'opendde': (_H + '/venv_protenix/bin/python', _H + '/OpenDDE-v1.1.0',
                 'opendde_upstream_runner.py'),
+    'opendde_v2': (_H + '/venv_opendde2/bin/python', _H + '/OpenDDE',
+                   'opendde_upstream_runner.py'),
     # OpenFold3: ONE runner, the tree picks the release. openbind0 is v0.5.0
     # (worktree ~/openfold-3-v050) -- main loads its tensors but runs the other
     # triangle-attention convention (run_all_parity.sh). ~/venv_of3 serves both:

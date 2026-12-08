@@ -3,8 +3,9 @@
   python opendde_upstream_runner.py featurise opendde CASE.json OUT_DIR
   python opendde_upstream_runner.py forward   opendde OUT_DIR IN.npz OUT.npz
 
-Run with ONLY ~/OpenDDE (tag v1.1.0) on PYTHONPATH, in ~/venv_protenix (every
-pin in OpenDDE's pyproject is satisfied there exactly; see VENDORS). Everything
+opendde: run with ONLY ~/OpenDDE-v1.1.0 (tag v1.1.0) on PYTHONPATH, in ~/venv_protenix (every
+pin in OpenDDE's pyproject is satisfied there exactly; see VENDORS). opendde_v2: ~/OpenDDE (2.0.0) in
+~/venv_opendde2 (its PyTorch >= 2.12). Everything
 is OpenDDE's own: the config built by `build_inference_config` from a CLI arg
 string, exactly as `runner/inference.py:run` builds it; the batch from
 `get_inference_dataloader`; the model and checkpoint through `InferenceRunner`;
@@ -37,9 +38,13 @@ os.environ.setdefault('LAYERNORM_TYPE', 'torch')
 
 import numpy as np
 
-CKPT = os.path.expanduser(os.environ.get('OPENDDE_CKPT',
-                                         dev_path('~/opendde_weights/opendde.pt')))
-NAMES = {'opendde': 'opendde_v1'}
+# v1 on OpenDDE 1.1.0's tree (~/OpenDDE-v1.1.0), v2 on 2.0.0's (~/OpenDDE): each its release's own code and checkpoint
+NAMES = {'opendde': 'opendde_v1', 'opendde_v2': 'opendde_v2'}
+_CKPTS = {'opendde': '~/opendde_weights/opendde.pt', 'opendde_v2': '~/opendde_weights/v2/opendde_v2.pt'}
+
+
+def _ckpt(model):
+  return os.path.expanduser(os.environ.get('OPENDDE_CKPT', dev_path(_CKPTS[model])))
 
 
 
@@ -178,7 +183,7 @@ def _configs(model, out_dir, dtype='fp32', n_cycle=None, n_sample=None):
           '--load_checkpoint_path %s --dtype %s --triangle_attention torch '
           '--triangle_multiplicative torch --seeds 1 --use_msa %s'
           % (NAMES[model], os.path.join(out_dir, 'opendde.json'), out_dir,
-             CKPT, dtype, 'true' if _has_msa(out_dir) else 'false'))
+             _ckpt(model), dtype, 'true' if _has_msa(out_dir) else 'false'))
   # TF32: OpenDDE's inference defaults turn it on (inference_defaults.py,
   # enable_tf32=True -> OpenDDE.__init__ sets torch.backends.cuda.matmul /
   # cudnn.allow_tf32), so on a GPU every matmul rounds to a 10-bit mantissa
@@ -215,8 +220,9 @@ def _configs(model, out_dir, dtype='fp32', n_cycle=None, n_sample=None):
     # Those two caches are release-managed assets OpenDDE checks by SIZE (download._ensure_managed_asset) and
     # re-downloads when they differ; ours hold only this case's hits (each template's release date read off its
     # mmCIF, no obsolete entries), which is all the template search reads from them. Skip the identity check for them.
+    # (2.0.0 has no such check - download_inference_cache fetches a cache only when it is missing)
     import opendde.utils.download as dl
-    if not getattr(dl, '_harness_template_caches', False):
+    if hasattr(dl, '_ensure_managed_asset') and not getattr(dl, '_harness_template_caches', False):
       orig = dl._ensure_managed_asset
 
       def ensure(asset_name, destination):
@@ -229,7 +235,15 @@ def _configs(model, out_dir, dtype='fp32', n_cycle=None, n_sample=None):
 
 
 def _batch(c):
-  from opendde.data.inference.infer_dataloader import get_inference_dataloader
+  try:
+    from opendde.data.inference.infer_dataloader import get_inference_dataloader
+  except ImportError:
+    # 2.0.0: no dataloader - runner/inference.py's predict_job featurises each job of the input JSON itself
+    import json as _json
+    from opendde.data.inference.featurizer import InferenceFeaturizer
+    with open(c.input_json_path) as fh:
+      job = _json.load(fh)[0]
+    return InferenceFeaturizer(c).featurize(job)
   data, atom_array, err = next(iter(get_inference_dataloader(configs=c)))[0]
   if err:
     raise RuntimeError('opendde featurisation: %s' % err)
@@ -279,8 +293,9 @@ def forward(model, out_dir, in_npz, out_npz):
   seed_everything(seed=1, deterministic=c.deterministic)
   data, _ = _batch(c)
   data['input_feature_dict']['inference_seed'] = torch.tensor(1, dtype=torch.long)
-  runner.update_model_configs(update_inference_configs(
-      c, data['N_token'].item()))
+  if hasattr(runner, 'update_model_configs'):   # (2.0.0's predict updates its configs itself)
+    runner.update_model_configs(update_inference_configs(
+        c, data['N_token'].item()))
   net = runner.model
   dev = runner.device
   pos = torch.tensor(z['positions'], dtype=torch.float32, device=dev)
@@ -292,8 +307,9 @@ def forward(model, out_dir, in_npz, out_npz):
   # one real denoiser call on the injected state, with exactly the arguments
   # generator.sample_diffusion passes it, and the injected coordinates back.
   def sample_diffusion(attn_chunk_size=None, diffusion_chunk_size=None, **kw):
+    import inspect
     s_trunk = kw['s_trunk']
-    got['denoised'] = kw['denoise_net'](
+    args = dict(
         x_noisy=noisy[None].to(s_trunk.dtype),
         t_hat_noise_level=torch.full((1,), sigma, device=dev,
                                      dtype=s_trunk.dtype),
@@ -305,7 +321,12 @@ def forward(model, out_dir, in_npz, out_npz):
         foldcp_attention_bias=kw.get('foldcp_attention_bias'),
         chunk_size=attn_chunk_size, inplace_safe=False,
         enable_efficient_fusion=kw.get('enable_efficient_fusion', False),
-    ).detach().clone()
+    )
+    # (only what this release's denoiser takes: 2.0.0 dropped the Fold-CP and spec arguments 1.1.0 had)
+    params = inspect.signature(kw['denoise_net'].forward).parameters
+    if not any(p.kind == p.VAR_KEYWORD for p in params.values()):
+      args = {k: v for k, v in args.items() if k in params}
+    got['denoised'] = kw['denoise_net'](**args).detach().clone()
     return pos[None]
   net.sample_diffusion = sample_diffusion
 
@@ -373,7 +394,8 @@ def trajectory(model, out_dir, in_npz, out_npz):
   seed_everything(seed=1, deterministic=c.deterministic)
   data, _ = _batch(c)
   data['input_feature_dict']['inference_seed'] = torch.tensor(1, dtype=torch.long)
-  runner.update_model_configs(update_inference_configs(c, data['N_token'].item()))
+  if hasattr(runner, 'update_model_configs'):
+    runner.update_model_configs(update_inference_configs(c, data['N_token'].item()))
   net = runner.model
   x0 = torch.tensor(z['traj_x0'], dtype=torch.float32)
   eps = torch.tensor(z['traj_eps'], dtype=torch.float32)

@@ -116,6 +116,32 @@ OPENDDE_SETTINGS = (
 )
 
 
+# OpenDDE-v2 (OpenDDE 2.0.0, aurekaresearch/OpenDDE checkpoints/v2): the same network at c_s = c_z = 512 (its
+# model_registry.py: opendde_v2 = the base config with c_s 512, c_z 512, c_z_pair_diffusion 256 and the constraint
+# embedder). Checked tensor by tensor against opendde.pt: the same 4,482 names, only widths changed, triangle attention
+# 12 -> 16 heads (dims stay 32); the MSA module's pair-weighted averaging stays 8 heads, the template stack 2. The
+# constraint embedder (one more tensor) adds nothing to a fold without distance constraints.
+OPENDDE_V2_SETTINGS = (
+    ('evoformer.pair_channel', 512),
+    ('evoformer.seq_channel', 512),
+    ('evoformer.msa_channel', 128),
+    ('evoformer.pairformer.pair_attention.num_head', 16),
+    ('evoformer.msa_stack.pair_attention.num_head', 16),
+    ('evoformer.msa_stack.msa_attention.num_head', 8),
+    ('evoformer.msa_stack.msa_attention.value_dim', 8),
+    ('evoformer.template.template_stack.pair_attention.num_head', 2),
+    ('heads.confidence.pairformer.pair_attention.num_head', 16),
+    ('heads.distogram.num_bins', 96),
+    ('heads.diffusion.conditioning.pair_channel', 256),
+    ('heads.diffusion.conditioning.seq_channel', 512),
+    ('evoformer.num_msa', int(__import__('os').environ.get('AF3_DDE_NUM_MSA', 1280))),
+)
+
+
+def _widen_opendde_v2(cfg):
+  _apply_settings(cfg, OPENDDE_V2_SETTINGS, 'opendde_v2')
+
+
 def _widen_opendde(cfg):
   '''set cfg in place to OpenDDE's production dims/heads/bins; raise on a missing
   path so a config-layout drift is caught loudly rather than silently mis-shaping.'''
@@ -1061,6 +1087,18 @@ for _m in ('openfold3', 'openbind0'):
   if not os.environ.get('AF3_NO_OF3_MSA_ROWS'):
     _FEATURISE.setdefault(_m, {}).update(
         of3_msa_rows=True, modified_restype='protein_unknown')
+# A variant's featurisation where its release differs from its family's. OpenDDE 2.0.0 (the release v2 ships
+# with) fills every empty template slot with the GAP restype where 1.1.0, which v1's parity is held to, gaps the
+# first and zero-pads the rest ([31, 0, 0, 0]) - with no template the two give a different template term - and it
+# treats an unknown polymer residue as a masked design position.
+_VARIANT_FEATURISE = {
+    'opendde_v2': dict(empty_template_gap_slots='all',
+                       # ...and an unknown polymer residue is a masked position (model_features._unknown_masked):
+                       # its backbone alone (AF3's GLY-shaped UNK, not the CCD's N CA C O CB CG) and no MSA or
+                       # template identity
+                       ccd_unk=False, unknown_masked=True),
+}
+
 # Synthyra's lm-tier ESMFold2 (the experimental line) is configured disable_msa_features: its forward replaces the
 # profile and deletion mean with zeros (modeling_esmfold2_experimental.py). Stock-Synthyra protein case: the profile
 # block was the whole s_inputs gap (ours one-hot, theirs zero).
@@ -1139,7 +1177,7 @@ _TRUNK_PASSES = {
 class ModelSpec:
   """Everything `global_config.model = name` implies, in one place."""
 
-  __slots__ = ('name', 'full_fat', 'trained_fourier', 'featurise',
+  __slots__ = ('name', 'family', 'widen', 'full_fat', 'trained_fourier', 'featurise',
                'weights_repo', 'weights_file', 'weights_prefix', 'weights_licence',
                'weights_source', 'default_num_recycles')
 
@@ -1151,29 +1189,37 @@ class ModelSpec:
 
   def __init__(self, name, full_fat=False, trained_fourier=None,
                weights_repo=_WEIGHTS_REPO, weights_file=None,
-               weights_licence=None, weights_source=None):
+               weights_licence=None, weights_source=None, family=None, widen=None):
     from alphafold3.model import model_config
 
-    if name not in model_config.MODELS:
+    # A VARIANT (family set): its own weights, licence and widths, and in every other respect the family's network -
+    # global_config.model is the family, so each code path that asks for the family takes the variant too, and the
+    # family's featurisation, pass count and sampler are its. `widen` is the variant's own width/head settings.
+    family = family or name
+    if family not in model_config.MODELS:
       raise ValueError(
-          f'unknown model {name!r}; known: {list(model_config.MODELS)}')
+          f'unknown model {family!r}; known: {list(model_config.MODELS)}')
     self.name = name
+    self.family = family
+    self.widen = widen
     self.full_fat = full_fat
     # chai-1 also carries a trained Fourier embedding but is deliberately not in
     # OPENFOLD3_LINEAGE (it is not OpenFold-derived), so it has to be named.
     if trained_fourier is None:
-      trained_fourier = (name in model_config.OPENFOLD3_LINEAGE
-                         or name == 'chai1')
+      trained_fourier = (family in model_config.OPENFOLD3_LINEAGE
+                         or family == 'chai1')
     self.trained_fourier = trained_fourier
-    self.featurise = dict(_FEATURISE.get(name, {}))
+    self.featurise = dict(_FEATURISE.get(family, {}))
+    # ...refined by the variant's own entry, where its vendor release featurises differently
+    self.featurise.update(_VARIANT_FEATURISE.get(name, {}) if name != family else {})
     # AF's convention (N recycles = N + 1 passes) for the model's own default pass count
-    self.default_num_recycles = _TRUNK_PASSES.get(name, 11) - 1
+    self.default_num_recycles = _TRUNK_PASSES.get(family, 11) - 1
     self.weights_repo = weights_repo
     self.weights_file = weights_file or f'{name}.bin.zst'
     # Where it lives IN the repo. A flat repo of forty-odd blobs is unreadable;
     # one folder per family is. This is the published path only -- locally a
     # model still keeps its own directory named after itself.
-    self.weights_prefix = WEIGHTS_FOLDERS.get(name, name)
+    self.weights_prefix = WEIGHTS_FOLDERS.get(name, WEIGHTS_FOLDERS.get(family, family))
     # What the OUTPUT of a run may be used for is the weights' licence, not this
     # code's. None means we have not established it -- say so and point at the
     # source rather than guess, because guessing here would be an assurance we
@@ -1266,7 +1312,7 @@ class ModelSpec:
   @property
   def sampler(self):
     """EDM constants for this family, or {} to keep AF3's."""
-    out = dict(_SAMPLER_CONSTANTS.get(self.name, {}))
+    out = dict(_SAMPLER_CONSTANTS.get(self.family, {}))
     if self.name == 'bioemu2':
       from alphafold3.model.pipeline import bioemu2_features
       # sample-equilibrium and propagate sample at step_scale 1.0, predict-
@@ -1277,14 +1323,14 @@ class ModelSpec:
 
   def configure(self, config):
     """Apply this model's shape and sampler settings to a Model.Config, in place."""
-    config.global_config.model = self.name
+    config.global_config.model = self.family
     # trained_fourier is not a declared GlobalConfig field (unlike `model`); the
     # dataclass is unfrozen, so set it on the instance -- diffusion_head reads it
     # back defensively with getattr.
     config.global_config.trained_fourier = self.trained_fourier
     if self.full_fat:
       _widen_full_fat(config)
-    widen = _WIDENERS.get(self.name)
+    widen = self.widen or _WIDENERS.get(self.family)
     if widen is not None:
       widen(config)
     for field, value in self.sampler.items():
@@ -1398,6 +1444,13 @@ MODEL_SPECS = {
                               weights_source='https://huggingface.co/intelligenAI/intellifold'),
     'opendde': ModelSpec('opendde', weights_licence='the Apache License, Version 2.0',
                          weights_source='https://huggingface.co/aurekaresearch/OpenDDE'),
+    # OpenDDE 2.0.0's default model, 1.02B parameters at c_s = c_z = 512: OpenDDE's network at its own widths. Its weights
+    # are under Aureka's own licence (LICENSE-OpenDDE-v2.md), not the code's Apache 2.0: research, internal R&D and drug
+    # discovery (commercial too) are free; offering the model to others as a service (an API, a website, a hosted
+    # endpoint) needs prior notice to Aureka and then a written agreement.
+    'opendde_v2': ModelSpec('opendde_v2', family='opendde', widen=_widen_opendde_v2,
+                            weights_licence='the OpenDDE-v2 Community License',
+                            weights_source='https://huggingface.co/aurekaresearch/OpenDDE'),
     'boltz2': ModelSpec('boltz2', weights_licence='the MIT License',
                         weights_source='https://github.com/jwohlwend/boltz'),
     'protenix2': ModelSpec('protenix2', weights_licence='the Apache License, Version 2.0',

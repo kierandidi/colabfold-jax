@@ -19,8 +19,12 @@ class RegistryTest(parameterized.TestCase):
   def test_every_model_the_graph_knows_has_a_spec(self):
     # model_config.MODELS is what global_config.model may be set to; a name the
     # forward branches key on but the registry cannot configure would build a
-    # graph at the wrong shapes.
-    self.assertCountEqual(model_config.MODELS, model_registry.MODEL_SPECS)
+    # graph at the wrong shapes. A variant (its own weights and widths) runs its
+    # family's graph, so it adds no name of its own and must name a known one.
+    families = {s.family for s in model_registry.MODEL_SPECS.values()}
+    self.assertCountEqual(model_config.MODELS, families)
+    for name, spec in model_registry.MODEL_SPECS.items():
+      self.assertTrue(spec.family == name or spec.family in model_registry.MODEL_SPECS, name)
 
   def test_aliases_resolve_to_real_models(self):
     for alias, name in model_registry.ALIASES.items():
@@ -49,7 +53,7 @@ class RegistryTest(parameterized.TestCase):
     for name in model_registry.MODEL_SPECS:
       with self.subTest(model=name):
         config = model_registry.get(name).configure(af3_model.Model.Config())
-        self.assertEqual(config.global_config.model, name)
+        self.assertEqual(config.global_config.model, model_registry.get(name).family)
 
   @parameterized.parameters(
       ('intellifold2', 512, 256),
@@ -139,7 +143,7 @@ class RegistryTest(parameterized.TestCase):
     short atom count rather than through padding), so this asserts containment,
     not equality.
     """
-    padded = {n for n in model_registry.MODEL_SPECS
+    padded = {model_registry.get(n).family for n in model_registry.MODEL_SPECS
               if model_registry.get(n).featurise.get('padded_keys')}
     self.assertContainsSubset(padded,
                               model_config.KEY_MASKED_ATOM_ATTENTION)

@@ -1,40 +1,37 @@
 ![header](docs/header.jpg)
 
-# AlphaFold 3
+# ColabFold-JAX
 
-This package provides an implementation of the inference pipeline of
-AlphaFold 3. See below for how to access the model parameters. You may only use
-AlphaFold 3 model parameters if received directly from Google. Use is subject to
-these
-[terms of use](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md).
+ColabFold-JAX runs **AlphaFold 3, AlphaFold 2 and seventeen other structure-prediction models** — OpenFold3, Boltz-2,
+Protenix, Chai-1, RoseTTAFold3, IntelliFold-2, OpenDDE, ESMFold2, BioEmu2 and more — from one codebase, one input
+format and one command line. It began as a fork of Google DeepMind's AlphaFold 3 inference pipeline and keeps its
+data pipeline and output format; every other model is ported onto that graph (or, for AlphaFold 2, run beside it)
+with its own weights, conventions and parity checks against its reference implementation. It is the JAX side of the
+[ColabFold](https://github.com/sokrypton/ColabFold) project.
 
-Any publication that discloses findings arising from using this source code, the
-model parameters or outputs produced by those should [cite](#citing-this-work)
-the
+Pick a model with `--model` (see [the models](#the-models-this-fork-runs)). Every model's weights come under that
+model's own licence, listed beside it, and a prediction's outputs are subject to it; the code is Apache 2.0.
+Weights other than AlphaFold 3's are converted from each model's published checkpoint and downloaded on first use from
+[huggingface.co/sokrypton/af3-any-model](https://huggingface.co/sokrypton/af3-any-model).
+
+### AlphaFold 3
+
+The AlphaFold 3 model parameters are not distributed here. You may only use them if received directly from Google,
+subject to these
+[terms of use](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md); you can request them
+at https://storage.googleapis.com/alphafold3/af3.bin.zst.
+
+Any publication that discloses findings arising from using this source code with the AlphaFold 3 parameters, or the
+outputs produced by them, should [cite](#citing-this-work) the
 [Accurate structure prediction of biomolecular interactions with AlphaFold 3](https://doi.org/10.1038/s41586-024-07487-w)
-paper.
-
-Please also refer to the Supplementary Information for a detailed description of
-the method.
-
-AlphaFold 3 is also available at
-[alphafoldserver.com](https://alphafoldserver.com) for non-commercial use,
-though with a more limited set of ligands and covalent modifications.
-
-If you have any questions, please contact the AlphaFold team at
-[alphafold@google.com](mailto:alphafold@google.com).
-
-## Obtaining Model Parameters
-
-This repository contains all necessary code for AlphaFold 3 inference. You can
-download the AlphaFold 3 model parameters from
-https://storage.googleapis.com/alphafold3/af3.bin.zst. Use is subject to these
-[terms of use](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md).
+paper; the Supplementary Information describes the method. AlphaFold 3 is also available at
+[alphafoldserver.com](https://alphafoldserver.com) for non-commercial use. Questions about AlphaFold 3 itself go to the
+AlphaFold team at [alphafold@google.com](mailto:alphafold@google.com).
 
 ## The models this fork runs
 
-This fork, published on PyPI as `alphafold3-colabfold`, runs **19 models**:
-17 on AlphaFold 3's graph (`model_config.MODELS`) and two AlphaFold 2 models.
+ColabFold-JAX, published on PyPI as `alphafold3-colabfold`, runs **20 models**:
+18 on AlphaFold 3's graph (`model_config.MODELS`, OpenDDE-v2 as a variant of OpenDDE) and two AlphaFold 2 models.
 One `--model` flag decides which forward branches, config shapes, sampler
 constants and input conventions are used, and the same input JSON drives all of
 them. The registry is `src/alphafold3/model/model_registry.py`.
@@ -87,6 +84,7 @@ stock Mol-1's default bf16 run flattens pLDDT to ~89 for any input (see
 |---|---|---|
 | `boltz2` | [Boltz-2](https://github.com/jwohlwend/boltz) | MIT |
 | `opendde` | [OpenDDE](https://huggingface.co/aurekaresearch/OpenDDE) (Aureka Research) | Apache 2.0 |
+| `opendde_v2` | [OpenDDE-v2](https://huggingface.co/aurekaresearch/OpenDDE) (OpenDDE 2.0.0, 1B parameters) — OpenDDE's network at c_s = c_z = 512 | [OpenDDE-v2 Community License](https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE-OpenDDE-v2.md): free for research, internal R&D and drug discovery; **running it as a service for others needs prior notice to Aureka** |
 | `rosettafold3` | [RoseTTAFold3](https://github.com/RosettaCommons/foundry) (RosettaCommons) | BSD 3-Clause |
 | `chai1` | [chai-1](https://github.com/chaidiscovery/chai-lab) (Chai Discovery) | Apache 2.0 |
 | `helixfold3` | [HelixFold3](https://github.com/PaddlePaddle/PaddleHelix/tree/dev/apps/protein_folding/helixfold3) (Baidu PaddleHelix, 2025-07-14 weights) | **non-commercial** (NC-SA) |

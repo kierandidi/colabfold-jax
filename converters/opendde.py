@@ -398,16 +398,18 @@ def convert_diffusion_conditioning(sd):
   single_cond max|d|/rms 1.05e-02."""
   C = 'diffusion_module.diffusion_conditioning'
   g = lambda n: np.asarray(sd[_k(C, n)])
-  # single_cond_initial stays 833 WIDE: [s_trunk(384) | s_inputs(449, reordered)].
+  # single_cond_initial stays WIDE: [s_trunk(c_s) | s_inputs(449, reordered)], 833 for v1 (c_s 384), 961 for v2 (512).
   # See _remap_s_inputs_vec_padded -- the LayerNorm's normalisation count is the
   # whole point, and model_config.PADDED_SINGLE_COND is the matching graph
   # branch that re-inserts the two zero columns in these same positions.
-  scale = g('layernorm_s.weight')                              # (833,)
-  sci_scale = np.concatenate([scale[0:384],
-                              _remap_s_inputs_vec_padded(scale[384:833])])
-  sw = g('linear_no_bias_s.weight')                            # (384, 833) out,in
-  sci_w = np.concatenate([sw[:, 0:384],
-                          _s_inputs_adapter_padded(sw[:, 384:833]).T], axis=1)
+  # (c_s from the tensor: the s_inputs block is 449 for both, so where it starts is the single width)
+  scale = g('layernorm_s.weight')                              # (c_s + 449,)
+  cs = scale.shape[0] - 449
+  sci_scale = np.concatenate([scale[0:cs],
+                              _remap_s_inputs_vec_padded(scale[cs:])])
+  sw = g('linear_no_bias_s.weight')                            # (c_s, c_s + 449) out,in
+  sci_w = np.concatenate([sw[:, 0:cs],
+                          _s_inputs_adapter_padded(sw[:, cs:]).T], axis=1)
 
   def tr(src, dst):   # OpenDDE Transition -> our transition_block(single_cond=None) ffw_
     gg = lambda n: np.asarray(sd[_k(_k(C, src), n)])
@@ -848,5 +850,28 @@ def convert_opendde_weights(checkpoint, output_dir):
   import torch
   ck = torch.load(os.path.expanduser(str(checkpoint)), map_location='cpu',
                   weights_only=False)['model']
+  _require_pair_width(ck, 384, 'opendde', 'opendde_v2')
   C.write_params_blob(output_dir, 'opendde.bin.zst', convert_opendde(ck))
   return output_dir
+
+
+def convert_opendde_v2_weights(checkpoint, output_dir):
+  """OpenDDE-v2 (opendde_v2.pt, or the design-optimised opendde_v2_co.pt): the same network and mapping at c_s = c_z =
+  512 - every converter here reads its widths and head counts off the tensors - written as opendde_v2.bin.zst. The
+  constraint embedder's one tensor is not mapped: it adds nothing to a fold without distance constraints."""
+  import os
+  import torch
+  ck = torch.load(os.path.expanduser(str(checkpoint)), map_location='cpu',
+                  weights_only=False)['model']
+  _require_pair_width(ck, 512, 'opendde_v2', 'opendde')
+  ck = {k: v for k, v in ck.items() if not k.removeprefix('module.').startswith('constraint_embedder.')}
+  C.write_params_blob(output_dir, 'opendde_v2.bin.zst', convert_opendde(ck))
+  return output_dir
+
+
+def _require_pair_width(ck, want, name, other):
+  """Refuse a checkpoint of the other OpenDDE generation: v1's pair is 384 channels, v2's 512."""
+  key = next(k for k in ck if k.removeprefix('module.') == 'pairformer_stack.blocks.0.tri_att_start.layer_norm.weight')
+  got = int(ck[key].shape[0])
+  if got != want:
+    raise ValueError(f'{name} wants a {want}-channel pair; this checkpoint has {got} - convert it as {other}')

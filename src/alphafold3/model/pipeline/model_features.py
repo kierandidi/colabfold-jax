@@ -1600,6 +1600,60 @@ def _native_nonprotein_msa(batch, unk=20, gap=21):
   return batch
 
 
+def _unknown_masked(batch, unk=20, gap=21, unk_nucleic=30):
+  """OpenDDE 2.0.0's unknown polymer residue (UNK, N, DN): a masked position, its identity cleared.
+
+  data/design/model_view.py sanitize_masked_external_features, run on every inference batch
+  (data/inference/featurizer.py): at a protein, RNA or DNA token whose residue is the unknown one, every MSA row is
+  GAP but the query's, which keeps its unknown; the profile is rebuilt from that column (msa_mask-weighted, as there);
+  deletions and the deletion mean are zero; a template's restype is UNK at a protein position, and every template's
+  atoms are gone there. 1.1.0 kept the alignment's letters, as AF3 does. The atoms are the backbone alone
+  (sanitize_unknown_residue_atoms: N CA C O, or a nucleotide's sugar-phosphate) - for a protein that is ccd_unk off,
+  AF3's own GLY-shaped UNK.
+  """
+  if 'msa' not in batch or 'aatype' not in batch:
+    return batch
+  aatype = np.asarray(batch['aatype']).reshape(-1)
+  real = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
+  protein = np.asarray(batch['is_protein']).astype(bool).reshape(-1) & (aatype == unk)
+  nucleic = ((np.asarray(batch['is_rna']) | np.asarray(batch['is_dna'])).astype(bool).reshape(-1)
+             & (aatype == unk_nucleic))
+  cols = np.flatnonzero((protein | nucleic) & real)
+  if not cols.size:
+    return batch
+  msa = np.array(batch['msa'], copy=True)
+  mask = np.asarray(batch['msa_mask'])
+  msa[:, cols] = gap
+  msa[0, cols] = aatype[cols]
+  batch['msa'] = msa
+  if 'profile' in batch:
+    profile = np.array(batch['profile'], copy=True)
+    weight = mask[:, cols].astype(np.float32)
+    count = np.zeros((cols.size, profile.shape[-1]), np.float32)
+    for j in range(cols.size):
+      np.add.at(count[j], msa[:, cols[j]], weight[:, j])
+    profile[cols] = (count / np.maximum(weight.sum(0), 1.0)[:, None]).astype(profile.dtype)
+    batch['profile'] = profile
+  if 'deletion_matrix' in batch:
+    dele = np.array(batch['deletion_matrix'], copy=True)
+    dele[:, cols] = 0
+    batch['deletion_matrix'] = dele
+  if 'deletion_mean' in batch:
+    mean = np.array(batch['deletion_mean'], copy=True)
+    mean[cols] = 0
+    batch['deletion_mean'] = mean
+  if 'template_aatype' in batch:
+    taa = np.array(batch['template_aatype'], copy=True)
+    taa[:, np.flatnonzero(protein & real)] = unk
+    batch['template_aatype'] = taa
+  for key in ('template_atom_mask', 'template_atom_positions'):
+    if key in batch:
+      v = np.array(batch[key], copy=True)
+      v[:, cols] = 0
+      batch[key] = v
+  return batch
+
+
 def _protein_lm_indices(batch, fold_input=None):
   """Return protein token indices, their source LM rows, and source row count.
 
@@ -2451,6 +2505,9 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     other = (np.asarray(batch['is_protein']) == 0) & (np.asarray(batch['seq_mask']) > 0)
     aatype[:, other] = 21
     batch['template_aatype'] = aatype
+  if knobs.get('unknown_masked'):
+    # (after the template gap fill: 2.0.0 sanitises the finished features, its dummy templates included)
+    _unknown_masked(batch)
   if knobs.get('lm_pair') and lm_hidden is not None:
     _attach_lm_hidden(batch, *lm_hidden, fold_input=fold_input)
   elif knobs.get('lm_pair') and lm_pair is not None:
