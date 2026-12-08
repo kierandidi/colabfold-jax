@@ -1082,7 +1082,7 @@ class Input:
   user_ccd: str | None = None
   bonded_atom_types: tuple[str, ...] | None = None
   residue_type_aliases: tuple[tuple[str, str], ...] = ()
-  residue_numbering: Mapping[str, Sequence[int]] | None = None
+  residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
   coordinate_template_chains: tuple[str, ...] = ()
   constraints: Sequence[PocketConstraint | ContactConstraint] = ()
   crosslinks: Sequence[tuple[str, tuple[str, int], tuple[str, int]]] = ()
