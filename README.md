@@ -28,6 +28,9 @@ paper; the Supplementary Information describes the method. AlphaFold 3 is also a
 [alphafoldserver.com](https://alphafoldserver.com) for non-commercial use. Questions about AlphaFold 3 itself go to the
 AlphaFold team at [alphafold@google.com](mailto:alphafold@google.com).
 
+For AtomWorks coordinate targets, MSAs and explicit chemistry, see the
+[annotated-CIF adapter](docs/annotated_cif.md) (optional `annotated-cif` extra).
+
 ## The models this fork runs
 
 ColabFold-JAX, published on PyPI as `alphafold3-colabfold`, runs **20 models**:

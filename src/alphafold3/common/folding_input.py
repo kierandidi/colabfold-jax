@@ -1036,7 +1036,11 @@ def _validate_user_ccd_keys(keys: Sequence[str], component_name: str) -> None:
       '_chem_comp_bond.value_order',
       '_chem_comp_bond.pdbx_aromatic_flag',
   )
-  if missing_keys := set(mandatory_keys) - set(keys):
+  required_keys = set(mandatory_keys)
+  # Bondless components (e.g. ions) legitimately omit the whole bond category.
+  if not any(key.startswith('_chem_comp_bond.') for key in keys):
+    required_keys = {key for key in required_keys if not key.startswith('_chem_comp_bond.')}
+  if missing_keys := required_keys - set(keys):
     raise ValueError(
         f'Component {component_name} in the user-defined CCD is missing these'
         f' keys: {missing_keys}'
@@ -1632,7 +1636,10 @@ class Input:
           elif chain.smiles is not None:
             # Convert to `<unique ligand ID>:<smiles>` format that is expected
             # by structure.from_sequences_and_bonds.
-            sequences.append(f'LIG_{chain.id}:{chain.smiles}')
+            # SHARED_SMILES_LIGAND_NAMES (helixfold3): copies of one SMILES are one component, so one entity
+            name = chain.id if not SHARED_SMILES_LIGAND_NAMES else next(
+                c.id for c in self.chains if isinstance(c, Ligand) and c.smiles == chain.smiles)
+            sequences.append(f'LIG_{name}:{chain.smiles}')
             poly_types.append(mmcif_names.NON_POLYMER_CHAIN)
             formats.append(structure.SequenceFormat.LIGAND_SMILES)
           else:
