@@ -179,7 +179,9 @@ def unknown_restype_templates(batch, fold_input):
       for q, j in t.query_to_template_map.items():
         if j >= len(names) or names[j] in _STANDARD_AA:
           continue
-        tok = np.nonzero((asym == grp) & (resi == q + 1))[0]
+        numbering = (fold_input.residue_numbering or {}).get(chain.id)
+        rid = numbering[q] if numbering is not None else q + 1
+        tok = np.nonzero((asym == grp) & (resi == rid))[0]
         have = arrays.atom_mask[j][atom37] > 0
         pos[k, tok] = 0
         mask[k, tok] = 0

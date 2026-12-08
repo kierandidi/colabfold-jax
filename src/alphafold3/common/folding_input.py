@@ -22,6 +22,7 @@
 from collections.abc import Collection, Iterator, Mapping, Sequence
 import dataclasses
 import gzip
+import itertools
 import json
 import logging
 import lzma
@@ -1121,6 +1122,13 @@ class Input:
       if set(self.bonded_atom_types) - {'covale', 'metalc'}:
         raise ValueError('Unsupported bond type')
 
+    if self.residue_numbering is not None:
+      object.__setattr__(self, 'residue_numbering', {
+          chain: tuple(ids) for chain, ids in self.residue_numbering.items()
+      })
+    if self.bonded_atom_types is not None:
+      object.__setattr__(self, 'bonded_atom_types', tuple(self.bonded_atom_types))
+
     object.__setattr__(self, 'constraints', tuple(self.constraints))
     lengths = {c.id: (len(c.sequence) if hasattr(c, 'sequence') else None) for c in self.chains}
 
@@ -1285,6 +1293,7 @@ class Input:
             'modelSeeds',
             'sequences',
             'bondedAtomPairs',
+            'bondedAtomTypes',
             'userCCD',
             'userCCDPath',
             'constraints',
@@ -1420,6 +1429,7 @@ class Input:
         rng_seeds=[int(seed) for seed in raw_json['modelSeeds']],
         bonded_atom_pairs=bonded_atom_pairs,
         user_ccd=user_ccd,
+        bonded_atom_types=raw_json.get('bondedAtomTypes'),
         constraints=tuple(_parse_constraint(c, i) for i, c in enumerate(raw_json.get('constraints') or [])),
         crosslinks=tuple(crosslinks_lib.flat(raw_json.get('crosslinks') or [])),
     )
@@ -1472,7 +1482,10 @@ class Input:
     # Per-chain res_id (label_seq_id), aligned 1:1 with `sequences` above (same
     # include_missing_residues). Captured so gaps in the input numbering (e.g. a
     # crop) survive the sequence-only Input round-trip into `residue_index`.
-    res_ids_by_chain = struc.chain_res_ids(include_missing_residues=True)
+    res_ids_by_chain = {
+        chain: struc.residues_table.id[struc.residues_table.chain_key == key]
+        for chain, key in zip(struc.chains_table.id, struc.chains_table.key, strict=True)
+    }
 
     chains = []
     residue_numbering: dict[str, Sequence[int]] = {}
@@ -1625,12 +1638,6 @@ class Input:
           else:
             raise ValueError('Ligand must have one of CCD ID or SMILES set.')
 
-    # Per-chain residue numbering (with gaps) aligned to `sequences`; None for
-    # chains without an override, so from_sequences_and_bonds keeps 1..N there.
-    res_ids = None
-    if self.residue_numbering is not None:
-      res_ids = [self.residue_numbering.get(cid) for cid in ids]
-
     # res_id -> 0-based position within a chain. bonded_atom_pairs reference
     # residues by res_id, which is contiguous 1..N unless residue_numbering
     # carries gaps; in that case map through the numbering rather than assuming
@@ -1658,31 +1665,49 @@ class Input:
             ),
         ))
 
-    return structure.from_sequences_and_bonds(
+    result = structure.from_sequences_and_bonds(
         sequences=sequences,
         chain_types=poly_types,
         sequence_formats=formats,
         chain_ids=ids,
-        res_ids=res_ids,
         bonded_atom_pairs=bonded_atom_pairs,
         ccd=ccd,
         name=self.sanitised_name(),
         bond_type=mmcif_names.COVALENT_BOND,
         release_date=None,
     )
+    if self.residue_numbering:
+      numbering = result.residues_table.id.copy()
+      for chain, key in zip(result.chains_table.id, result.chains_table.key, strict=True):
+        if chain in self.residue_numbering:
+          numbering[result.residues_table.chain_key == key] = self.residue_numbering[chain]
+      result = result.copy_and_update_residues(res_id=numbering)
+    return result
 
   def to_json(self) -> str:
     """Converts Input to an AlphaFold JSON."""
-    deduped_chains = {}
-    deduped_chain_ids = {}
-    for chain in self.chains:
-      deduped_chains[chain.hash_without_id()] = chain
-      deduped_chain_ids.setdefault(chain.hash_without_id(), []).append(chain.id)
-
+    # Group only consecutive identical chains to preserve chain order on a JSON
+    # round-trip (chain order determines token order and mmCIF ID assignment).
     sequences = []
-    for chain_content_hash, ids in deduped_chain_ids.items():
-      chain = deduped_chains[chain_content_hash]
-      sequences.append(chain.to_dict(seq_id=ids if len(ids) > 1 else ids[0]))
+    for _, group in itertools.groupby(
+        self.chains, key=lambda c: c.hash_without_id()
+    ):
+      chains = list(group)
+      seq_id = [c.id for c in chains] if len(chains) > 1 else chains[0].id
+      sequences.append(chains[0].to_dict(seq_id=seq_id))
+
+    def json_atom(atom: BondAtomId) -> BondAtomId:
+      chain_id, res_id, atom_name = atom
+      numbering = (self.residue_numbering or {}).get(chain_id)
+      if numbering is not None:
+        res_id = numbering.index(res_id) + 1
+      return chain_id, res_id, atom_name
+
+    bonded_atom_pairs = self.bonded_atom_pairs
+    if bonded_atom_pairs is not None:
+      bonded_atom_pairs = tuple(
+          (json_atom(a), json_atom(b)) for a, b in bonded_atom_pairs
+      )
 
     alphafold_json = json.dumps(
         {
@@ -1691,7 +1716,9 @@ class Input:
             'name': self.name,
             'sequences': sequences,
             'modelSeeds': self.rng_seeds,
-            'bondedAtomPairs': self.bonded_atom_pairs,
+            'bondedAtomPairs': bonded_atom_pairs,
+            **({'bondedAtomTypes': self.bonded_atom_types}
+               if self.bonded_atom_types is not None else {}),
             'userCCD': self.user_ccd,
             # written only when present, so an input without them serialises as before
             **({'constraints': [c.to_dict() for c in self.constraints]} if self.constraints else {}),
