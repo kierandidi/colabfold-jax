@@ -820,6 +820,8 @@ def annotated_cif_to_input(
         raise ValueError("The fully unresolved input has no atom sites for the CIF parser")
     # Query indices include unresolved residues; only selected atoms enter templates.
     templates = _build_af3_template_dict(atoms, selected)
+    if overlap := set(templates or ()) & set(block.get("template_hits_by_chain_id", {})):
+        raise ValueError(f"Chains have both coordinate and hit templates: {sorted(overlap)}")
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     atoms = _atomize_linked_residues(atoms, ligand_bonds=openbind0)
