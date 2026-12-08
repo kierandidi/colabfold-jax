@@ -1035,7 +1035,11 @@ def _validate_user_ccd_keys(keys: Sequence[str], component_name: str) -> None:
       '_chem_comp_bond.value_order',
       '_chem_comp_bond.pdbx_aromatic_flag',
   )
-  if missing_keys := set(mandatory_keys) - set(keys):
+  required_keys = set(mandatory_keys)
+  # Bondless components (e.g. ions) legitimately omit the whole bond category.
+  if not any(key.startswith('_chem_comp_bond.') for key in keys):
+    required_keys = {key for key in required_keys if not key.startswith('_chem_comp_bond.')}
+  if missing_keys := required_keys - set(keys):
     raise ValueError(
         f'Component {component_name} in the user-defined CCD is missing these'
         f' keys: {missing_keys}'
