@@ -1086,7 +1086,10 @@ class Input:
   user_ccd: str | None = None
   bonded_atom_types: tuple[str, ...] | None = None
   residue_type_aliases: tuple[tuple[str, str], ...] = ()
+  # Authored labels for host-side addressing/output; model positions may differ.
   residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
+  model_residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
+  _model_residue_ids: Mapping[tuple[str, int], int] = dataclasses.field(init=False, repr=False, compare=False, hash=False)
   coordinate_template_chains: tuple[str, ...] = ()
   constraints: Sequence[PocketConstraint | ContactConstraint] = ()
   crosslinks: Sequence[tuple[str, tuple[str, int], tuple[str, int]]] = ()
@@ -1126,10 +1129,16 @@ class Input:
       if set(self.bonded_atom_types) - {'covale', 'metalc'}:
         raise ValueError('Unsupported bond type')
 
-    if self.residue_numbering is not None:
-      object.__setattr__(self, 'residue_numbering', {
-          chain: tuple(ids) for chain, ids in self.residue_numbering.items()
-      })
+    for field in ('residue_numbering', 'model_residue_numbering'):
+      if (numbering := getattr(self, field)) is not None:
+        object.__setattr__(self, field, {
+            chain: tuple(ids) for chain, ids in numbering.items()
+        })
+    object.__setattr__(self, '_model_residue_ids', {
+        (chain, authored): model
+        for chain, numbers in (self.model_residue_numbering or {}).items()
+        for authored, model in zip(self.residue_numbering[chain], numbers, strict=True)
+    })
     if self.bonded_atom_types is not None:
       object.__setattr__(self, 'bonded_atom_types', tuple(self.bonded_atom_types))
 
@@ -1593,6 +1602,10 @@ class Input:
     return pairs if self.bonded_atom_types is None else tuple(
         pair for pair, kind in zip(pairs, self.bonded_atom_types, strict=True)
         if kind != 'metalc')
+
+  def model_residue_id(self, chain: str, residue: int) -> int:
+    """Map an authored residue ID to its model position, retaining crop gaps."""
+    return self._model_residue_ids.get((chain, residue), residue)
 
   def to_structure(self, ccd: chemical_components.Ccd) -> structure.Structure:
     """Converts Input to a Structure.

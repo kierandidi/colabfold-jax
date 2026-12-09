@@ -15,6 +15,8 @@ model runner. Supply one materialized assembly with unique model-facing chain
 IDs. The adapter preserves residue-number gaps, explicit bonds, component
 chemistry and unresolved residues. `prepared_path="prepared.cif"` optionally
 records model-facing component aliases for mapping predictions back to the input.
+Authored residue IDs remain in outputs. Model positions join consecutive residues
+across explicit single backbone bonds despite label gaps; unlinked gaps remain.
 
 | Input category | Meaning | Support |
 | --- | --- | --- |

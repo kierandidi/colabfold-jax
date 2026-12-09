@@ -614,6 +614,30 @@ def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> 
             )
 
 
+def _model_residue_numbering(atoms: AtomArray, fold_input: folding_input.Input) -> dict[str, tuple[int, ...]] | None:
+    """Collapse authored gaps only across explicit single backbone bonds."""
+    bonds = set()
+    if atoms.bonds is not None:
+        for left, right, order in atoms.bonds.as_array():
+            if order == struc.BondType.SINGLE:
+                bonds.add(frozenset(
+                    (str(atoms.chain_id[i]), int(atoms.res_id[i]), str(atoms.atom_name[i]))
+                    for i in (left, right)
+                ))
+    result = {}
+    for chain in fold_input.chains:
+        numbers = (fold_input.residue_numbering or {}).get(chain.id)
+        if not numbers:
+            continue
+        tail, head = ('C', 'N') if isinstance(chain, folding_input.ProteinChain) else ("O3'", 'P')
+        positions = [1]
+        for left, right in zip(numbers, numbers[1:]):
+            linked = frozenset(((chain.id, left, tail), (chain.id, right, head))) in bonds
+            positions.append(positions[-1] + (1 if linked else right - left))
+        result[chain.id] = tuple(positions)
+    return result or None
+
+
 def annotated_cif_to_input(
     path: str | Path,
     *,
@@ -846,4 +870,5 @@ def annotated_cif_to_input(
                 ]
         chain._sequence = "".join(sequence)
     return dataclasses.replace(fold_input, residue_type_aliases=tuple(parents.items()),
-                               coordinate_template_chains=tuple(templates))
+                               coordinate_template_chains=tuple(templates),
+                               model_residue_numbering=_model_residue_numbering(atoms, fold_input))

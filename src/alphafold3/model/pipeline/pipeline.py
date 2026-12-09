@@ -689,6 +689,12 @@ class WholePdbPipeline:
         entity_aliases=features.equivalent_residue_aliases(fold_input.residue_type_aliases, ccd),
     )
     np_example = batch.as_data_dict()
+    if fold_input.model_residue_numbering:
+      layout = batch.convert_model_output.token_atoms_layout
+      indices = np_example['residue_index'].copy()
+      for token, (chain, residue) in enumerate(zip(layout.chain_id[:, 0], layout.res_id[:, 0])):
+        indices[token] = fold_input.model_residue_id(str(chain), int(residue))
+      np_example['model_residue_index'] = indices
 
     for name, value in np_example.items():
       if (

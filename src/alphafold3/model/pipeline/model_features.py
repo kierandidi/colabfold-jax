@@ -3037,8 +3037,9 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
             for a, b in (getattr(fold_input, 'bonded_atom_pairs', None) or ())}
   wanted = []
   keys = list(residues)
+  position = fold_input.model_residue_id if fold_input is not None else lambda c, r: r
   for first, second in zip(keys, keys[1:]):
-    if first[0] != second[0] or second[1] != first[1] + 1:
+    if first[0] != second[0] or position(*second) != position(*first) + 1:
       continue                              # different chain, or a numbering gap
     (name_a, atoms_a), (name_b, atoms_b) = residues[first], residues[second]
     # esm counts a residue as atom-tokenised by its restype being protein UNK, so
@@ -3198,7 +3199,9 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
     if poly_a and poly_b:
       if rule == 'ligand' and all(res_name.get((str(p[0]), int(p[1]))) in standard for p in (a, b)):
         continue                            # rf3: kept only from an atomised (non-standard) residue
-      if rule == 'discontinuous' and a[0] == b[0] and abs(int(a[1]) - int(b[1])) <= 1:
+      if (rule == 'discontinuous' and a[0] == b[0]
+          and abs(fold_input.model_residue_id(a[0], int(a[1]))
+                  - fold_input.model_residue_id(b[0], int(b[1]))) <= 1):
         continue                            # adjacent residues: protenix leaves the link to the chain
     elif poly_a or poly_b:
       poly = a if poly_a else b
