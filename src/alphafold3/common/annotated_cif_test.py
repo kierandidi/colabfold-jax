@@ -22,6 +22,35 @@ from alphafold3.model.components import utils
 from alphafold3.model.pipeline import model_features
 
 
+@pytest.mark.parametrize('cutoff', [None, '2020-01-01', '2020-01-02', '2020-01-03'])
+def test_supplied_template_release_cutoff(tmp_path, monkeypatch, cutoff):
+  for code, filename, extra in [
+      ('GLY', '1abc.cif', {'pdbx_audit_revision_history': {'revision_date': ['2020-01-02']}}),
+      ('ALA', 'query.cif', {'template_hits_by_chain_id': {'A': 'hits.a3m'}}),
+  ]:
+    residues = []
+    for number in range(1, 13):
+      atoms = residue(code)
+      atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+      atoms.chain_id[:] = 'A'
+      atoms.res_id[:] = number
+      atoms.coord += number * 5
+      atoms.set_annotation('occupancy', np.ones(len(atoms)))
+      atoms.set_annotation('b_factor', np.zeros(len(atoms)))
+      residues.append(atoms)
+    atom_array_to_file(concatenate(residues), tmp_path / filename,
+        config=CIFWriteConfig(id=filename.removesuffix('.cif'), include_entity_categories=True, extra_categories=extra))
+  (tmp_path / 'hits.a3m').write_text('>1abc_A/1-12 [subseq from] mol:protein length:12\nGGGGGGGGGGGG\n')
+  monkeypatch.setenv('PDB_MIRROR_PATH', str(tmp_path))
+  kwargs = {} if cutoff is None else {'max_template_date': datetime.date.fromisoformat(cutoff)}
+  if cutoff == '2020-01-01':
+    with pytest.raises(ValueError, match='No usable templates'):
+      annotated_cif_to_input(tmp_path / 'query.cif', **kwargs)
+  else:
+    template, = annotated_cif_to_input(tmp_path / 'query.cif', **kwargs).protein_chains[0].templates
+    assert template.query_to_template_map == {i: i for i in range(12)}
+
+
 @pytest.mark.parametrize('model', [*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS])
 @pytest.mark.parametrize('conditioning', ['none', 'coordinates', 'msa'])
 def test_annotated_input(tmp_path, model, conditioning):
