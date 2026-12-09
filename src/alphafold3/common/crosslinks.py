@@ -343,7 +343,7 @@ def expand_json(raw: Mapping[str, Any], ccd, remove_overlapping_pairs: bool = Tr
   raw['sequences'] = sequences
   raw['bondedAtomPairs'] = bonds
   for field, value in (('bondedAtomTypes', 'covale'), ('bondedAtomOrders', 'sing')):
-    if field in raw:
+    if raw.get(field) is not None:
       raw[field] = [*raw[field], *([value] * (len(bonds) - original_bond_count))]
   raw['userCCD'] = (raw.get('userCCD') or '') + ''.join(blocks[c] for c in codes)
   return raw, dropped
