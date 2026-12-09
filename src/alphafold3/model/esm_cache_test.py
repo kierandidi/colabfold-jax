@@ -49,7 +49,7 @@ class EsmCacheTest(unittest.TestCase):
         esm._write_cache(cache, params)
       np.testing.assert_array_equal(esm._read_cache(cache)['embed/weights'], params['embed/weights'])
 
-  def test_concurrent_writers_preserve_orphan_and_recover_invalid_cache(self):
+  def test_concurrent_writers_recover_invalid_cache_and_delete_debris(self):
     with tempfile.TemporaryDirectory() as directory:
       cache = Path(directory) / 'tower.unpacked'
       cache.mkdir()
@@ -75,11 +75,8 @@ class EsmCacheTest(unittest.TestCase):
             worker.terminate()
             worker.join()
       np.testing.assert_array_equal(esm._read_cache(str(cache))['embed/weights'], np.arange(4096))
-      quarantined = list(Path(directory).glob('tower.unpacked.invalid.*'))
-      self.assertEqual(len(quarantined), 1)
-      self.assertEqual((quarantined[0] / 'embed__weights.npy').read_bytes(), b'truncated')
-      self.assertEqual((orphan / 'evidence').read_text(), 'interrupted writer')
-
+      # The damaged cache and the abandoned staging directory are gone, not kept: each is tower-sized.
+      self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['tower.unpacked', 'tower.unpacked.lock'])
 
 if __name__ == '__main__':
   unittest.main()

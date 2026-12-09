@@ -444,10 +444,16 @@ def _write_cache(cache, params):
   to repeat it.
 
   Writers serialize publication and reuse a cache another writer completed.
-  Each write owns its temporary directory; damaged publications are preserved
-  for diagnosis before a complete replacement is published.
+  Each write owns its temporary directory. Under the lock no other writer is
+  running, so a damaged publication and any staging directory an interrupted
+  writer left behind are deleted - before writing, because each is the size of
+  the tower (gigabytes) and a disk that could not hold the cache twice is the
+  likeliest reason one was left damaged. A damaged cache is renamed aside
+  first: a reader still mapping its arrays keeps them, as POSIX keeps an
+  unlinked file's data for whoever has it open.
   """
   import fcntl
+  import glob
   import shutil
   import tempfile
   import uuid
@@ -458,14 +464,19 @@ def _write_cache(cache, params):
       fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
       if _read_cache(cache) is not None:
         return
+      # (`.partial` alone is the staging name writers used before this lock)
+      for stale in glob.glob(glob.escape(cache) + '.partial*'):
+        shutil.rmtree(stale, ignore_errors=True)
+      if os.path.lexists(cache):
+        damaged = cache + '.damaged.' + uuid.uuid4().hex
+        os.rename(cache, damaged)
+        shutil.rmtree(damaged, ignore_errors=True)
       tmp = tempfile.mkdtemp(prefix=os.path.basename(cache) + '.partial.',
                              dir=os.path.dirname(cache) or '.')
       for key, arr in params.items():
         np.save(os.path.join(tmp, key.replace('/', '__') + '.npy'), np.asarray(arr))
       with open(os.path.join(tmp, 'MANIFEST'), 'w') as fh:
         fh.write('\n'.join(params))
-      if os.path.lexists(cache):
-        os.rename(cache, cache + '.invalid.' + uuid.uuid4().hex)
       os.rename(tmp, cache)
   except OSError as err:                      # a full disk is not a fold error
     print('esm: could not write the unpacked cache (%s); '
