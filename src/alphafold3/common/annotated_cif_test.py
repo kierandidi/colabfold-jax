@@ -189,7 +189,8 @@ def test_af2_preserves_explicit_chemistry(tmp_path, model, link):
   assert inp.model_residue_numbering['A'] == ((1, 2, 5) if link == 'peptide' else (1, 4, 7))
 
 
-def test_bioemu_rejects_supplied_rna_alignment(tmp_path):
+@pytest.mark.parametrize('model', ['bioemu2', 'chai1', 'boltz2', 'intellifold2', 'rosettafold3'])
+def test_reject_supplied_rna_alignment(tmp_path, model):
   atoms = residue('A')
   atoms = atoms[atoms.element != 'H']
   atoms.chain_id[:] = 'R'
@@ -198,7 +199,7 @@ def test_bioemu_rejects_supplied_rna_alignment(tmp_path):
   atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
       extra_categories={'msa_paths_by_chain_id': {'R': 'rna.a3m'}}))
   with pytest.raises(ValueError, match='no encoder for supplied RNA MSAs'):
-    annotated_cif_to_input(path, model='bioemu2')
+    annotated_cif_to_input(path, model=model)
 
 
 @pytest.mark.parametrize('model', ['openfold3', 'openbind0'])

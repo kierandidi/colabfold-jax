@@ -1208,7 +1208,9 @@ class ModelSpec:
     """Molecule types whose supplied alignments this model consumes."""
     if self.name in ESMFOLD2_VARIANTS and not ESMFOLD2_VARIANTS[self.name]['msa']:
       return ()
-    return ('protein',) if self.family == 'bioemu2' else ('protein', 'rna')
+    protein_only = any(self.featurise.get(knob) for knob in (
+        'bioemu2_features', 'chai_msa', 'boltz_msa', 'rf3_msa'))
+    return ('protein',) if protein_only else ('protein', 'rna')
 
   @property
   def language_model(self):

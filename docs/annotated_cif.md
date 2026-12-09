@@ -34,7 +34,7 @@ across explicit single backbone bonds despite label gaps; unlinked gaps remain.
 | Input category | Meaning | Support |
 | --- | --- | --- |
 | `condition_coordinate_1_atom` | Sparse coordinate targets, indexed by atom row | Soft protein templates; unavailable in ESMFold2 variants and BioEmu2 |
-| `msa_paths_by_chain_id` | Chain A3M paths relative to the CIF | Protein/RNA by default; protein only for AF2/BioEmu2; unavailable in ESM variants whose registry `msa` count is zero |
+| `msa_paths_by_chain_id` | Chain A3M paths relative to the CIF | Protein/RNA by default; protein only for AF2, BioEmu2, Chai, Boltz2, IntelliFold2 and RoseTTAFold3; unavailable in ESM variants whose registry `msa` count is zero |
 | `template_hits_by_chain_id` | Per-chain search-hit A3M paths relative to the CIF | All template-capable models, with structures in `PDB_MIRROR_PATH` |
 
 Coordinate templates retain their explicit residue mapping. They do not fix
