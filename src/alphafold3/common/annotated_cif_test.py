@@ -333,3 +333,34 @@ def test_sparse_coordinate_geometry_refusals(tmp_path, model, code, atom_name):
       annotated_cif_to_input(path, model=model)
   else:
     assert annotated_cif_to_input(path, model=model).protein_chains[0].templates
+
+
+def test_chai_backbone_template_geometry_survives_without_cb():
+  import haiku as hk
+  import jax
+  import jax.numpy as jnp
+  from alphafold3.model import features, model_config
+  from alphafold3.model.network import template_modules
+
+  positions = np.zeros((3, 24, 3), np.float32)
+  positions[:, :3] = np.array([[0, 1, 0], [0, 0, 0], [1, 0, 0]])
+  positions += np.array([[0, 0, 0], [5, 1, 0], [10, 0, 2]])[:, None]
+  mask = np.zeros((3, 24), np.float32)
+  mask[:, :3] = 1  # N, CA, C, with no pseudo-beta atom.
+  config = template_modules.TemplateEmbedding.Config()
+  config.template_stack.num_layer = 0
+  config.num_channels = 8
+  global_config = model_config.GlobalConfig()
+  global_config.model = 'chai1'
+  def forward(pos):
+    template = features.Templates(aatype=jnp.zeros(3, jnp.int32),
+                                  atom_positions=pos, atom_mask=jnp.asarray(mask))
+    return template_modules.SingleTemplateEmbedding(config, global_config)(
+        jnp.arange(72, dtype=jnp.float32).reshape(3, 3, 8) / 17, template,
+        jnp.ones((3, 3)), jnp.ones((3, 3)), jax.random.PRNGKey(0))
+  transformed = hk.transform(forward)
+  params = transformed.init(jax.random.PRNGKey(2), jnp.asarray(positions))
+  original = transformed.apply(params, jax.random.PRNGKey(2), jnp.asarray(positions))
+  positions[1] += [7, 11, 3]
+  shifted = transformed.apply(params, jax.random.PRNGKey(2), jnp.asarray(positions))
+  assert float(jnp.max(jnp.abs(original - shifted))) > 1e-4
