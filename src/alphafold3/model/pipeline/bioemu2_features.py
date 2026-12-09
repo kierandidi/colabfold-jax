@@ -326,7 +326,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
 
   smiles_templates: {chain id: Template} to use instead of a fresh RDKit draw
   (the parity harness passes the vendor's own draw here). atom keys are
-  (chain id, 1-based residue index, atom name) for every real atom, in order --
+  (chain id, authored residue id, atom name) for every real atom, in order --
   how an output is mapped back onto the structure. return_topology adds a third
   value: the per-atom topology steering builds its tables from (see
   pipeline/bioemu2_steering.py).
@@ -337,6 +337,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
                            'residue_idx', 'token_idx_at_atom', 'mol_type', 'residue_type')}
   tok = {k: [] for k in ('asym_id', 'entity_id', 'sym_id', 'centre')}
   bond_index, atom_keys, chain_info = [], [], []
+  model_residue_indices = []
   labels, ligand_ccd = [], {}
   n_atoms = n_tokens = n_res = 0
   chain_order = []
@@ -371,6 +372,9 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
       if kind == 'ccd':
         ligand_ccd[len(chain_order) - 1] = payload
       chain_tokens_start = n_tokens
+      numbering = (fold_input.residue_numbering or {}).get(ch.id, range(1, len(residues) + 1))
+      model_origin = fold_input.model_residue_id(ch.id, numbering[0])
+      residue_offset = n_res
       for r_local, res in enumerate(residues):
         labels.extend([res.label] * len(res.t.names))
         t = res.t
@@ -380,6 +384,9 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
         feats['charge'].append(t.charge)
         feats['name_encoding'].append(np.array([encode_atom_name(x) for x in t.names], np.int64))
         feats['residue_idx'].append(np.full(n, n_res, np.int64))
+        model_residue_indices.append(np.full(
+            n, residue_offset + fold_input.model_residue_id(ch.id, numbering[r_local]) - model_origin,
+            np.int64))
         feats['mol_type'].append(np.full(n, mol, np.int64))
         feats['residue_type'].append(np.full(n, res.restype, np.int64))
         # a standard residue is built with no bonds at all; only atom-token
@@ -394,7 +401,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
           feats['token_idx_at_atom'].append(np.full(n, n_tokens, np.int64))
           tok['centre'].append(n_atoms + t.names.index(res.centre))
           n_tokens += 1
-        atom_keys.extend((ch.id, r_local + 1, name) for name in t.names)
+        atom_keys.extend((ch.id, numbering[r_local], name) for name in t.names)
         n_atoms += n
         n_res += 1
       nt = n_tokens - chain_tokens_start
@@ -405,6 +412,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   f = {k: np.concatenate(v) for k, v in feats.items()}
   f['template_coords'] = f['template_coords'].astype(np.float32)
   centre = np.array(tok['centre'], np.int64)
+  model_residue_indices = np.concatenate(model_residue_indices)
 
   # declared covalent bonds (System.bonds -> _add_extra_covalent_bonds)
   key_index = {k: i for i, k in enumerate(atom_keys)}
@@ -420,7 +428,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
 
   out = {
       'res_type': f['residue_type'][centre],
-      'residue_index': f['residue_idx'][centre],
+      'residue_index': model_residue_indices[centre],
       'asym_id': np.array(tok['asym_id'], np.int64),
       'entity_id': np.array(tok['entity_id'], np.int64),
       'sym_id': np.array(tok['sym_id'], np.int64),
@@ -460,6 +468,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   topology = {
       'names': [k[2] for k in atom_keys], 'labels': labels, 'element': f['element'],
       'residue_idx': f['residue_idx'], 'mol_type': f['mol_type'], 'residue_type': f['residue_type'],
+      'model_residue_idx': model_residue_indices,
       'token_idx_at_atom': f['token_idx_at_atom'], 'atom_asym': np.array(tok['asym_id'], np.int64)[
           f['token_idx_at_atom']], 'asym_id': out['asym_id'][:T], 'entity_id': out['entity_id'][:T],
       'bond_index': bond_index, 'ligand_ccd': ligand_ccd, 'n_pad': out['template_coords'].shape[0]}

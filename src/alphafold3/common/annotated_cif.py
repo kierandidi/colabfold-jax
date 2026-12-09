@@ -44,6 +44,7 @@ from alphafold3.constants import chemical_components, mmcif_names, residue_names
 from alphafold3.data import parsers, structure_stores
 from alphafold3.data import templates as template_search
 from alphafold3.data.tools import rdkit_utils
+from alphafold3.model import model_registry
 
 _ATOMIZED_CODE_FORMAT = "L:{index}"
 
@@ -182,7 +183,7 @@ def _amide_leaving_atom(atoms: AtomArray, carbon: int, nitrogen: int) -> str | N
 def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> AtomArray:
     """Assign custom CCD codes to linked products requiring atom-level representation.
 
-    Both families need reacted amides; OpenBind also needs explicit nonbackbone links.
+    Every model needs reacted amides; OpenFold3/OpenBind also need explicit nonbackbone links.
     """
     if atom_array.bonds is None:
         return atom_array
@@ -586,7 +587,7 @@ def _build_user_ccd_string(
 
 
 def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> None:
-    """Reject requested atoms removed by OpenBind's native polymer policy."""
+    """Reject requested atoms removed by the OpenFold3/OpenBind polymer policy."""
     ensure_annotations(atoms, "is_protein", "is_nucleic_acid")
     standard = {*residue_names.PROTEIN_TYPES_WITH_UNKNOWN, *residue_names.NUCLEIC_TYPES_WITH_2_UNKS}
     ccd = chemical_components.Ccd(user_ccd=user_ccd)
@@ -609,7 +610,7 @@ def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> 
                 missing.discard("OXT")
         if missing:
             raise ValueError(
-                f"OpenBind cannot retain requested polymer atoms {sorted(missing)} "
+                f"OpenFold3/OpenBind cannot retain requested polymer atoms {sorted(missing)} "
                 f"in {code} at chain {residue.chain_id[0]} residue {residue.res_id[0]}"
             )
 
@@ -638,6 +639,35 @@ def _model_residue_numbering(atoms: AtomArray, fold_input: folding_input.Input) 
     return result or None
 
 
+def _af2_implicit_peptide_bonds(atoms: AtomArray, fold_input: folding_input.Input) -> folding_input.Input:
+    """Omit only the ordinary peptide links already implicit in AF2's sequence.
+
+    Author labels need not be consecutive. Adjacency is sequence order, and the
+    source must actually contain a SINGLE C--N bond. Cycles, disulfides, missing
+    links and other bond orders must never be mistaken for ordinary peptides.
+    """
+    implicit = set()
+    positions = get_all_residue_positions(atoms)
+    if atoms.bonds is not None:
+        for i, j, order in atoms.bonds.as_array():
+            left, right = sorted((i, j), key=positions.__getitem__)
+            if (order == struc.BondType.SINGLE
+                and atoms.chain_id[left] == atoms.chain_id[right]
+                and positions[right] == positions[left] + 1
+                and (atoms.atom_name[left], atoms.atom_name[right]) == ('C', 'N')
+                and atoms.res_name[left] in STANDARD_AA
+                and atoms.res_name[right] in STANDARD_AA):
+                implicit.add(frozenset((str(atoms.chain_id[k]), int(atoms.res_id[k]), str(atoms.atom_name[k]))
+                                      for k in (left, right)))
+    bonds = fold_input.bonded_atom_pairs or ()
+    keep = [i for i, pair in enumerate(bonds) if frozenset(pair) not in implicit]
+    return dataclasses.replace(
+        fold_input, bonded_atom_pairs=tuple(bonds[i] for i in keep),
+        bonded_atom_types=(tuple(fold_input.bonded_atom_types[i] for i in keep)
+                           if fold_input.bonded_atom_types is not None else None),
+    )
+
+
 def annotated_cif_to_input(
     path: str | Path,
     *,
@@ -652,9 +682,9 @@ def annotated_cif_to_input(
     ``prepared_path`` optionally records the model's residue aliases for mapping
     its predictions back to the original atoms. It does not change coordinates.
     """
-    if model not in {"alphafold3", "openbind0", "protenix2", "opendde_v2", "esmfold2", "esmfold2_fast"}:
-        raise ValueError(f"Annotated CIF input is not supported for {model}")
-    openbind0 = model == "openbind0"
+    spec = model_registry.get(model)
+    model = spec.name
+    of3_polymer_policy = spec.atomize_nonbackbone_bonds
     path = Path(path)
     parsed = parse(
         path,
@@ -668,7 +698,7 @@ def annotated_cif_to_input(
     )
     atoms = parsed["asym_unit"][0]
     block = parsed["cif_block"]
-    if "template_hits_by_chain_id" in block and model not in {"protenix2", "opendde_v2"}:
+    if "template_hits_by_chain_id" in block and not spec.supports_templates:
         raise ValueError(f"{model} does not accept template search hits through this adapter")
     groups = block.get("condition_CoordinateGroup_1_atom")
     if groups is not None and (groups["val"].as_array(int) > 0).any():
@@ -694,15 +724,15 @@ def annotated_cif_to_input(
         targets[indices] = values
     atoms.set_annotation("condition_coordinate_1_atom", targets)
     selected = np.isfinite(targets).all(axis=1)
-    if model.startswith("esmfold2"):
-        if selected.any():
-            raise ValueError(f"{model} has no encoder for a coordinate template")
+    if selected.any() and not spec.supports_templates:
+        raise ValueError(f"{model} has no encoder for a coordinate template")
+    if spec.bond_policy == 'single':
         if atoms.bonds is not None:
             left, right, order = atoms.bonds.as_array().T
             positions = get_all_residue_positions(atoms)
             if np.any((positions[left] != positions[right]) & ~np.isin(order, (struc.BondType.ANY, struc.BondType.SINGLE))):
                 raise ValueError(f"{model} supports only single inter-residue bonds")
-    if model == "esmfold2_fast" and "msa_paths_by_chain_id" in block:
+    if not spec.msa_chain_types and "msa_paths_by_chain_id" in block:
         raise ValueError(f"{model} has no encoder for supplied MSAs")
     msas = {}
     if "msa_paths_by_chain_id" in block:
@@ -723,14 +753,14 @@ def annotated_cif_to_input(
         raise ValueError(f"Chains have both coordinate and hit templates: {sorted(overlap)}")
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
-    atoms = _atomize_linked_residues(atoms, ligand_bonds=openbind0)
+    atoms = _atomize_linked_residues(atoms, ligand_bonds=of3_polymer_policy)
     parents = {
         code: original
         for code, original in zip(atoms.res_name, original_names, strict=True)
         if code != original
     }
     user_ccd = _build_user_ccd_string(atoms, parents)
-    if openbind0:
+    if of3_polymer_policy:
         _validate_openbind_polymer_atoms(atoms, user_ccd)
     if prepared_path is not None:
         prepared_path = Path(prepared_path)
@@ -805,6 +835,8 @@ def annotated_cif_to_input(
     msa_chains = {chain.id for chain in (*fold_input.protein_chains, *fold_input.rna_chains)}
     if unsupported := set(msas) - msa_chains:
         raise ValueError(f"MSAs are supported only for protein and RNA chains: {sorted(unsupported)}")
+    if 'rna' not in spec.msa_chain_types and set(msas) & {chain.id for chain in fold_input.rna_chains}:
+        raise ValueError(f"{model} has no encoder for supplied RNA MSAs")
     for chain in fold_input.protein_chains:
         chain._templates = (templates[chain.id],) if chain.id in templates else ()
         chain._paired_msa = ""
@@ -869,6 +901,10 @@ def annotated_cif_to_input(
                     parents[code]
                 ]
         chain._sequence = "".join(sequence)
+    if spec.engine == 'af2':
+        from alphafold3.af2.features import protein_chains
+        fold_input = _af2_implicit_peptide_bonds(atoms, fold_input)
+        protein_chains(fold_input)
     return dataclasses.replace(fold_input, residue_type_aliases=tuple(parents.items()),
                                coordinate_template_chains=tuple(templates),
                                model_residue_numbering=_model_residue_numbering(atoms, fold_input))

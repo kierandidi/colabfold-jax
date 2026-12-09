@@ -197,11 +197,18 @@ class AF2ModelRunner:
     from ..model import feat_batch
 
     batch = feat_batch.Batch.from_data_dict(featurised_example)
+    # Keep authored residue IDs with the output batch, while the network sees
+    # topology-derived positions just like the AF3-family runners do.
+    model_batch = batch
+    if 'model_residue_index' in featurised_example:
+      model_batch = feat_batch.Batch.from_data_dict({
+          **featurised_example,
+          'residue_index': featurised_example['model_residue_index']})
     mp = self.model_params[model_index % len(self.model_params)]
     # on_recycle, if given, is called with (pass_index, that pass's outputs)
     # -- AF2's answer to watching a fold, there being no diffusion to
     # animate. See AF2Runner.apply.
-    outputs = self.forward(batch, key=rng_key, model_params=mp,
+    outputs = self.forward(model_batch, key=rng_key, model_params=mp,
                            on_recycle=on_recycle)
     result = jax.tree.map(np.asarray, dict(outputs))
     names = getattr(self._runner, 'model_names', None)

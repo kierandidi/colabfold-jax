@@ -49,7 +49,6 @@ import shutil
 import string
 import textwrap
 import time
-import typing
 from typing import overload
 import warnings
 
@@ -786,6 +785,11 @@ _bfloat16_default = config_factory.bfloat16_default
 make_model_config = config_factory.make_model_config
 
 
+def _runtime_flag(flag):
+  """Library callers use defaults without parsing the process's command line."""
+  return flag.value if flags.FLAGS.is_parsed() else flag.default
+
+
 class ModelRunner:
   """Helper class to run structure prediction stages."""
 
@@ -820,8 +824,8 @@ class ModelRunner:
   @property
   def _autotune_cache_path(self) -> str | None:
     return (
-        os.path.join(_CACHE_DIR.value, 'tokamax_autotune.json')
-        if _CACHE_DIR.value else None
+        os.path.join(_runtime_flag(_CACHE_DIR), 'tokamax_autotune.json')
+        if _runtime_flag(_CACHE_DIR) else None
     )
 
   def _load_autotune_cache(self):
@@ -862,7 +866,7 @@ class ModelRunner:
     """
     from alphafold3.model import staged
     return staged.staged_fold(
-        self._model_config, self.model_params, jit=not _NOJIT.value,
+        self._model_config, self.model_params, jit=not _runtime_flag(_NOJIT),
         chunk=_LIVE_CHUNK[0], use_dropout=self._use_dropout,
         on_trunk=_TRUNK_CALLBACK[0])
 
@@ -889,11 +893,11 @@ class ModelRunner:
           batch, use_dropout=self._use_dropout,
           num_trunk_passes_override=num_trunk_passes)
 
-    if _STEPWISE_RECYCLES.value:
+    if _runtime_flag(_STEPWISE_RECYCLES):
       return self._stepwise_model()
 
     apply_fn = forward_fn.apply
-    if not _NOJIT.value:
+    if not _runtime_flag(_NOJIT):
       # No `device=`: jit's backend/device arguments are deprecated, and they
       # were redundant here -- run_inference already device_puts the batch on
       # self._device, and jax runs a computation where its committed inputs
@@ -902,11 +906,11 @@ class ModelRunner:
     # before anything is traced -- see _preinit_tokamax_context
     self._preinit_tokamax_context()
     extra = {}
-    if _DYNAMIC_RECYCLES.value:
+    if _runtime_flag(_DYNAMIC_RECYCLES):
       n = model.num_trunk_passes(self._model_config.num_recycles,
                                  self._model_config.global_config.model)
       extra['num_trunk_passes'] = jnp.asarray(n, jnp.int32)
-    if _LOWERCACHE_DIR.value and not _NOJIT.value:
+    if _runtime_flag(_LOWERCACHE_DIR) and not _runtime_flag(_NOJIT):
       self._jitted_apply = apply_fn
       self._lowercache_extra = extra
       return self._lowercached_model
@@ -952,7 +956,7 @@ class ModelRunner:
     key = self._lowercache_key(rng_key, batch)
     got = self._lowercache_memo.get(key)
     if got is None:
-      d = epath.Path(_LOWERCACHE_DIR.value)
+      d = epath.Path(_runtime_flag(_LOWERCACHE_DIR))
       path = d / f'{key}.bin'
       t0 = time.time()
       if path.exists():
@@ -1085,6 +1089,66 @@ class ModelRunner:
     return distogram
 
 
+def make_model_runner(
+    model_name: str,
+    device: jax.Device,
+    model_dir: epath.PathLike | None = None,
+    *,
+    num_recycles: int | None = None,
+    num_sampling_steps: int | None = None,
+    num_diffusion_samples: int = 5,
+    use_templates: bool = True,
+    use_dropout: bool = False,
+    num_msa: int | None = None,
+    num_extra_msa: int | None = None,
+    bfloat16: str | None = None,
+    flash_attention_implementation: str = 'triton',
+    glu_kernel: str = 'auto',
+    weights_precision: str = 'fp32',
+    download_weights: bool = True,
+    return_embeddings: bool = False,
+    return_distogram: bool = False,
+):
+  """Build any registered predictor using its own engine and default budgets.
+
+  Weights are located/downloaded here and loaded lazily by ``model_params``.
+  Template support defaults on for resident AF2 runners, whose later requests
+  may contain templates. AF3-family template settings come from the registry.
+  """
+  spec = model_registry.get(model_name)
+  model_name = spec.name
+  if spec.engine == 'af2':
+    from alphafold3.af2 import inference as af2_inference
+
+    model_dir = weights.ensure_af2_params(model_dir, download=download_weights)
+    kwargs = {}
+    if num_msa is not None:
+      kwargs['num_msa'] = num_msa
+    if num_extra_msa is not None:
+      kwargs['num_extra_msa'] = num_extra_msa
+    if bfloat16 is not None:
+      if bfloat16 not in ('none', 'all', 'intermediate'):
+        raise ValueError(f'AF2 does not support bfloat16={bfloat16!r}')
+      kwargs['use_bfloat16'] = bfloat16 != 'none'
+    return af2_inference.AF2ModelRunner(
+        spec, device=device, model_dir=model_dir,
+        num_recycles=3 if num_recycles is None else num_recycles,
+        use_templates=use_templates, use_dropout=use_dropout, **kwargs)
+  model_dir = weights.ensure_weights(
+      model_name, model_dir, download=download_weights,
+      precision=weights_precision)
+  return ModelRunner(
+      config=make_model_config(
+          model_name=model_name,
+          num_recycles=(spec.default_num_recycles if num_recycles is None else num_recycles),
+          num_sampling_steps=num_sampling_steps,
+          num_diffusion_samples=num_diffusion_samples,
+          flash_attention_implementation=flash_attention_implementation,
+          glu_kernel=glu_kernel, bfloat16=bfloat16, num_msa=num_msa,
+          return_embeddings=return_embeddings, return_distogram=return_distogram),
+      device=device, model_dir=model_dir, use_dropout=use_dropout)
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class ResultsForSeed:
   """Stores the inference results (diffusion samples) for a single seed.
@@ -1170,12 +1234,17 @@ def _resolve_esm(use_esm, fold_input, model_runner):
   Resolved HERE rather than in main because it depends on the sequence, and one
   run can hold several fold inputs.
   """
+  spec = model_registry.get(model_runner.model_name)
+  if use_esm is None:
+    use_esm = spec.language_model is not None
   if not use_esm:
     return None, None
+  if spec.language_model is None:
+    raise ValueError(f'{spec.name} does not read a language model')
   from alphafold3.model import weights as weights_lib
   from alphafold3.model import esm
 
-  model_name = model_runner.model_name
+  model_name = spec.name
   sequences = _protein_sequences(fold_input)
 
   if model_name == 'chai1':
@@ -1192,8 +1261,7 @@ def _resolve_esm(use_esm, fold_input, model_runner):
     print(f'ESM2 embeddings {rows.shape}')
     return rows, None
 
-  from alphafold3.model import model_registry
-  tower = model_registry.ESMFOLD2_VARIANTS[model_name]['esmc']
+  tower = spec.language_model
   print(f'Running the {tower} tower for {model_name}'
         f'{"" if len(sequences) == 1 else f" ({len(sequences)} chains)"}...')
   # Expand hidden states onto the full token grid before the shim: its biases
@@ -1216,7 +1284,7 @@ def predict_structure(
     conformer_max_iterations: int | None = None,
     resolve_msa_overlaps: bool = True,
     fix_standalone_glycans: bool = False,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
 ) -> Sequence[ResultsForSeed]:
@@ -1234,6 +1302,7 @@ def predict_structure(
   spec = model_registry.get(model_runner.model_name)
   if featurise_off:
     spec = spec.without(featurise_off)
+  model_features.check_constraints_supported(fold_input, spec)
   fold_input = model_features.prepare_input(fold_input, spec)
   featurise = functools.partial(
       featurisation.featurise_input,
@@ -1305,13 +1374,13 @@ def predict_structure(
   # a model with one set, and it must not be silently answered with 1: that is
   # how --af2_num_models=5 ran a single model and said nothing.
   n_sets = getattr(model_runner, 'num_param_sets', 1)
-  if int(_AF2_NUM_MODELS.value) > 1 and not hasattr(model_runner,
+  if int(_runtime_flag(_AF2_NUM_MODELS)) > 1 and not hasattr(model_runner,
                                                     'num_param_sets'):
     raise RuntimeError(
         '--af2_num_models > 1 needs a runner that reports num_param_sets; '
         f'{type(model_runner).__name__} does not. On Colab this means the '
         'overlay did not carry af2/inference.py -- check dev/live/overlay.txt.')
-  n_models = max(1, min(int(_AF2_NUM_MODELS.value), n_sets))
+  n_models = max(1, min(int(_runtime_flag(_AF2_NUM_MODELS)), n_sets))
   if n_models > 1:
     print(f'Using {n_models} of {n_sets} AlphaFold 2 parameter sets; each is a '
           'sample of the seed.')
@@ -1496,7 +1565,7 @@ def process_fold_input(
     model_runner: None,
     output_dir: epath.PathLike,
     buckets: Sequence[int] | None = None,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
     ref_max_modified_date: datetime.date | None = None,
@@ -1518,7 +1587,7 @@ def process_fold_input(
     model_runner: ModelRunner,
     output_dir: epath.PathLike,
     buckets: Sequence[int] | None = None,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
     ref_max_modified_date: datetime.date | None = None,
@@ -1539,7 +1608,7 @@ def process_fold_input(
     model_runner: ModelRunner | None,
     output_dir: epath.PathLike,
     buckets: Sequence[int] | None = None,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
     ref_max_modified_date: datetime.date | None = None,
@@ -1890,7 +1959,7 @@ def main(_):
   cyclic = _CYCLIC.value or False
   if cyclic and [c.lower() for c in cyclic] == ['all']:
     cyclic = True
-  wants_esm = model_name == 'chai1' or model_name in model_config.ESMFOLD2_FAMILY
+  wants_esm = model_registry.get(model_name).language_model is not None
   # unset: the model's own default, which is its language model when it has one
   use_esm = wants_esm if _USE_ESM_EMBEDDINGS.value is None else _USE_ESM_EMBEDDINGS.value
   if use_esm and not wants_esm:
@@ -1943,71 +2012,23 @@ def main(_):
     else:
       raise ValueError(f'Unsupported JAX backend: {jax_backend}')
 
-    spec = model_registry.get(model_name)
-    if spec.engine == 'af2':
-      # AlphaFold 2's parameters are DeepMind's own release under CC BY 4.0, so
-      # they are fetched FROM SOURCE rather than republished here -- point
-      # --model_dir at your own copy and this is a no-op.
-      from alphafold3.af2 import inference as af2_inference
-
-      model_dir = weights.ensure_af2_params(
-          model_dir, download=_DOWNLOAD_WEIGHTS.value)
-      # Templates need the template-trained parameter sets and the template
-      # embedder switched on, so this is decided by the INPUT rather than a flag.
-      af2_templates = any(getattr(c, 'templates', None)
-                          for fi in fold_inputs for c in fi.chains)
-      print('Building AlphaFold 2 from scratch...')
-      # 🔴 THREE THINGS THIS DID NOT PASS, AND --num_msa WAS ONE OF THEM.
-      # AF2ModelRunner takes num_msa and num_extra_msa and this named
-      # neither, so `--num_msa 64` lowered AF3's memory and did nothing at
-      # all for AF2 -- a flag that looks like a control and is not, which is
-      # the fourth of those in this file's history. Passed only when SET, so
-      # the runner's own 512/1024 remain the defaults.
-      #
-      # AND THE RECYCLE DEFAULT IS THE MODEL'S, NOT THE FLAG'S. --num_recycles
-      # defaults to 10, which is AlphaFold 3's number; AlphaFold 2's is 3, and
-      # ten passes of it is three times the work for a model that converged
-      # seven passes ago. An explicit --num_recycles still wins, which is what
-      # `.present` asks.
-      _af2_kw = {}
-      if _NUM_MSA.value is not None:
-        _af2_kw['num_msa'] = _NUM_MSA.value
-      if _NUM_EXTRA_MSA.value is not None:
-        _af2_kw['num_extra_msa'] = _NUM_EXTRA_MSA.value
-      model_runner = af2_inference.AF2ModelRunner(
-          spec, device=device, model_dir=model_dir,
-          num_recycles=(_NUM_RECYCLES.value if _NUM_RECYCLES.present else 3),
-          use_templates=af2_templates,
-          use_dropout=_DROPOUT.value,
-          **_af2_kw,
-      )
-    else:
-      # Idempotent after the first run: a directory that already holds a blob is
-      # left alone. AlphaFold 3's own parameters are never fetched.
-      model_dir = weights.ensure_weights(
-          model_name, model_dir, download=_DOWNLOAD_WEIGHTS.value,
-          precision=_WEIGHTS_PRECISION.value)
-
-      print('Building model from scratch...')
-      model_runner = ModelRunner(
-          config=make_model_config(
-              flash_attention_implementation=typing.cast(
-                  tokamax.DotProductAttentionImplementation,
-                  _FLASH_ATTENTION_IMPLEMENTATION.value,
-              ),
-              glu_kernel=_GLU_KERNEL.value,
-              num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
-              num_sampling_steps=_NUM_SAMPLING_STEPS.value,
-              num_recycles=_NUM_RECYCLES.value,
-              return_embeddings=_SAVE_EMBEDDINGS.value,
-              return_distogram=_SAVE_DISTOGRAM.value,
-              model_name=model_name,
-              num_msa=_NUM_MSA.value,
-          ),
-          device=device,
-          model_dir=model_dir,
-          use_dropout=_DROPOUT.value,
-      )
+    model_runner = make_model_runner(
+        model_name, device=device, model_dir=model_dir,
+        num_recycles=_NUM_RECYCLES.value if _NUM_RECYCLES.present else None,
+        num_sampling_steps=_NUM_SAMPLING_STEPS.value,
+        num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
+        use_templates=any(getattr(c, 'templates', None)
+                          for fi in fold_inputs for c in fi.chains),
+        use_dropout=_DROPOUT.value,
+        num_msa=_NUM_MSA.value, num_extra_msa=_NUM_EXTRA_MSA.value,
+        flash_attention_implementation=_FLASH_ATTENTION_IMPLEMENTATION.value,
+        glu_kernel=_GLU_KERNEL.value,
+        download_weights=_DOWNLOAD_WEIGHTS.value,
+        weights_precision=_WEIGHTS_PRECISION.value,
+        return_embeddings=_SAVE_EMBEDDINGS.value,
+        return_distogram=_SAVE_DISTOGRAM.value,
+    )
+    model_dir = model_runner.model_dir
     # Check we can load the model parameters before launching anything.
     print('Checking that model parameters can be loaded...')
     _ = model_runner.model_params

@@ -33,8 +33,8 @@ For AtomWorks coordinate targets, MSAs and explicit chemistry, see the
 
 ## The models this fork runs
 
-ColabFold-JAX, published on PyPI as `alphafold3-colabfold`, runs **20 models**:
-18 on AlphaFold 3's graph (`model_config.MODELS`, OpenDDE-v2 as a variant of OpenDDE) and two AlphaFold 2 models.
+ColabFold-JAX, published on PyPI as `alphafold3-colabfold`, runs **22 models**:
+20 on AlphaFold 3's graph (`model_registry.MODEL_SPECS`, OpenDDE-v2 as a variant of OpenDDE) and two AlphaFold 2 models.
 One `--model` flag decides which forward branches, config shapes, sampler
 constants and input conventions are used, and the same input JSON drives all of
 them. The registry is `src/alphafold3/model/model_registry.py`.

@@ -632,6 +632,20 @@ def _chain_asym_ids(batch, fold_input):
   return ids
 
 
+def _chain_sequence_indices(fold_input, chain, residue_ids):
+  """Authored batch residue IDs -> zero-based query/MSA columns."""
+  numbering = (getattr(fold_input, 'residue_numbering', None) or {}).get(chain.id)
+  if numbering is None:
+    return np.asarray(residue_ids, dtype=np.int64) - 1
+  indices = {int(residue): i for i, residue in enumerate(numbering)}
+  return np.asarray([indices[int(residue)] for residue in residue_ids], dtype=np.int64)
+
+
+def _authored_residue_id(fold_input, chain, position):
+  numbering = (getattr(fold_input, 'residue_numbering', None) or {}).get(chain.id)
+  return int(position) if numbering is None else int(numbering[int(position) - 1])
+
+
 def _chai_msa(batch, fold_input):
   """chai-1's MSA inputs where AF3's differ, once any chain has an alignment.
 
@@ -668,7 +682,7 @@ def _chai_msa(batch, fold_input):
     sel = np.flatnonzero(asym == group) if group is not None else np.array([], int)
     if isinstance(chain, fi.Ligand) or not sel.size:
       continue
-    col = resi[sel] - 1
+    col = _chain_sequence_indices(fold_input, chain, resi[sel])
     rows, heads = [], []
     if isinstance(chain, fi.ProteinChain):
       for a3m in (chain.paired_msa, chain.unpaired_msa):
@@ -1152,7 +1166,7 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
     flag[:, sel] = np.asarray([p[i] for p in is_paired], np.float32)[:, None]
     if i not in seqs:
       continue
-    col = resi[sel] - 1
+    col = _chain_sequence_indices(fold_input, fold_input.chains[i], resi[sel])
     idx = np.asarray([p[i] for p in pairing])
     kept = (dict(enumerate(parse(q)[1] for _, q in seqs[i])) if if2
             else _boltz_surviving_deletions([parse(q)[1] for _, q in seqs[i]]))
@@ -1337,7 +1351,7 @@ def _rf3_msa(batch, fold_input):
     if grp is None:
       continue                  # the cleaning dropped this chain
     sel = np.flatnonzero(real & (asym == grp) & ~atomised)
-    col = resi[sel] - 1
+    col = _chain_sequence_indices(fold_input, fold_input.chains[i], resi[sel])
     for r, (tok, d, pad, pair) in enumerate(entity_rows[key], start=1):
       if tok.size > col.max():
         msa[r, sel], dele[r, sel] = tok[col], d[col]
@@ -2219,7 +2233,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   own conformer draw for a SMILES ligand.
   """
   import os
-  from alphafold3.constants import chemical_components
+  from alphafold3.constants import decoded_ccd
   from alphafold3.model import features as _features
   from alphafold3.model.pipeline import bioemu2_features as bf
   if fold_input is None:
@@ -2229,7 +2243,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   mode = bf.mode()
   lay = _features._unwrap(batch.get('token_atoms_layout'))
   n_af3 = lay.atom_name.shape[0]
-  ccd = chemical_components.Ccd(user_ccd=fold_input.user_ccd)
+  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   contacts = (bf.load_contacts(os.environ['BIOEMU2_CONTACTS'])
               if os.environ.get('BIOEMU2_CONTACTS') else None)
   if fold_input.constraints:
@@ -2686,7 +2700,7 @@ def _modified_restype_protein_letter(batch, fold_input):
       entry = ccd.get(code) or {}
       one = (entry.get('_chem_comp.one_letter_code') or ['X'])[0].upper()
       restype = letters.index(one) if one in letters else 20   # protein UNK
-      toks = np.flatnonzero((asym == grp) & (resi == int(residue)))
+      toks = np.flatnonzero((asym == grp) & (resi == _authored_residue_id(fold_input, chain, residue)))
       aatype[toks] = restype
       if msa is not None:
         msa[0, toks] = restype
@@ -2721,7 +2735,7 @@ def _modified_self_bonds(batch, fold_input):
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
     for code, residue in mods:
-      code_of[(grp, int(residue))] = code
+      code_of[(grp, _authored_residue_id(fold_input, chain, residue))] = code
   residue_index = np.asarray(batch['residue_index'])
   asym_id = np.asarray(batch['asym_id'])
   chars = np.asarray(batch['ref_atom_name_chars'])
@@ -2843,7 +2857,7 @@ def _modified_residue_positions(fold_input, asym_of):
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
     for _code, residue in mods:
-      positions.add((grp, int(residue)))
+      positions.add((grp, _authored_residue_id(fold_input, chain, residue)))
   return positions
 
 
@@ -3266,9 +3280,20 @@ def _declared_bond_feature(batch, fold_input):
 
 
 def check_constraints_supported(fold_input, spec):
-  """Raise if the input carries pocket/contact `constraints` and `spec`'s model was not trained to read them. Called
-  from apply() and, because callers skip apply() for a model with no featurisation knobs, by run_alphafold too."""
-  if fold_input is None or not getattr(fold_input, 'constraints', ()):
+  """Reject supplied conditioning that the selected model cannot consume."""
+  if fold_input is None:
+    return
+  if not spec.supports_templates and any(c.templates for c in fold_input.protein_chains):
+    raise ValueError(f'{spec.name} has no encoder for supplied structural templates')
+  if 'protein' not in spec.msa_chain_types and any(
+      c.unpaired_msa or c.paired_msa for c in fold_input.protein_chains):
+    raise ValueError(f'{spec.name} has no encoder for supplied MSAs')
+  if 'rna' not in spec.msa_chain_types and any(c.unpaired_msa for c in fold_input.rna_chains):
+    raise ValueError(f'{spec.name} has no encoder for supplied RNA MSAs')
+  if spec.engine == 'af2':
+    from alphafold3.af2.features import protein_chains
+    protein_chains(fold_input)
+  if not getattr(fold_input, 'constraints', ()):
     return
   knobs = spec.featurise or {}
   if not (knobs.get('constraints') or knobs.get('bioemu2_features')):
