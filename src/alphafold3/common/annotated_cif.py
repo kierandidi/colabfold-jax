@@ -6,18 +6,17 @@ Model-specific template and atom policies are selected by predictor name.
 from __future__ import annotations
 
 import dataclasses
-import gzip
 import itertools
+import json
 import logging
 import os
-import string
 from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
 
 import biotite.structure as struc
 import numpy as np
-from alphafold3.common import folding_input
+from alphafold3.common import folding_input, input_controls
 from alphafold3.common.structure_io import AnnotatedStructure as AnnotatedStructure
 from alphafold3.common.structure_io import component_stereochemistry, read_annotated_structure
 from alphafold3.constants import (
@@ -27,7 +26,7 @@ from alphafold3.constants import (
     residue_names,
 )
 from alphafold3.cpp import cif_dict
-from alphafold3.data import msa, parsers, structure_stores
+from alphafold3.data import parsers, structure_stores
 from alphafold3.data import templates as template_search
 from alphafold3.data.tools import rdkit_utils
 from alphafold3.model import model_registry
@@ -331,6 +330,7 @@ def _coordinate_templates(
         )
         templates[chain_id] = folding_input.Template(
             mmcif=cif.serialize(), query_to_template_map={i: i for i in query_indices},
+            coordinate_target=True,
         )
     return templates
 
@@ -817,6 +817,7 @@ def write_annotated_cif(
     user_ccd: str | None = None,
     msa_paths_by_chain_id: Mapping[str, str | Path] | None = None,
     template_hits_by_chain_id: Mapping[str, str | Path] | None = None,
+    folding_controls: Mapping | None = None,
     extra_categories: Mapping | None = None,
 ) -> None:
     """Publish atom sites, actual links, reference CCDs and resolved file paths.
@@ -827,6 +828,10 @@ def write_annotated_cif(
     """
     path = Path(path)
     extra = dict(extra_categories or {})
+    if folding_controls is not None:
+        if input_controls.CATEGORY in extra:
+            raise ValueError('folding_input specified both in controls and extra_categories')
+        extra[input_controls.CATEGORY] = input_controls.category(folding_controls)
     if 'struct_conn' in extra:
         raise ValueError('struct_conn is derived from the actual atom-array bonds')
     extra.update(explicit_bond_categories(atoms))
@@ -873,6 +878,20 @@ def write_annotated_cif(
     # AtomWorks derives these reserved categories from atom sites, so merge the
     # model's reference-only atoms after that export rather than as extra fields.
     with open_compressed(path, 'wt') as handle:
+        cif.write(handle)
+
+
+def write_fold_input_cif(fold_input: folding_input.Input, path: str | Path) -> None:
+    """Write a full JSON request in a CIF container without fabricated atom sites.
+
+    This mode retains JSON chemistry and search semantics. Use
+    ``write_annotated_cif`` for an atom-bearing structural input instead.
+    """
+    if fold_input.bonds_are_topology or fold_input.residue_numbering:
+        raise ValueError('Use write_annotated_cif to retain structural provenance and authored numbering')
+    cif = CIFFile({'folding_request': CIFBlock({input_controls.CATEGORY: CIFCategory(
+        input_controls.category(json.loads(fold_input.to_json()), mode='json'))})})
+    with open_compressed(Path(path), 'wt') as handle:
         cif.write(handle)
 
 
@@ -938,6 +957,21 @@ def annotated_cif_to_input(
     model = spec.name
     of3_polymer_policy = spec.atomize_nonbackbone_bonds
     path = Path(path)
+    raw = read_any(path)
+    raw_block = getattr(raw, 'block', None)
+    mode, controls = input_controls.read(raw_block) if raw_block is not None else (None, None)
+    if mode == 'json':
+        if set(raw_block) != {input_controls.CATEGORY}:
+            raise ValueError('JSON-mode CIF must contain only folding_input; atom sites and structural annotations are ambiguous')
+        result = folding_input.Input.from_json(json.dumps(controls), json_path=path)
+        result = dataclasses.replace(result, name=name if name is not None else result.name,
+                                     rng_seeds=rng_seeds if rng_seeds is not None else result.rng_seeds)
+        if prepared_path is not None:
+            Path(prepared_path).parent.mkdir(parents=True, exist_ok=True)
+            write_fold_input_cif(result, prepared_path)
+        return result
+    if raw_block is not None and 'atom_site' not in raw_block:
+        raise ValueError('A sequence-only CIF requires folding_input mode=json')
     parsed = read_annotated_structure(path)
     atoms = parsed.atom_array
     block = parsed.cif_block
@@ -970,9 +1004,7 @@ def annotated_cif_to_input(
         for chain, column in block["msa_paths_by_chain_id"].items():
             if chain not in atoms.chain_id:
                 raise ValueError(f"MSA refers to absent chain {chain}")
-            ref = path.parent / column.as_item()
-            with (gzip.open if ref.suffix == ".gz" else open)(ref, "rt") as handle:
-                msas[chain] = handle.read()
+            msas[chain] = folding_input._read_file(path=column.as_item(), json_path=path)
     # Template chemistry belongs to the supplied structure. Model-only aliases
     # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
     resolved = np.isfinite(atoms.coord).all(axis=1)
@@ -981,8 +1013,6 @@ def annotated_cif_to_input(
     # Query indices include unresolved residues; only selected atoms enter templates.
     templates = _coordinate_templates(atoms, selected)
     _validate_coordinate_geometry(atoms, selected, model)
-    if overlap := set(templates) & set(block.get("template_hits_by_chain_id", {})):
-        raise ValueError(f"Chains have both coordinate and hit templates: {sorted(overlap)}")
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     atoms = _atomize_linked_residues(atoms, ligand_bonds=of3_polymer_policy)
@@ -995,10 +1025,6 @@ def annotated_cif_to_input(
     user_ccd = _build_user_ccd_string(atoms, parents, block.get("chem_comp"))
     if of3_polymer_policy:
         _validate_openbind_polymer_atoms(atoms, user_ccd)
-    if prepared_path is not None:
-        prepared_path = Path(prepared_path)
-        prepared_path.parent.mkdir(parents=True, exist_ok=True)
-        write_annotated_cif(atoms, prepared_path, user_ccd=user_ccd)
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
@@ -1076,7 +1102,7 @@ def annotated_cif_to_input(
         chain = next((c for c in fold_input.protein_chains if c.id == chain_id), None)
         if chain is None:
             raise ValueError(f"Template hits refer to absent protein chain {chain_id}")
-        a3m = (path.parent / column.as_item()).read_text()
+        a3m = folding_input._read_file(path=column.as_item(), json_path=path)
         mirror = Path(os.environ["PDB_MIRROR_PATH"])
         structures = {}
         for _, description in parsers.lazy_parse_fasta_string(a3m):
@@ -1092,11 +1118,12 @@ def annotated_cif_to_input(
             structure_store=structure_stores.StructureStore(structures),
         ).filter(max_subsequence_ratio=0.95, min_align_ratio=0.1, min_hit_length=10,
                  deduplicate_sequences=True, max_hits=4)
-        chain._templates = tuple(folding_input.Template(
+        hits_templates = tuple(folding_input.Template(
             mmcif=structure.to_mmcif(), query_to_template_map=hit.query_to_hit_mapping
         ) for hit, structure in hits.get_hits_with_structures())
-        if not chain.templates:
+        if not hits_templates:
             raise ValueError(f"No usable templates for chain {chain_id}")
+        chain._templates = (*chain.templates, *hits_templates)
     missing_chains = set(atoms.chain_id) - {chain.id for chain in fold_input.chains}
     if missing_chains:
         raise ValueError(f"CIF conversion cannot represent chains with unsupported types: {sorted(map(str, missing_chains))}")
@@ -1130,21 +1157,6 @@ def annotated_cif_to_input(
                     parents[code]
                 ]
         chain._sequence = "".join(sequence)
-    # Validate supplied alignments before either backend consumes them, after
-    # restoring the parent sequence of atomized modified residues.
-    insertion_translation = str.maketrans('', '', string.ascii_lowercase)
-    for chain in (*fold_input.protein_chains, *fold_input.rna_chains):
-        if chain.id not in msas:
-            continue
-        poly_type = (mmcif_names.PROTEIN_CHAIN if isinstance(chain, folding_input.ProteinChain)
-                     else mmcif_names.RNA_CHAIN)
-        query = chain._sequence
-        alignment = msa.Msa.from_a3m(query, poly_type, msas[chain.id], deduplicate=False)
-        for row_index, row in enumerate(alignment.sequences, 1):
-            aligned_length = len(row.translate(insertion_translation))
-            if aligned_length != len(query):
-                raise ValueError(f'MSA row {row_index} of chain {chain.id} has aligned length '
-                                 f'{aligned_length}; expected {len(query)}')
     if bond_orders:
         ligand_numbering = {
             chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
@@ -1164,10 +1176,27 @@ def annotated_cif_to_input(
                                     residue_type_aliases=tuple(parents.items()),
                                     coordinate_template_chains=tuple(templates),
                                     model_residue_numbering=_model_residue_numbering(atoms, fold_input))
-    if external_chains := set(block.get('template_hits_by_chain_id', {})):
+    fold_input = input_controls.apply(fold_input, controls, path=path,
+        legacy_msa=block.get('msa_paths_by_chain_id', {}),
+        legacy_templates=block.get('template_hits_by_chain_id', {}))
+    # Explicit call arguments override the serialized job name/seeds.
+    fold_input = dataclasses.replace(fold_input,
+        name=name if name is not None else fold_input.name,
+        rng_seeds=rng_seeds if rng_seeds is not None else fold_input.rng_seeds)
+    from alphafold3.model.pipeline import model_features
+    model_features.check_constraints_supported(fold_input, spec)
+    external_chains = {c.id for c in fold_input.protein_chains
+                       if any(not t.coordinate_target for t in c.templates or ())}
+    if external_chains:
         from alphafold3.model.pipeline import template_policy
         filtered = template_policy.apply(fold_input, spec.featurise.get('templates'))
-        surviving = {chain.id for chain in filtered.protein_chains if chain.templates}
+        surviving = {c.id for c in filtered.protein_chains
+                     if any(not t.coordinate_target for t in c.templates or ())}
         if missing := external_chains - surviving:
             raise ValueError(f'{model} template policy removes all supplied hits for chains {sorted(missing)}')
+    if prepared_path is not None:
+        prepared_path = Path(prepared_path)
+        prepared_path.parent.mkdir(parents=True, exist_ok=True)
+        write_annotated_cif(atoms, prepared_path, user_ccd=user_ccd,
+                            folding_controls=input_controls.resolved(fold_input))
     return fold_input

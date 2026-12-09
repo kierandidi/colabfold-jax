@@ -105,6 +105,9 @@ _JSON_PATH = epath.DEFINE_path(
     None,
     'Path to the input JSON file.',
 )
+_CIF_PATH = epath.DEFINE_path(
+    'cif_path', None, 'Path to an annotated structural CIF or a JSON-mode CIF request.',
+)
 _INPUT_DIR = epath.DEFINE_path(
     'input_dir',
     None,
@@ -1300,6 +1303,9 @@ def predict_structure(
 ) -> Sequence[ResultsForSeed]:
   """Runs the full inference pipeline to predict structures for each seed."""
 
+  fold_input, dropped = fold_input.expand_crosslinks()
+  for linker, a, b in dropped:
+    logging.warning('Dropped overlapping crosslink %s %s-%s', linker, a, b)
   print(f'Featurising data with {len(fold_input.rng_seeds)} seed(s)...')
   featurisation_start_time = time.time()
   # Decoded: the CCD stores every primed nucleic-acid atom name mmCIF-quoted
@@ -1696,6 +1702,9 @@ def process_fold_input(
     ValueError: If the fold input has no chains.
   """
   print(f'\nRunning fold job {fold_input.name}...')
+  fold_input, dropped = fold_input.expand_crosslinks()
+  for linker, a, b in dropped:
+    logging.warning('Dropped overlapping crosslink %s %s-%s', linker, a, b)
 
   if not fold_input.chains:
     raise ValueError('Fold input has no chains.')
@@ -1799,9 +1808,9 @@ def main(_):
     # cache cannot skip -- it stores the compiled executable, but JAX still has
     # to trace and lower the graph to know which entry to fetch.
 
-  if _JSON_PATH.value is None == _INPUT_DIR.value is None:
+  if sum(p is not None for p in (_JSON_PATH.value, _CIF_PATH.value, _INPUT_DIR.value)) != 1:
     raise ValueError(
-        'Exactly one of --json_path or --input_dir must be specified.'
+        'Exactly one of --json_path, --cif_path or --input_dir must be specified.'
     )
 
   if not _RUN_INFERENCE.value and not _RUN_DATA_PIPELINE.value:
@@ -1814,6 +1823,10 @@ def main(_):
     fold_inputs = folding_input.load_fold_inputs_from_dir(_INPUT_DIR.value)
   elif _JSON_PATH.value is not None:
     fold_inputs = folding_input.load_fold_inputs_from_path(_JSON_PATH.value)
+  elif _CIF_PATH.value is not None:
+    from alphafold3.common.annotated_cif import annotated_cif_to_input
+    fold_inputs = [annotated_cif_to_input(_CIF_PATH.value, model=_MODEL.value,
+                                         max_template_date=datetime.date.fromisoformat(_MAX_TEMPLATE_DATE.value))]
   else:
     raise AssertionError(
         'Exactly one of --json_path or --input_dir must be specified.'

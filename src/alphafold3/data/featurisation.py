@@ -32,6 +32,8 @@ import numpy as np
 
 def validate_fold_input(fold_input: folding_input.Input):
   """Validates the fold input contains MSA and templates for featurisation."""
+  if fold_input.template_search_chains:
+    raise ValueError('Template search is pending; run the data pipeline before prediction')
   for i, chain in enumerate(fold_input.protein_chains):
     if chain.unpaired_msa is None:
       raise ValueError(f'Protein chain {i + 1} is missing unpaired MSA.')

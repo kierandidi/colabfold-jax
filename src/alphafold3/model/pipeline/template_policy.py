@@ -91,13 +91,14 @@ def apply(fold_input, policy):
     if not isinstance(chain, fi.ProteinChain) or not chain.templates:
       chains.append(chain)
       continue
-    # Authored coordinate targets already specify the exact residue mapping.
-    if chain.id in fold_input.coordinate_template_chains:
-      chains.append(chain)
-      continue
     query = getattr(chain, '_sequence', chain.sequence)
-    kept, seen = [], set()
+    kept, targets, seen = [], [], set()
     for t in chain.templates:
+      # A chain may carry both exact coordinate targets and external hits.
+      # Only the former bypass the model's external-template policy.
+      if t.coordinate_target:
+        targets.append(t)
+        continue
       if p['modified'] == 'drop_hit' and not _residue_names(t.mmcif) <= _CHAI_STANDARD_CODES:
         continue
       qmap = dict(t.query_to_template_map)
@@ -137,7 +138,7 @@ def apply(fold_input, policy):
     # (ProteinChain and Template are slotted classes, not dataclasses: rebuilt)
     chains.append(fi.ProteinChain(
         id=chain.id, sequence=query, ptms=chain.ptms, description=chain.description,
-        unpaired_msa=chain.unpaired_msa, paired_msa=chain.paired_msa, templates=kept))
+        unpaired_msa=chain.unpaired_msa, paired_msa=chain.paired_msa, templates=[*targets, *kept]))
   return dataclasses.replace(fold_input, chains=chains)
 
 

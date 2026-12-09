@@ -138,10 +138,6 @@ def _validate_coordinate_categories(block):
       selected[indices[finite]] = True
     elif name == 'condition_CoordinateGroup_1_atom':
       selected[indices[category['val'].as_array(int) > 0]] = True
-  if 'template_hits_by_chain_id' in block:
-    overlap = set(sites['label_asym_id'].as_array(str)[selected]) & set(block['template_hits_by_chain_id'])
-    if overlap:
-      raise ValueError(f'Chains have both coordinate and hit templates: {sorted(overlap)}')
 
 
 def read_annotated_structure(path: str | Path) -> AnnotatedStructure:
