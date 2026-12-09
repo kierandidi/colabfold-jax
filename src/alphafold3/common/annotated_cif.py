@@ -591,8 +591,11 @@ def _build_user_ccd_string(
             supplied = registry[name]
             bundled = atom_array_from_bundled_ccd_code(name)
             def graph(atoms):
+                atoms = atoms[~np.isin(atoms.element, ("H", "D", "T"))]
+                if atoms.bonds is None:
+                    atoms.bonds = struc.BondList(len(atoms))
                 return hash_atom_array(
-                    atoms[~np.isin(atoms.element, ("H", "D"))],
+                    atoms,
                     annotations=("element", "atom_name", "charge"),
                     bond_order=True, cast_aromatic_bonds_to_same_type=True,
                 )
