@@ -519,7 +519,8 @@ def _alias_reference_ccd(
 
 
 def _build_user_ccd_string(
-    atom_array: AtomArray, alias_parents: Mapping[str, str] | None = None
+    atom_array: AtomArray, alias_parents: Mapping[str, str] | None = None,
+    source_chem_comp: CIFCategory | None = None,
 ) -> str | None:
     """Build explicit CCD entries for nonstandard residues and model aliases.
 
@@ -569,6 +570,35 @@ def _build_user_ccd_string(
         name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block
         for name, arr in user_ccd_arrays.items()
     }
+    # AtomWorks serializes the reference graph but omits one_letter_code.
+    # Protenix/OpenDDE read that field, so replacing a known CCD with this
+    # generated block otherwise turns e.g. SEP/TPO into UNK. Keep an authored
+    # value (including explicit unknowns); only recover a bundled value for an
+    # unchanged named reference graph, never for a custom shadow or alias.
+    authored_letters = {}
+    if source_chem_comp is not None and "one_letter_code" in source_chem_comp:
+        authored_letters = dict(zip(source_chem_comp["id"].as_array(str),
+                                    source_chem_comp["one_letter_code"].as_array(str), strict=True))
+    bundled_ccd = chemical_components.Ccd()
+    for name, block in user_ccd_cif_blocks.items():
+        if name in authored_letters:
+            block["chem_comp"]["one_letter_code"] = [authored_letters[name]]
+            continue
+        entry = bundled_ccd.get(name)
+        if entry is None or "_chem_comp.one_letter_code" not in entry:
+            continue
+        if name in registry:
+            supplied = registry[name]
+            bundled = atom_array_from_bundled_ccd_code(name)
+            def graph(atoms):
+                return hash_atom_array(
+                    atoms[~np.isin(atoms.element, ("H", "D"))],
+                    annotations=("element", "atom_name", "charge"),
+                    bond_order=True, cast_aromatic_bonds_to_same_type=True,
+                )
+            if graph(supplied) != graph(bundled):
+                continue
+        block["chem_comp"]["one_letter_code"] = list(entry["_chem_comp.one_letter_code"])
     with custom_ccd_residues(registry):
         available = get_available_ccd_codes()
         for alias, parent in references.items():
@@ -836,7 +866,7 @@ def annotated_cif_to_input(
         for code, original in zip(atoms.res_name, original_names, strict=True)
         if code != original
     }
-    user_ccd = _build_user_ccd_string(atoms, parents)
+    user_ccd = _build_user_ccd_string(atoms, parents, block.get("chem_comp"))
     if of3_polymer_policy:
         _validate_openbind_polymer_atoms(atoms, user_ccd)
     if prepared_path is not None:
