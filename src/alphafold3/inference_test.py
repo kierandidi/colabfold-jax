@@ -90,3 +90,11 @@ def test_af2_network_positions_do_not_replace_output_labels(monkeypatch):
   result = runner.run_inference({'residue_index': authored, 'model_residue_index': positions}, None)
   np.testing.assert_array_equal(seen[0], positions)
   np.testing.assert_array_equal(result['__batch__']['residue_index'], authored)
+
+
+@pytest.mark.parametrize('filename', ['af3.bin', 'af3.bin.zst', 'af3.1.bin', 'af3.bin.zst.1'])
+def test_factory_accepts_existing_loader_weight_formats(tmp_path, filename):
+  (tmp_path / filename).write_bytes(b'format detection does not read the blob')
+  runner = inference.make_model_runner('alphafold3', None, tmp_path,
+      download_weights=False, bfloat16='none')
+  assert str(runner.model_dir) == str(tmp_path)

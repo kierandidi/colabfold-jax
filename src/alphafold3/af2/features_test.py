@@ -1,6 +1,7 @@
 """AF2's protein-only refusal holds on the path run_alphafold.py takes (a batch)."""
 
 import json
+import numpy as np
 
 from absl.testing import absltest
 from alphafold3.af2 import features as af2_features
@@ -27,6 +28,25 @@ def _batch(*sequences):
 
 
 class FromAf3BatchScopeTest(absltest.TestCase):
+
+  def test_numbered_output_keeps_peptide_links_and_true_crop_gaps(self):
+    from alphafold3.af2 import output as af2_output
+    fi = folding_input.Input(name='numbered', rng_seeds=(1,), chains=[
+        folding_input.ProteinChain(id='A', sequence='AGA', ptms=(),
+            unpaired_msa='', paired_msa='', templates=())],
+        residue_numbering={'A': (3, 6, 9)}, model_residue_numbering={'A': (1, 2, 5)})
+    data = featurisation.featurise_input(fi, ccd=chemical_components.Ccd(), buckets=(64,))[0]
+    output = af2_output.predicted_structure(
+        {'structure_module': {'final_atom_positions': np.zeros((3, 37, 3), np.float32)}},
+        feat_batch.Batch.from_data_dict(data), model_residue_index=data['model_residue_index'])
+    bonds = list(output.iter_bonds())
+    self.assertLen(bonds, 1)
+    self.assertEqual((bonds[0].from_atom['res_id'], bonds[0].dest_atom['res_id']), (3, 6))
+    self.assertEqual((bonds[0].from_atom['atom_name'], bonds[0].dest_atom['atom_name']), ('C', 'N'))
+    from alphafold3.structure import mmcif
+    written = mmcif.from_string(output.unstack()[0].to_mmcif())
+    self.assertEqual(list(written['_struct_conn.ptnr1_label_seq_id']), ['3'])
+    self.assertEqual(list(written['_struct_conn.ptnr2_label_seq_id']), ['6'])
 
   def test_protein_is_featurised(self):
     inputs, seq = af2_features.from_af3_batch(_batch(_protein('A'), _protein('B')))

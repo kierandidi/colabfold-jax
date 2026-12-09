@@ -254,7 +254,8 @@ class AF2ModelRunner:
       ptm = iptm = _NAN
       multi_chain = False
 
-    pred_structure = af2_output.predicted_structure(result, fb)
+    pred_structure = af2_output.predicted_structure(
+        result, fb, model_residue_index=batch.get('model_residue_index'))
     pred_structures = pred_structure.unstack()
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=min(len(pred_structures), 32)) as ex:
