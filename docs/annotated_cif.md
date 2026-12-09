@@ -1,7 +1,8 @@
 # Annotated CIF inputs
 
 Install the `annotated-cif` extra to convert AtomWorks annotated CIFs into the
-shared folding input. The adapter resolves all 22 canonical models (and their
+shared folding input. This extra includes the CPU runtime dependencies needed
+by the shared registry and template readers. The adapter resolves all 22 canonical models (and their
 aliases) through `model_registry.get()`. Model capabilities are exposed as
 `supports_templates`, `msa_chain_types` and `language_model` on the spec.
 
