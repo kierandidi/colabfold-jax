@@ -402,6 +402,55 @@ the same input and seed may produce different structures, because each process
 compiles independently and can select different kernels. With a populated cache,
 repeated runs of the same input and seed produced bit-identical coordinates.
 
+For a shared warmup, run representative inputs through the same prediction
+entry point and settings used for real work, then repeat in a **new process**.
+Keep a manifest of the model, input files, token buckets, recycle and sampling
+settings, precision, attention kernels, runtime and device used. A warmed token
+bucket is not a promise that every input in that bucket is compiled:
+
+- Language towers specialize on each protein chain's exact length plus BOS/EOS,
+  independently of the folding token bucket. Chai and the ESMFold2 variants need
+  their tower paths warmed as well as the folding model.
+- MSA depth, templates, bond axes and expanded structural-token counts can
+  change feature shapes. AF2's template setting also changes the model graph.
+- Model configuration, argument shapes/dtypes, compiler versions, device
+  topology and XLA options affect executable reuse. A native runtime and an
+  Apptainer runtime can share a stable absolute cache path, but matching cache
+  behavior must be checked on the actual pair of runtimes and GPU type.
+
+`--precompile` uses synthetic protein features and zeros in place of language
+features; it only warms those signatures. Ordinary prediction on representative
+inputs avoids maintaining a second featurization path. Cache hits still require
+tracing and lowering in each new process; persistent caching removes compilation,
+not all startup work. Decompressed language-tower weights (`*.unpacked`) and
+Tokamax's operation autotuning results are separate caches, not evidence that a
+folding executable is already compiled.
+
+For group sharing, provision the cache with the site's trusted writer group and
+setgid directories, and use `umask 0002` for publishers. Cache entries are
+executable artifacts: grant write access only to trusted users. Read-only
+consumers can read existing entries with
+`JAX_COMPILATION_CACHE_MAX_SIZE=-1` (the JAX 0.10.2 default); size-based eviction
+needs a writable lock and access-time files. An uncovered shape normally compiles
+and warns if it cannot publish its entry. Set
+`JAX_RAISE_PERSISTENT_CACHE_ERRORS=true` for a qualification run when cache read or
+write failures must fail the check. Do not prune a shared cache from each reader.
+The XLA per-fusion autotune cache is enabled by default in JAX 0.10.2 and has its
+own GPU write behavior; verify it separately before promising a fully read-only
+GPU workflow. A successful CPU cache read does not establish that behavior.
+
+Validate reuse using JAX's monitoring events
+`/jax/compilation_cache/compile_requests_use_cache` and
+`/jax/compilation_cache/cache_hits`, together with the module-specific persistent
+cache hit/miss logs from `jax._src.compiler`. Run cold publication and warm
+verification in separate processes with fresh output directories so result reuse
+cannot skip inference. Check that the model and language-tower executables hit;
+file counts, elapsed time or a second call in the same process are insufficient.
+Record misses as uncovered signatures. For a strict full-path check, every
+cache-eligible compile request must be a hit; warm publishers may set
+`JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0` and
+`JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES=-1` to include small computations too.
+
 More detailed instructions are available in the
 [JAX documentation](https://jax.readthedocs.io/en/latest/persistent_compilation_cache.html#persistent-compilation-cache),
 and more specifically the instructions for use on

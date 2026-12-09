@@ -686,8 +686,10 @@ _PRECOMPILE = flags.DEFINE_list(
     ' first fold and into a step that can run at install time. Measured on'
     ' esmfold2_fast at 128 tokens: a first real fold goes from 102 s to 44 s,'
     ' and to 29 s once the language-model tower is warm too. It folds a DUMMY'
-    ' sequence, so no real input is needed; only the token count has to match,'
-    ' which is what --buckets makes predictable.',
+    ' protein with zero language-model features. This covers that synthetic'
+    ' feature signature only, not every input in a token bucket or the language'
+    ' tower. To warm production inputs, run those inputs with the same model,'
+    ' settings and cache directory. See docs/performance.md.',
 )
 
 _DYNAMIC_RECYCLES = flags.DEFINE_bool(
@@ -1193,8 +1195,10 @@ def _precompile(model_runner, model_name, model_dir, token_counts):
   different, and driving the real path cannot drift from what a fold does. By
   the time this runs the parameters are loaded anyway.
 
-  Only the token count has to match the eventual input, which is what --buckets
-  makes predictable: a 68-residue protein lands in the 128 bucket.
+  Token counts alone do not define the signature: MSA depth, structural tokens,
+  bond axes and model settings can also change it. The zero language features
+  below do not warm the language tower. Use ordinary prediction on representative
+  inputs when warming a cache for real workloads.
   """
   from alphafold3.constants import decoded_ccd
   from alphafold3.model import model_registry
@@ -1229,8 +1233,8 @@ def _precompile(model_runner, model_name, model_dir, token_counts):
         model_runner.run_inference(batch, jax.random.PRNGKey(0)))
     print(f'  compiled {model_name} for {n_tokens} tokens in '
           f'{time.time() - t0:.1f} s')
-  print('Precompiled. Re-run with the same --cache_dir to fold without '
-        'compiling.')
+  print('Precompiled synthetic feature signatures. Reuse --cache_dir; '
+        'different settings, features or language-tower lengths may compile.')
 
 
 def _protein_sequences(fold_input):
