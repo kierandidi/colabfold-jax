@@ -90,6 +90,22 @@ declarations, ambiguous atom identities and unsupported authored canonical
 chemistry are rejected before conversion can replace them. The original block
 retains coordinate-group and other annotations for caller-side publication.
 
+Authored CCD R/S and E/Z declarations must agree with the supplied component
+graph and reference coordinates. When conversion keeps the same named
+heavy-atom graph, its generated CCD must preserve that reference stereochemistry
+in the production CCD reader. Unrepresentable references, including chiral
+heavy-only components whose stereocenters disappear, are rejected. This check
+does not invent hydrogens or infer component identity from unconditioned
+`atom_site` coordinates. Reaction and capping changes fall outside the
+unchanged-graph comparison.
+
+Declaration validation starts at the CIF passed to this boundary. An upstream
+parse/write round-trip can discard `pdbx_stereo_config`; preserve the original
+`chem_comp_atom` and `chem_comp_bond` declarations when staging inputs. Once those
+labels are lost, this reader cannot recover an earlier declaration conflict.
+A later refusal of an unrepresentable reference does not establish that the
+upstream declarations were preserved.
+
 `write_annotated_cif(atoms, path, *, user_ccd=None, msa_paths_by_chain_id=None,
 template_hits_by_chain_id=None, extra_categories=None)` writes actual
 inter-residue bonds, complete custom CCD references and readable absolute file

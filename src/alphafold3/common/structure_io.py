@@ -225,6 +225,8 @@ def _catalogue_references(code: str) -> tuple[AtomArray, ...]:
 
 def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | None:
   """Read named-atom reference stereochemistry, or None when no coordinates were supplied."""
+  if array.bonds is None or not len(array.bonds.as_array()):
+    return {}
   array = array[np.argsort(array.atom_name)]
   array.bonds = BondList(len(array), np.asarray(sorted(array.bonds.as_set()), dtype=np.uint32).reshape(-1, 3))
   mol = Chem.RWMol(
@@ -256,7 +258,10 @@ def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | 
   result = {
     ("atom", str(array.atom_name[atom.GetIdx()])): atom.GetProp("_CIPCode")
     for atom in mol.GetAtoms()
-    if atom.HasProp("_CIPCode")
+    # RDKit can attach incidental R/S properties to square-planar metal centers.
+    if atom.HasProp("_CIPCode") and atom.GetChiralTag() in (
+      Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+    )
   }
   result.update(
     {
@@ -377,6 +382,10 @@ def _validate_structure_chemistry(array, block, charges):
   for code, component in ccd_entries.items():
     if code not in codes:
       continue
+    if declared_stereo := ccd_stereochemistry.get(code):
+      reference_stereo = component_stereochemistry(component) or {}
+      if any(reference_stereo.get(key) != value for key, value in declared_stereo.items()):
+        raise ValueError(f'{code} declared stereochemistry conflicts with its authored CCD reference geometry')
     # AF3's user CCD includes nonstandard residues, but excludes canonical polymers.
     if code not in STANDARD_POLYMER_RESIDUES:
       continue

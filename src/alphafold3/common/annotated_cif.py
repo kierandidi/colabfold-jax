@@ -18,13 +18,14 @@ import biotite.structure as struc
 import numpy as np
 from alphafold3.common import folding_input
 from alphafold3.common.structure_io import AnnotatedStructure as AnnotatedStructure
-from alphafold3.common.structure_io import read_annotated_structure
+from alphafold3.common.structure_io import component_stereochemistry, read_annotated_structure
 from alphafold3.constants import (
     atom_types,
     chemical_components,
     mmcif_names,
     residue_names,
 )
+from alphafold3.cpp import cif_dict
 from alphafold3.data import parsers, structure_stores
 from alphafold3.data import templates as template_search
 from alphafold3.data.tools import rdkit_utils
@@ -39,6 +40,7 @@ from atomworks.io.utils.bonds import hash_atom_array
 from atomworks.io.utils.ccd import (
     atom_array_from_bundled_ccd_code,
     atom_array_from_ccd_code,
+    build_ccd_entries_from_cif_block,
     custom_ccd_residues,
     get_available_ccd_codes,
 )
@@ -598,6 +600,16 @@ def _build_user_ccd_string(
     if source_chem_comp is not None and "one_letter_code" in source_chem_comp:
         authored_letters = dict(zip(source_chem_comp["id"].as_array(str),
                                     source_chem_comp["one_letter_code"].as_array(str), strict=True))
+    def graph(atoms):
+        atoms = atoms[~np.isin(atoms.element, ("H", "D", "T"))]
+        if atoms.bonds is None:
+            atoms.bonds = struc.BondList(len(atoms))
+        return hash_atom_array(
+            atoms,
+            annotations=("element", "atom_name", "charge"),
+            bond_order=True, cast_aromatic_bonds_to_same_type=True,
+        )
+
     bundled_ccd = chemical_components.Ccd()
     for name, block in user_ccd_cif_blocks.items():
         if name in authored_letters:
@@ -609,15 +621,6 @@ def _build_user_ccd_string(
         if name in registry:
             supplied = registry[name]
             bundled = atom_array_from_bundled_ccd_code(name)
-            def graph(atoms):
-                atoms = atoms[~np.isin(atoms.element, ("H", "D", "T"))]
-                if atoms.bonds is None:
-                    atoms.bonds = struc.BondList(len(atoms))
-                return hash_atom_array(
-                    atoms,
-                    annotations=("element", "atom_name", "charge"),
-                    bond_order=True, cast_aromatic_bonds_to_same_type=True,
-                )
             if graph(supplied) != graph(bundled):
                 continue
         block["chem_comp"]["one_letter_code"] = list(entry["_chem_comp.one_letter_code"])
@@ -647,7 +650,31 @@ def _build_user_ccd_string(
                 if category in reference:
                     user_ccd_cif_blocks[alias][category] = reference[category]
 
-    for block in user_ccd_cif_blocks.values():
+    for name, block in user_ccd_cif_blocks.items():
+        parent = references.get(name, name)
+        source = registry.get(parent)
+        if source is not None and source.bonds is not None and len(source.bonds.as_array()):
+            generated = build_ccd_entries_from_cif_block(block, on_mismatch="ignore")[name]
+            # CIP labels are comparable only when the named heavy-atom graph
+            # is unchanged; reaction/capping changes need their own policy.
+            if graph(source) == graph(generated):
+                expected = component_stereochemistry(source)
+                if expected:
+                    encoded = rdkit_utils.mol_from_ccd_cif(
+                        cif_dict.from_string(CIFFile({name: block}).serialize()))
+                    by_name = {atom.GetProp("atom_name"): atom for atom in encoded.GetAtoms()}
+                    for key, value in expected.items():
+                        if key[0] == "atom":
+                            atom = by_name[key[1]]
+                            actual = atom.GetProp("_CIPCode") if atom.HasProp("_CIPCode") else None
+                        else:
+                            bond = encoded.GetBondBetweenAtoms(by_name[key[1]].GetIdx(), by_name[key[2]].GetIdx())
+                            actual = str(bond.GetStereo()).removeprefix("STEREO")
+                        if actual != value:
+                            raise ValueError(
+                                f"Cannot preserve authored CCD stereochemistry for {parent}:{key[1:]} "
+                                "in the generated reference; supply a complete representable CCD definition"
+                            )
         if "chem_comp_bond" not in block:
             continue
         bonds = block["chem_comp_bond"]
