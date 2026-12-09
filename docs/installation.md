@@ -7,8 +7,11 @@ genetic databases and the AlphaFold 3 model parameters below are needed only for
 the local data pipeline and for `--model=alphafold3`; the other models fetch
 their own weights on first use. The PyPI wheel holds the `alphafold3` package
 only: `run_alphafold.py` and `fetch_databases.sh` are in this repository, and
-JAX, Haiku, RDKit and absl are in the `runtime` dependency group of
-`pyproject.toml`, not in the wheel's requirements. See the
+JAX, Haiku, RDKit, absl and tokamax are available through the `runtime` optional
+extra in this checkout. The `annotated-cif` extra adds AtomWorks and Biotite.
+Install a wheel containing these extras or build this checkout; older published
+wheels may not expose them. GPU JAX and model/CCD data are installed separately.
+See the [annotated-CIF API](annotated_cif.md) for library usage and the
 [README](../README.md#the-models-this-fork-runs) for the models, their weights
 and the Colab notebook.
 
@@ -533,6 +536,11 @@ resort to running AlphaFold 3 in the slow CPU-only mode even though it has a GPU
     uv sync --group runtime
     uv run build_data
     ```
+
+    `build_data` downloads the full wwPDB CCD to the environment's
+    `site-packages/share/libcifpp/components.cif` when it is missing, and reuses
+    that file on later runs, including offline. To use an existing full CCD,
+    set `LIBCIFPP_DATA_DIR` to the directory containing `components.cif`.
 
 6.  Check the installation by running the AlphaFold 3 data test:
 
