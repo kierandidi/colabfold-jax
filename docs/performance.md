@@ -386,14 +386,27 @@ Tokamax's operation autotuning results are separate caches, not evidence that a
 folding executable is already compiled.
 
 For group sharing, provision the cache with the site's trusted writer group and
-setgid directories, and use `umask 0002` for publishers. Cache entries are
-executable artifacts: grant write access only to trusted users. Read-only
-consumers can read existing entries with
-`JAX_COMPILATION_CACHE_MAX_SIZE=-1` (the JAX 0.10.2 default); size-based eviction
-needs a writable lock and access-time files. An uncovered shape normally compiles
-and warns if it cannot publish its entry. Set
+setgid directories, and use `umask 0002` for every process. Cache entries are
+executable artifacts: grant write access only to trusted users. Use a positive
+`JAX_COMPILATION_CACHE_MAX_SIZE` byte limit for concurrent writers: JAX 0.10.2
+locks reads and writes only when bounded eviction is enabled. The runtime extra
+includes `filelock>=4.2.9`, whose default lock permissions honor the umask and
+whose Unix lock inode survives release. The lock, entries and access-time files
+must all be group writable; a pre-existing `0644` lock needs provisioning before
+other users can open it. Choose a ceiling that retains the desired coverage and
+monitor the aggregate disk usage across model caches; the ceiling reserves no
+space. Unbounded concurrent publication uses direct, unlocked file writes.
+
+Read-only consumers of a completed, quiescent cache can use
+`JAX_COMPILATION_CACHE_MAX_SIZE=-1` (the JAX 0.10.2 default). Bounded eviction needs
+a writable lock and access-time files, so it is not a read-only mode. An uncovered
+shape normally compiles and warns if it cannot publish its entry. Set
 `JAX_RAISE_PERSISTENT_CACHE_ERRORS=true` for a qualification run when cache read or
-write failures must fail the check. Do not prune a shared cache from each reader.
+write failures must fail the check. Locks prevent simultaneous readers from
+seeing an in-progress write, but an interrupted write can still leave a damaged
+entry. JAX warns and compiles on a damaged entry, without replacing it; quarantine
+that entry while the cache is quiescent, then warm and verify it again. Do not
+prune a shared cache from each reader.
 The XLA per-fusion autotune cache is enabled by default in JAX 0.10.2 and has its
 own GPU write behavior; verify it separately before promising a fully read-only
 GPU workflow. A successful CPU cache read does not establish that behavior.
