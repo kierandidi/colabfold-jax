@@ -452,6 +452,42 @@ def test_short_coordinate_templates_keep_upstream_skip_and_refuse_prediction(tmp
     model_features.check_template_features_supported(inp, batch)
 
 
+@pytest.mark.parametrize('bonds_are_topology', [False, True])
+def test_af3_modified_peptide_topology_keeps_declared_links_and_gaps(bonds_are_topology):
+  from alphafold3.model import feat_batch
+  from alphafold3.model.network import evoformer
+
+  # ALA--GLY--SEP--TPO--ASP, followed by a disconnected ALA crop fragment.
+  # AF3 retains terminal atoms, but annotated peptide links must still reach
+  # its atomized modified residues. Ordinary JSON retains released semantics.
+  links = tuple((('C', left, 'C'), ('C', right, 'N'))
+                for left, right in ((30, 40), (40, 50), (50, 60)))
+  standard_link = (('C', 20, 'C'), ('C', 30, 'N'))
+  inp = folding_input.Input(
+      name='modified_peptide', rng_seeds=(1,), chains=[
+          folding_input.ProteinChain(id='C', sequence='AGSTDA',
+              ptms=(('SEP', 3), ('TPO', 4)),
+              unpaired_msa='', paired_msa='', templates=()),
+      ], residue_numbering={'C': (20, 30, 40, 50, 60, 90)},
+      model_residue_numbering={'C': (1, 2, 3, 4, 5, 8)},
+      bonded_atom_pairs=(standard_link, *links), bonds_are_topology=bonds_are_topology)
+  spec = model_registry.get('alphafold3')
+  inp = model_features.prepare_input(inp, spec)
+  batch = featurise_input(inp, decoded_ccd.get_ccd(user_ccd=inp.user_ccd),
+                         buckets=(64,), **model_registry.featurise_kwargs(spec))[0]
+  layout = batch['token_atoms_layout'].item()
+  token_of = {(str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])): t
+              for t, s in zip(*np.nonzero(batch['ref_mask']))}
+  consumed = np.asarray(evoformer.token_bond_matrix(
+      feat_batch.Batch.from_data_dict(utils.remove_invalidly_typed_feats(batch)), symmetrize=True))
+  for left, right in links:
+    a, b = token_of[left], token_of[right]
+    assert consumed[a, b] == consumed[b, a] == int(bonds_are_topology)
+  for left, right in (standard_link, (('C', 60, 'C'), ('C', 90, 'N'))):
+    a, b = token_of[left], token_of[right]
+    assert consumed[a, b] == consumed[b, a] == 0
+
+
 def test_rf3_retinal_atomization_preserves_peptide_edges():
   from alphafold3.model import feat_batch
   from alphafold3.model.network import evoformer
