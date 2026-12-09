@@ -925,12 +925,14 @@ def annotated_cif_to_input(
     rng_seeds: Sequence[int] | None = None,
     model: str = "alphafold3",
     prepared_path: str | Path | None = None,
+    max_template_date: date = date(2021, 9, 30),
 ) -> folding_input.Input:
     """Read one materialized assembly and its per-chain MSA paths.
 
     Coordinate annotations are soft protein templates, not hard constraints.
     ``prepared_path`` optionally records the model's residue aliases for mapping
     its predictions back to the original atoms. It does not change coordinates.
+    ``max_template_date`` limits supplied search hits by their PDB release date.
     """
     spec = model_registry.get(model)
     model = spec.name
@@ -1086,7 +1088,7 @@ def annotated_cif_to_input(
                 raise FileNotFoundError(f"Template {code} not found in {mirror}")
             structures[code] = read_any(source).serialize()
         hits = template_search.Templates.from_hmmsearch_a3m(
-            query_sequence=chain.sequence, a3m=a3m, max_template_date=date(2021, 9, 30),
+            query_sequence=chain.sequence, a3m=a3m, max_template_date=max_template_date,
             structure_store=structure_stores.StructureStore(structures),
         ).filter(max_subsequence_ratio=0.95, min_align_ratio=0.1, min_hit_length=10,
                  deduplicate_sequences=True, max_hits=4)
