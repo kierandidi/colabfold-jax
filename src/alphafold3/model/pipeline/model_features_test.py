@@ -385,6 +385,45 @@ class ConstraintTest(absltest.TestCase):
 
 class ContinuousPolymerBondTest(absltest.TestCase):
 
+  def test_adjacent_sidechain_links_are_refused_before_filtering(self):
+    for atoms in [('SG', 'SG'), ('CG', 'N')]:
+      for reverse in (False, True):
+        with self.subTest(atoms=atoms, reverse=reverse):
+          batch, fold_input = self._fixture()
+          pair = (('C', 30, atoms[0]), ('C', 40, atoms[1]))
+          fold_input.bonded_atom_pairs = (pair[::-1] if reverse else pair,)
+          before = batch['tokens_to_ligand_ligand_bonds:gather_mask'].copy()
+          with self.assertRaisesRegex(ValueError, 'cannot represent.*adjacent polymer'):
+            model_features._filter_continuous_polymer_bonds(batch, fold_input)
+          np.testing.assert_array_equal(
+              batch['tokens_to_ligand_ligand_bonds:gather_mask'], before)
+
+  def test_declared_linear_backbone_links_remain_supported(self):
+    for names, atoms in [(('GLY', 'SEP'), ('C', 'N')),
+                         (('DA', 'DC'), ("O3'", 'P'))]:
+      for reverse in (False, True):
+        with self.subTest(names=names, reverse=reverse):
+          batch, fold_input = self._fixture()
+          batch['token_atoms_layout'].res_name[0, 0] = names[0]
+          batch['token_atoms_layout'].res_name[1:3, 0] = names[1]
+          pair = (('C', 30, atoms[0]), ('C', 40, atoms[1]))
+          fold_input.bonded_atom_pairs = (pair[::-1] if reverse else pair,)
+          model_features._filter_continuous_polymer_bonds(batch, fold_input)
+          self.assertFalse(batch['tokens_to_ligand_ligand_bonds:gather_mask'][0].any())
+
+  def test_ligand_ccd_and_discontinuous_links_are_not_refused(self):
+    for ligand in (False, True):
+      batch, fold_input = self._fixture()
+      if ligand:
+        batch['token_atoms_layout'].res_name[0, 0] = 'ATP'
+        pair = (('C', 30, 'P'), ('C', 40, 'OG'))
+      else:
+        pair = (('C', 30, 'SG'), ('C', 90, 'SG'))
+      fold_input.bonded_atom_pairs = (pair,)
+      model_features._filter_continuous_polymer_bonds(batch, fold_input)
+      if ligand:
+        self.assertTrue(batch['tokens_to_ligand_ligand_bonds:gather_mask'][0].all())
+
   def _fixture(self):
     from types import SimpleNamespace
     # GLY--SEP--TPO--ASP, with two tokens of SEP, another chain, a ligand,
