@@ -16,9 +16,9 @@ Its conventions, every one different from AlphaFold 3's somewhere:
     is ALA's template typed UNK; a modified residue, a ligand and a glycan
     monomer are one token per atom, typed UNK_PROT;
   * residue_index and ref_space_uid count residues across the whole system;
-  * the MSA is Boltz-1's: rows lined up by index across chains (paired rows
-    first for a heteromer that has them), 4092 rows, deletion value
-    pi/2 * atan(d/3) -- not AF3's 2/pi.
+  * the MSA uses Boltz-1's tokens and deletion value pi/2 * atan(d/3), not
+    AF3's 2/pi. Paired rows retain their supplied positions; independent
+    alignments are gap-padded across chains within the 4092-row cap.
 
 How an AF3 fold input maps onto BioEmu2's System (the stock runner uses the
 same rule, so both sides see one System):
@@ -665,14 +665,25 @@ def _msa_features(chain_order, chain_info, f, centre, T):
     return rows
 
   heteromeric = len(set(seqs.values())) > 1
-  paired_given = heteromeric and all(chain_info[i][0].paired_msa for i in protein)
+  paired_chains = [i for i in protein if chain_info[i][0].paired_msa]
+  if paired_chains and not heteromeric:
+    raise ValueError('BioEmu2 paired MSAs require a heteromer; use unpaired MSAs for monomers and homomers')
+  if heteromeric and paired_chains and len(paired_chains) != len(protein):
+    raise ValueError('BioEmu2 paired MSAs must be supplied for every protein chain')
+  paired_given = heteromeric and bool(paired_chains)
+  unpaired = {i: unpaired_rows(i)[:MAX_SEQS] for i in protein}
   n_chains = len(chain_info)
   msas, pairing, is_paired = {}, [], []
   if paired_given:
-    paired_rows = {i: [r for r in _a3m_rows(chain_info[i][0].paired_msa)[:MAX_PAIRED_SEQS + 1][1:]
-                       if r.replace('-', '')][:MAX_PAIRED_SEQS] for i in protein}
-    unpaired = {i: unpaired_rows(i)[:MAX_SEQS] for i in protein}
-    depth = min(min(len(r) for r in paired_rows.values()), MAX_SEQS - 1)
+    paired_rows = {}
+    for i in protein:
+      rows = _a3m_rows(chain_info[i][0].paired_msa)
+      if not rows or _query_of(rows[0]) != seqs[i].upper():
+        raise ValueError(f'Paired MSA query of chain {chain_info[i][0].id} is not its sequence')
+      paired_rows[i] = rows[1:]
+    if len({len(rows) for rows in paired_rows.values()}) != 1:
+      raise ValueError('BioEmu2 paired MSAs must have equal row counts; use gap rows for absent partners')
+    depth = min(len(next(iter(paired_rows.values()))), MAX_PAIRED_SEQS, MAX_SEQS - 1)
     for i in protein:
       combined = [seqs[i]] + paired_rows[i][:depth]
       start = 1 if unpaired[i] and unpaired[i][0].replace('-', '').upper() == seqs[i].upper() else 0
@@ -682,7 +693,10 @@ def _msa_features(chain_order, chain_info, f, centre, T):
     is_paired.append({c: 1 for c in range(n_chains)})
     for k in range(1, depth + 1):
       pairing.append({c: (k if c in protein else -1) for c in range(n_chains)})
-      is_paired.append({c: (1 if c in protein else 0) for c in range(n_chains)})
+      # Removing empty rows per chain shifts the declared positional pairing.
+      # Retain them, but only flag a row as paired when two partners are present.
+      present = {c for c in protein if _query_of(paired_rows[c][k - 1])}
+      is_paired.append({c: int(c in present and len(present) > 1) for c in range(n_chains)})
     offset = depth + 1
     for k in range(offset, max(len(msas[c]) for c in protein)):
       for chain in protein:
@@ -694,9 +708,10 @@ def _msa_features(chain_order, chain_info, f, centre, T):
         is_paired.append({c: 0 for c in range(n_chains)})
   else:
     for i in protein:
-      msas[i] = _encode_rows(unpaired_rows(i)[:MAX_SEQS])
+      msas[i] = _encode_rows(unpaired[i])
     homomeric = len(set(seqs.values())) == 1 and len(protein) > 1
-    if heteromeric:
+    shared_homomer_msa = homomeric and all(unpaired[i] == unpaired[protein[0]] for i in protein)
+    if len(protein) > 1 and not shared_homomer_msa:
       # Independent alignments are not positionally paired. Keep each chain's
       # rows, with gaps on other chains, even when another chain is query-only.
       pairing.append({c: 0 for c in range(n_chains)})
