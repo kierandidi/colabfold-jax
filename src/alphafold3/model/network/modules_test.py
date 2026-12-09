@@ -1,4 +1,6 @@
-"""Tests for the triangle multiplication's channel-blocked path."""
+"""Tests for GLU selection and triangle multiplication's channel-blocked path."""
+
+from unittest import mock
 
 import haiku as hk
 import jax
@@ -8,6 +10,7 @@ import numpy as np
 from absl.testing import absltest
 from absl.testing import parameterized
 from alphafold3.model import model_config
+from alphafold3.model.network import diffusion_transformer
 from alphafold3.model.network import modules
 
 
@@ -38,6 +41,40 @@ class BlockedTriangleMultiplicationTest(parameterized.TestCase):
     blocked_params, blocked = self._run(equation, blocked=True)
     self.assertEqual(stock_params, blocked_params)
     np.testing.assert_allclose(blocked, stock, rtol=1e-5, atol=1e-5)
+
+
+class GluKernelSelectionTest(parameterized.TestCase):
+
+  @parameterized.product(
+      site=('transition', 'triangle', 'diffusion'),
+      kernel=('auto', 'tokamax', 'pallas', 'volta', 'xla'))
+  def test_tokamax_implementation(self, site, kernel):
+    gc = model_config.GlobalConfig(glu_kernel=kernel, final_init='linear')
+
+    def forward(x):
+      if site == 'transition':
+        return modules.TransitionBlock(modules.TransitionBlock.Config(), gc, name='t')(x)
+      if site == 'diffusion':
+        return diffusion_transformer.transition_block(x, 2, gc)
+      # Exercise the Tokamax fallback directly, without optional custom kernels.
+      config = modules.TriangleMultiplication.Config(equation='ikc,jkc->ijc')
+      triangle = modules.TriangleMultiplication(config, gc, name='t')
+      return triangle._einsum(x, jnp.ones((1, 4, 4)), 8, 'cik,cjk->cij')
+
+    run = hk.transform(forward)
+    x = jax.random.normal(jax.random.PRNGKey(0), (4, 4, 8) if site == 'triangle' else (4, 8))
+    original = modules.tokamax.gated_linear_unit
+    implementations = []
+
+    def on_cpu(*args, **kwargs):
+      implementations.append(kwargs.pop('implementation', None))
+      return original(*args, **kwargs, implementation='xla')
+
+    with mock.patch.object(modules.tokamax, 'gated_linear_unit', side_effect=on_cpu):
+      params = run.init(jax.random.PRNGKey(1), x)
+      result = run.apply(params, None, x)
+    self.assertEqual(implementations, ['xla' if kernel == 'xla' else None] * 2)
+    self.assertTrue(np.isfinite(result).all())
 
 
 if __name__ == '__main__':

@@ -1179,7 +1179,8 @@ class GlobalConfig(base_config.BaseConfig):
   # at N=768) and Milot Mirdita's Pallas GLU is 1.20x at both sizes. So the best
   # A100 row is Triton attention with a Pallas GLU, which one switch cannot say.
   # 'auto' follows the attention backend, which is what every caller got before.
-  glu_kernel: Literal['auto', 'tokamax', 'pallas', 'volta'] = 'auto'
+  # Explicit 'xla' also selects portable XLA for transition GLUs.
+  glu_kernel: Literal['auto', 'tokamax', 'pallas', 'volta', 'xla'] = 'auto'
   # Which model's weights/forward conventions this graph runs. One of MODELS
   # (alphafold3.model.model_config.MODELS): the single switch
   # every ported-family forward branch keys on, e.g.

@@ -1005,7 +1005,7 @@ _FEATURISE = {
     'chai1': dict(circular_keys=True, drop_atoms=('OXT', 'OP3'), constraints='chai1',
                   zero_msa_without_alignment=True, esm=True, full_msa=True,
                   atomized_unknown_restype='chai', chai_msa=True,
-                  templates=TEMPLATE_POLICIES['chai1'],
+                  templates=TEMPLATE_POLICIES['chai1'], template_padding_restype=21,
                   # its TokenBondRestraint: every declared bond, directed, into both pair inputs
                   declared_bond_feature=not os.environ.get('AF3_NO_DECLARED_BONDS'),
                   std_conformers=not os.environ.get('AF3_NO_CHAI_CONFORMERS'),
@@ -1518,6 +1518,7 @@ def featurise_kwargs(spec):
   """
   knobs = getattr(spec, 'featurise', None) or {}
   return dict(
+      template_padding_restype=knobs.get('template_padding_restype', 0),
       flatten_non_standard_residues=not knobs.get('modified_as_one_token',
                                                   False),
       drop_ligand_leaving_atoms=not knobs.get('keep_ligand_leaving_atoms',

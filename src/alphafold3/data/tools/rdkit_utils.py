@@ -239,8 +239,14 @@ def mol_from_ccd_cif(
   mol.UpdatePropertyCache(strict=False)
 
   try:
+    # Perceive bond chemistry and rings before assigning stereo from geometry.
+    # Keep atom order and explicit Hs until the conformer has been attached.
+    mol = sanitize_mol(mol, sort_alphabetically=False, remove_hydrogens=False)
     _add_conformer_to_mol(mol, conformer, force_parse)
-    mol = sanitize_mol(mol, sort_alphabetically, remove_hydrogens)
+    if sort_alphabetically:
+      mol = sort_atoms_by_name(mol)
+    if remove_hydrogens:
+      mol = rd_chem.RemoveHs(mol)
   except (
       ValueError,
       rd_chem.KekulizeException,

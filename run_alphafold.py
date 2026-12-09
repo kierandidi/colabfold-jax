@@ -446,7 +446,7 @@ _FLASH_ATTENTION_IMPLEMENTATION = flags.DEFINE_enum(
 _GLU_KERNEL = flags.DEFINE_enum(
     'glu_kernel',
     default='auto',
-    enum_values=['auto', 'tokamax', 'pallas', 'volta'],
+    enum_values=['auto', 'tokamax', 'pallas', 'volta', 'xla'],
     help=(
         "Which GLU kernel the triangle multiplication uses. 'auto' (the"
         ' default) follows --flash_attention_implementation, which is what'
@@ -455,6 +455,7 @@ _GLU_KERNEL = flags.DEFINE_enum(
         ' within noise of each other while tokamax\'s GLU is worth NOTHING'
         " over plain XLA (1.013 ms against 1.009 at N=384) and Milot Mirdita's"
         ' Pallas GLU is 1.20x at every size measured.'
+        " 'xla' selects portable XLA for both triangle and transition GLUs."
     ),
 )
 _NUM_SAMPLING_STEPS = flags.DEFINE_integer(
@@ -1150,7 +1151,7 @@ def _protein_sequences(fold_input):
 
 
 def _resolve_esm(use_esm, fold_input, model_runner):
-  """--use_esm_embeddings -> (esm2_rows, esmc_pair), either of which may be None.
+  """Resolve ESM2 rows or ESM-C rows and shim parameters for featurisation.
 
   Both families fold from a language model, but they consume different things:
   chai-1 takes ESM2's last hidden state as a TOKEN feature, and ESMFold2 takes
@@ -1167,6 +1168,9 @@ def _resolve_esm(use_esm, fold_input, model_runner):
 
   model_name = model_runner.model_name
   sequences = _protein_sequences(fold_input)
+
+  if not sequences and model_name == 'chai1':
+    return None, None
 
   if model_name == 'chai1':
     print('Running the ESM2 tower for chai-1...')
@@ -1186,23 +1190,15 @@ def _resolve_esm(use_esm, fold_input, model_runner):
   tower = model_registry.ESMFOLD2_VARIANTS[model_name]['esmc']
   print(f'Running the {tower} tower for {model_name}'
         f'{"" if len(sequences) == 1 else f" ({len(sequences)} chains)"}...')
-  # Tower choice, tower run and the release's own shim are one piece of
-  # knowledge with a silent failure mode (a variant on another's shim reads
-  # corr 0.026), so they live in esm.lm_pair_for and are not spelled out per
-  # caller -- design code builds its own batches and needs the same three steps.
-  #
-  # Several chains are passed straight through: ESM-C restricts attention to
-  # within a chain, so folding them one at a time and concatenating is exactly
-  # the wrapped [BOS, c1, EOS, BOS, c2, EOS] form -- see esm.embed, which cites
-  # the native mask. This used to raise, on a comment claiming the tower
-  # implemented the wrapping but had not been gated; neither half was true.
-  # esm gives ESM-C one id per residue, and a modified (atomised) residue's
-  # tokens all carry X.
+  # Expand hidden states onto the full token grid before the shim: its biases
+  # contribute to RNA, DNA and ligand pairs even without any protein chains.
   sequences = [
       ''.join('X' if i + 1 in {p for _, p in (c.ptms or ())} else a
               for i, a in enumerate(c.sequence))
       for c in fold_input.chains if isinstance(c, folding_input.ProteinChain)]
-  return None, esm.lm_pair_for(model_name, sequences, model_runner.model_dir)
+  rows = (esm.embed(sequences, weights_lib.default_dir(tower), 'esmc', tower)
+          if sequences else None)
+  return None, (rows, esm.load_shim_params(model_runner.model_dir, model_name))
 
 
 def predict_structure(
@@ -1255,7 +1251,7 @@ def predict_structure(
     has_msa = model_features.input_has_msa(fold_input)
     # Once, not once per seed: the examples below differ only by rng seed, and
     # `auto` runs a multi-billion-parameter tower.
-    esm_embeddings, lm_pair_array = _resolve_esm(
+    esm_embeddings, lm_hidden = _resolve_esm(
         use_esm, fold_input, model_runner)
     featurised_examples = [
         model_features.apply(
@@ -1263,8 +1259,7 @@ def predict_structure(
             refeaturise=lambda: featurise(verbose=False),
             model_dir=model_runner.model_dir,
             esm=esm_embeddings,
-            lm_pair=lm_pair_array,
-            lm_pair_input_order=True,
+            lm_hidden=lm_hidden,
             has_msa=has_msa,
             fold_input=fold_input,
             cyclic=cyclic,

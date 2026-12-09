@@ -16,9 +16,9 @@ Its conventions, every one different from AlphaFold 3's somewhere:
     is ALA's template typed UNK; a modified residue, a ligand and a glycan
     monomer are one token per atom, typed UNK_PROT;
   * residue_index and ref_space_uid count residues across the whole system;
-  * the MSA is Boltz-1's: rows lined up by index across chains (paired rows
-    first for a heteromer that has them), 4092 rows, deletion value
-    pi/2 * atan(d/3) -- not AF3's 2/pi.
+  * the MSA uses Boltz-1's tokens and deletion value pi/2 * atan(d/3), not
+    AF3's 2/pi. Paired rows retain their supplied positions; independent
+    alignments are gap-padded across chains within the 4092-row cap.
 
 How an AF3 fold input maps onto BioEmu2's System (the stock runner uses the
 same rule, so both sides see one System):
@@ -151,19 +151,27 @@ def ccd_template(ccd, code, remove_leaving=False):
     raise ValueError(f'{code} is not in the CCD')
   names = list(d['_chem_comp_atom.atom_id'])
   sym = list(d['_chem_comp_atom.type_symbol'])
-  try:
-    xyz = np.array([[float(v) for v in d['_chem_comp_atom.pdbx_model_Cartn_%s_ideal' % c]]
-                    for c in 'xyz'], dtype=float).T
-  except ValueError:
-    xyz = np.array([[float(v) for v in d['_chem_comp_atom.model_Cartn_%s' % c]]
-                    for c in 'xyz'], dtype=float).T
   keep = np.array([s.upper() not in ('H', 'D') for s in sym])   # mdtraj: D is hydrogen too
   if remove_leaving:
     keep &= np.array([f != 'Y' for f in d['_chem_comp_atom.pdbx_leaving_atom_flag']])
   old_to_new = np.full(len(names), -1)
   old_to_new[keep] = np.arange(keep.sum())
-  pos = xyz[keep]
-  pos = pos - pos.mean(0)
+  if keep.sum() == 1:
+    # A single heavy atom has no internal geometry: centering always gives zero,
+    # including ions whose CCD carries no ideal or model coordinates.
+    pos = np.zeros((1, 3), dtype=float)
+  else:
+    for field in ('pdbx_model_Cartn_%s_ideal', 'model_Cartn_%s'):
+      try:
+        pos = np.array([[float(v) for v in d['_chem_comp_atom.' + field % c]]
+                        for c in 'xyz'], dtype=float).T[keep]
+      except (KeyError, ValueError):
+        continue
+      if np.isfinite(pos).all():
+        break
+    else:
+      raise ValueError(f'{code} has no finite reference coordinates for multiple heavy atoms')
+    pos = pos - pos.mean(0)
   charge = np.array([0.0 if q in ('?', '.') else float(q) for q in d['_chem_comp_atom.charge']])[keep]
   b1 = d.get('_chem_comp_bond.atom_id_1') or []
   b2 = d.get('_chem_comp_bond.atom_id_2') or []
@@ -648,14 +656,25 @@ def _msa_features(chain_order, chain_info, f, centre, T):
     return rows
 
   heteromeric = len(set(seqs.values())) > 1
-  paired_given = heteromeric and all(chain_info[i][0].paired_msa for i in protein)
+  paired_chains = [i for i in protein if chain_info[i][0].paired_msa]
+  if paired_chains and not heteromeric:
+    raise ValueError('BioEmu2 paired MSAs require a heteromer; use unpaired MSAs for monomers and homomers')
+  if heteromeric and paired_chains and len(paired_chains) != len(protein):
+    raise ValueError('BioEmu2 paired MSAs must be supplied for every protein chain')
+  paired_given = heteromeric and bool(paired_chains)
+  unpaired = {i: unpaired_rows(i)[:MAX_SEQS] for i in protein}
   n_chains = len(chain_info)
   msas, pairing, is_paired = {}, [], []
   if paired_given:
-    paired_rows = {i: [r for r in _a3m_rows(chain_info[i][0].paired_msa)[:MAX_PAIRED_SEQS + 1][1:]
-                       if r.replace('-', '')][:MAX_PAIRED_SEQS] for i in protein}
-    unpaired = {i: unpaired_rows(i)[:MAX_SEQS] for i in protein}
-    depth = min(min(len(r) for r in paired_rows.values()), MAX_SEQS - 1)
+    paired_rows = {}
+    for i in protein:
+      rows = _a3m_rows(chain_info[i][0].paired_msa)
+      if not rows or _query_of(rows[0]) != seqs[i].upper():
+        raise ValueError(f'Paired MSA query of chain {chain_info[i][0].id} is not its sequence')
+      paired_rows[i] = rows[1:]
+    if len({len(rows) for rows in paired_rows.values()}) != 1:
+      raise ValueError('BioEmu2 paired MSAs must have equal row counts; use gap rows for absent partners')
+    depth = min(len(next(iter(paired_rows.values()))), MAX_PAIRED_SEQS, MAX_SEQS - 1)
     for i in protein:
       combined = [seqs[i]] + paired_rows[i][:depth]
       start = 1 if unpaired[i] and unpaired[i][0].replace('-', '').upper() == seqs[i].upper() else 0
@@ -665,24 +684,43 @@ def _msa_features(chain_order, chain_info, f, centre, T):
     is_paired.append({c: 1 for c in range(n_chains)})
     for k in range(1, depth + 1):
       pairing.append({c: (k if c in protein else -1) for c in range(n_chains)})
-      is_paired.append({c: (1 if c in protein else 0) for c in range(n_chains)})
+      # Removing empty rows per chain shifts the declared positional pairing.
+      # Retain them, but only flag a row as paired when two partners are present.
+      present = {c for c in protein if _query_of(paired_rows[c][k - 1])}
+      is_paired.append({c: int(c in present and len(present) > 1) for c in range(n_chains)})
     offset = depth + 1
-    max_unpaired = max(len(msas[c]) - offset for c in protein)
-    for k in range(max_unpaired):
-      pairing.append({c: ((offset + k) if c in protein and offset + k < len(msas[c]) else -1)
-                      for c in range(n_chains)})
-      is_paired.append({c: 0 for c in range(n_chains)})
-      if len(pairing) >= MAX_SEQS:
-        break
+    for k in range(offset, max(len(msas[c]) for c in protein)):
+      for chain in protein:
+        if len(pairing) >= MAX_SEQS:
+          break
+        if k >= len(msas[chain]):
+          continue
+        pairing.append({c: (k if c == chain else -1) for c in range(n_chains)})
+        is_paired.append({c: 0 for c in range(n_chains)})
   else:
     for i in protein:
-      msas[i] = _encode_rows(unpaired_rows(i)[:MAX_SEQS])
+      msas[i] = _encode_rows(unpaired[i])
     homomeric = len(set(seqs.values())) == 1 and len(protein) > 1
-    n_seqs = min(min((len(msas[c]) for c in protein), default=1), MAX_SEQS)
-    for k in range(n_seqs):
-      flag = 1 if homomeric else (1 if k == 0 else 0)
-      is_paired.append({c: flag for c in range(n_chains)})
-      pairing.append({c: (k if c in protein else (0 if k == 0 else -1)) for c in range(n_chains)})
+    shared_homomer_msa = homomeric and all(unpaired[i] == unpaired[protein[0]] for i in protein)
+    if len(protein) > 1 and not shared_homomer_msa:
+      # Independent alignments are not positionally paired. Keep each chain's
+      # rows, with gaps on other chains, even when another chain is query-only.
+      pairing.append({c: 0 for c in range(n_chains)})
+      is_paired.append({c: 1 for c in range(n_chains)})
+      for k in range(1, max(len(msas[c]) for c in protein)):
+        for chain in protein:
+          if len(pairing) >= MAX_SEQS:
+            break
+          if k >= len(msas[chain]):
+            continue
+          pairing.append({c: (k if c == chain else -1) for c in range(n_chains)})
+          is_paired.append({c: 0 for c in range(n_chains)})
+    else:
+      n_seqs = min(min((len(msas[c]) for c in protein), default=1), MAX_SEQS)
+      for k in range(n_seqs):
+        flag = 1 if homomeric else (1 if k == 0 else 0)
+        is_paired.append({c: flag for c in range(n_chains)})
+        pairing.append({c: (k if c in protein else (0 if k == 0 else -1)) for c in range(n_chains)})
   # dummy MSAs: the chain's own residue types, one row
   for c in range(n_chains):
     if c not in msas:

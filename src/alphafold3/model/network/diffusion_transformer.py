@@ -235,7 +235,10 @@ def transition_block(
         name=f'{name}ffw_transition1',
     )
     weights = jnp.reshape(weights, (len(weights), 2, num_intermediates))
-    c = tokamax.gated_linear_unit(x=x, weights=weights, activation=jax.nn.swish)
+    c = tokamax.gated_linear_unit(
+        x=x, weights=weights, activation=jax.nn.swish,
+        implementation='xla' if global_config.glu_kernel == 'xla' else None,
+    )
   else:
     x = hm.Linear(
         num_intermediates * 2, initializer='relu', name=f'{name}ffw_transition1'

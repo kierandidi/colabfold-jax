@@ -1,0 +1,8 @@
+{
+  "component": "HEM",
+  "modified_date": "2024-09-27",
+  "source": "wwPDB Chemical Component Dictionary, AtomWorks 2026_01_06_ccd mirror H/HEM/HEM.cif",
+  "source_sha256": "db52ed972eedba06996f465d11f355517f6b9aeaefb84076702868c4b8082aa5",
+  "gzip_sha256": "c5f2f007116c4dc256a511354a4d8d21a85e717be3491656ad3d9e03503e38f4",
+  "note": "Exact historical component with fully specified formal charges; deterministic gzip. Kept fixed for stereo regression tests independently of the installed CCD. Unknown iron charge is tested separately; no oxidation state is inferred."
+}

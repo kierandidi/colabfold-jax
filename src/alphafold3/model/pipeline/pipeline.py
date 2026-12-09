@@ -163,6 +163,7 @@ class WholePdbPipeline:
     max_template_date: datetime.date | None = None
     ref_max_modified_date: datetime.date | None = None
     max_templates: int = 4
+    template_padding_restype: int = 0
     max_paired_sequence_per_species: int = 600
     drop_ligand_leaving_atoms: bool = True
     average_num_atoms_per_token: int = 24
@@ -376,6 +377,7 @@ class WholePdbPipeline:
         padding_shapes=padding_shapes,
         templates_by_chain_id=templates_by_chain_id,
         max_templates=self._config.max_templates,
+        template_padding_restype=self._config.template_padding_restype,
         logging_name=logging_name,
     )
 

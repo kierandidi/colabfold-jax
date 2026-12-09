@@ -265,6 +265,11 @@ class AF2ModelRunner:
     contact_probs = _contact_probs(result, num_tokens)
     chain_ids = [pred_structure.chains[a - 1] for a in asym_id]
     res_ids = np.asarray(fb.token_features.residue_index)[:num_tokens]
+    # These pairwise summaries are not computed by this AF2 adapter. Their
+    # axes still follow the actual chains: a fixed 1x1 placeholder crashes
+    # multichain consumers, and the global ipTM is not a chain-pair score.
+    num_chains = len(np.unique(asym_id))
+    unknown_chain_pair = np.full((num_chains, num_chains), _NAN)
 
     for idx, one in enumerate(pred_structures):
       yield af3_model.InferenceResult(
@@ -283,9 +288,9 @@ class AF2ModelRunner:
               'has_clash': has_clash[idx],
               'predicted_tm_score': ptm,
               'interface_predicted_tm_score': iptm,
-              'chain_pair_pde_mean': np.full((1, 1), _NAN),
-              'chain_pair_pde_min': np.full((1, 1), _NAN),
-              'chain_pair_pae_min': np.full((1, 1), _NAN),
+              'chain_pair_pde_mean': unknown_chain_pair,
+              'chain_pair_pde_min': unknown_chain_pair,
+              'chain_pair_pae_min': unknown_chain_pair,
               'ptm': ptm,
               'iptm': iptm,
               'ptm_iptm_average': ranking,
@@ -295,7 +300,7 @@ class AF2ModelRunner:
               'pae_xchain': _NAN,
               'ranking_confidence': ranking,
               'ranking_confidence_pae': _NAN,
-              'chain_pair_iptm': np.full((1, 1), iptm),
+              'chain_pair_iptm': unknown_chain_pair,
               'iptm_ichain': _NAN,
               'iptm_xchain': _NAN,
               'token_chain_ids': chain_ids,

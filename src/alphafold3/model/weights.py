@@ -21,6 +21,7 @@ import glob
 import os
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -53,7 +54,20 @@ def default_dir(model_name: str, precision: str = 'fp32') -> str:
 
 def _download(url: str, dst: str, log=print) -> None:
   log(f'downloading {url}\n         -> {dst}')
-  tmp = dst + '.part'
+  # Each caller owns its staging file. A fixed .part name lets simultaneous
+  # workers truncate or rename one another's download.
+  fd, tmp = tempfile.mkstemp(prefix=os.path.basename(dst) + '.part.',
+                             dir=os.path.dirname(dst) or '.')
+  os.close(fd)
+  try:
+    _download_to_temporary(url, tmp, log)
+    os.replace(tmp, dst)
+  finally:
+    if os.path.exists(tmp):
+      os.remove(tmp)
+
+
+def _download_to_temporary(url: str, tmp: str, log) -> None:
 
   def hook(blocks, bsize, total):
     if total and total > 0:
@@ -85,7 +99,6 @@ def _download(url: str, dst: str, log=print) -> None:
       if os.path.exists(tmp):
         os.remove(tmp)
   sys.stderr.write('\n')
-  os.replace(tmp, dst)
 
 
 # Companion artifacts a model needs beside its blob. ESMFold2's LM shim turns
@@ -113,18 +126,16 @@ def ensure_weights(model_name: str, model_dir=None, *, download=True,
   spec = model_registry.get(model_name)
   model_dir = os.path.expanduser(
       str(model_dir or default_dir(spec.name, precision)))
-  import glob
+  from alphafold3.model import params
 
   wanted = spec.weights_file_for(precision)
-  if os.path.exists(os.path.join(model_dir, wanted)):
-    return model_dir
-  if glob.glob(os.path.join(model_dir, '*.bin.zst')):
-    # A hand-converted or hand-placed blob under any name. NOT gated on the
-    # precision: a directory that already holds weights is weights you already
-    # have, which is what --weights_precision says it ignores. Gating it on
-    # fp32 meant that once int8 became the default, pointing --model_dir at a
-    # directory you had converted yourself DOWNLOADED the int8 blob into it and
-    # then failed, because the directory then held two.
+  try:
+    # Use the loader's rules, including plain .bin and sharded parameters.
+    # Existing weights in an explicit directory keep their storage precision.
+    params.select_model_files(model_dir)
+  except FileNotFoundError:
+    pass
+  else:
     return model_dir
 
   if spec.weights_repo is None:

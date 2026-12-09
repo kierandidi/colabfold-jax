@@ -771,9 +771,9 @@ def _empty_template_gap(batch, gap_index=21, slots='first'):
   zero-pads the other three. Measured on native protenix1 at ubiquitin, its
   template_aatype is exactly that -- slot 0 all 31 (gap), slots 1-3 all 0.
 
-  So the term is applied only when there is no real template anywhere, which is
-  the case these vendors build that way; a batch carrying a real template is
-  left alone.
+  Protenix builds this empty slot independently for each chain before merging
+  the chains. A template on one chain therefore does not suppress the empty
+  slot on another chain. OpenDDE's all-slot dummy is a batch-level fallback.
 
   `slots` is the vendor's own padding, and the two differ:
 
@@ -797,6 +797,14 @@ def _empty_template_gap(batch, gap_index=21, slots='first'):
   if slots == 'atoms':
     if aatype.shape[0]:
       batch['template_aatype'] = np.where(mask.any(-1), aatype, gap_index).astype(aatype.dtype)
+    return
+  if slots == 'first' and aatype.shape[0] and 'asym_id' in batch:
+    asym = np.asarray(batch['asym_id'])
+    aatype = aatype.copy()
+    for chain in np.unique(asym):
+      if chain > 0 and not mask[:, asym == chain].any():
+        aatype[0, asym == chain] = gap_index
+    batch['template_aatype'] = aatype
     return
   if not aatype.shape[0] or mask.any():
     return                                  # no slots, or a real template
@@ -3156,6 +3164,75 @@ def _add_token_bonds(batch, pairs, order_code):
   return batch
 
 
+def _filter_continuous_polymer_bonds(batch, fold_input):
+  """Apply Protenix's polymer exclusion to bonds already in the AF3 gathers.
+
+  The shared featuriser can supply explicit polymer-polymer bonds before the
+  model-specific additions run. Protenix/OpenDDE get_bond_features excludes
+  inter-residue polymer bonds, then restores only discontinuous ones. Keep
+  intra-residue bonds, ligand links, chain breaks and inter-chain crosslinks.
+  This changes the network feature only; the authored topology stays intact.
+  """
+  from alphafold3.constants import chemical_components
+
+  layout = batch.get('token_atoms_layout')
+  if layout is None:
+    return
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
+  polymer, kinds = {}, {}
+  for name in np.unique(layout.res_name):
+    kind = ''.join((ccd.get(str(name)) or {}).get('_chem_comp.type', ())).upper()
+    kinds[str(name)] = kind
+    polymer[str(name)] = ('PEPTIDE' in kind and kind != 'PEPTIDE-LIKE'
+                         or 'DNA' in kind or 'RNA' in kind)
+  position = getattr(fold_input, 'model_residue_id', lambda chain, residue: residue)
+  token_residues, residue_names = [], {}
+  for t, mask in enumerate(np.asarray(batch['ref_mask']).astype(bool)):
+    live = np.flatnonzero(mask)
+    if not live.size:
+      token_residues.append(None)
+      continue
+    s = live[0]
+    chain, residue = str(layout.chain_id[t, s]), int(layout.res_id[t, s])
+    residue_names[chain, residue] = str(layout.res_name[t, s])
+    token_residues.append((chain, position(chain, residue),
+                           polymer[str(layout.res_name[t, s])]))
+  # Relative positions imply the ordinary linear backbone only. The vendor
+  # removes every other adjacent-polymer bond from token_bonds as well, but
+  # that would silently lose an authored disulfide, sidechain staple or
+  # noncanonical backbone linkage. Refuse before changing either gather.
+  for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
+    a, b = tuple(a), tuple(b)
+    na, nb = residue_names.get(a[:2]), residue_names.get(b[:2])
+    if not (polymer.get(na) and polymer.get(nb) and a[0] == b[0]):
+      continue
+    pa, pb = position(a[0], int(a[1])), position(b[0], int(b[1]))
+    if abs(pa - pb) != 1:
+      continue
+    if pa > pb:
+      a, b, na, nb = b, a, nb, na
+    peptide = all('PEPTIDE' in kinds[n] for n in (na, nb))
+    nucleic = all('DNA' in kinds[n] or 'RNA' in kinds[n] for n in (na, nb))
+    if ((peptide and (a[2], b[2]) == ('C', 'N'))
+        or (nucleic and (a[2], b[2]) == ("O3'", 'P'))):
+      continue
+    raise ValueError(
+        'Protenix/Mol1/OpenDDE cannot represent an explicit non-backbone '
+        f'bond between adjacent polymer residues: {a!r} -- {b!r}')
+  for prefix in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
+    if f'{prefix}:gather_idxs' not in batch:
+      continue
+    mask = np.array(batch[f'{prefix}:gather_mask'])
+    for row in np.flatnonzero(mask.all(axis=1)):
+      a, b = batch[f'{prefix}:gather_idxs'][row]
+      left, right = token_residues[a], token_residues[b]
+      if (left is not None and right is not None and left[2] and right[2]
+          and left[0] == right[0] and abs(left[1] - right[1]) == 1):
+        mask[row] = False
+    batch[f'{prefix}:gather_mask'] = mask
+
+
 def _declared_polymer_bonds(batch, fold_input, rule='all'):
   """bondedAtomPairs that AF3 does not featurise, as token bonds, by the vendor's own rule.
 
@@ -3172,11 +3249,13 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   """
   from alphafold3.model import features
 
+  rule = 'all' if rule is True else rule
+  if rule == 'discontinuous' and fold_input is not None:
+    _filter_continuous_polymer_bonds(batch, fold_input)
   pairs_in = getattr(fold_input, 'bonded_atom_pairs', None) if fold_input is not None else None
   layout = batch.get('token_atoms_layout')
   if not pairs_in or layout is None:
     return batch
-  rule = 'all' if rule is True else rule
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   polymers = {c.id for c in fold_input.chains if type(c).__name__ in ('ProteinChain', 'RnaChain', 'DnaChain')}
   standard = _standard_residue_names()

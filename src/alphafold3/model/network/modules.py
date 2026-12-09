@@ -148,7 +148,8 @@ class TransitionBlock(hk.Module):
       )
       weights = jnp.reshape(weights, (len(weights), 2, num_intermediate))
       c = tokamax.gated_linear_unit(
-          x=act, weights=weights, activation=jax.nn.swish
+          x=act, weights=weights, activation=jax.nn.swish,
+          implementation='xla' if self.global_config.glu_kernel == 'xla' else None,
       )
     else:
       act = hm.Linear(
@@ -1007,7 +1008,8 @@ class TriangleMultiplication(hk.Module):
       weights_glu = jnp.stack([weights_gate, weights_projection], axis=1)
 
       projection = tokamax.gated_linear_unit(
-          act, weights_glu, activation=jax.nn.sigmoid
+          act, weights_glu, activation=jax.nn.sigmoid,
+          implementation='xla' if self.global_config.glu_kernel == 'xla' else None,
       )
       projection = jnp.transpose(projection, (2, 0, 1))
       projection *= mask

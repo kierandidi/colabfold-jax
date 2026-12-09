@@ -790,6 +790,7 @@ class Templates:
       templates_by_chain_id: Mapping[str, Sequence[folding_input.Template]],
       max_templates: int,
       logging_name: str,
+      template_padding_restype: int = 0,
   ) -> Self:
     """Compute the template features."""
 
@@ -819,12 +820,12 @@ class Templates:
       # Don't compute features for chains not included in the crop, or ligands.
       skip_chain = (
           chain_type != mmcif_names.PROTEIN_CHAIN
-          or chain_num_tokens <= 4  # not cache filled
           or chain_id not in nonempty_chain_ids
       )
 
-      if three_letter_sequence in seen_entities:
-        entity_id = seen_entities[three_letter_sequence]
+      entity_key = (three_letter_sequence, tuple(templates_by_chain_id.get(chain_id, ())))
+      if entity_key in seen_entities:
+        entity_id = seen_entities[entity_key]
       else:
         entity_id = len(seen_entities) + 1
 
@@ -861,12 +862,18 @@ class Templates:
               num_res=len(sequences[chain_id]),
           )
 
+        # Preserve aligned residues without coordinates; only absent templates
+        # get the model's padding restype (Chai GAP versus AF3 ALA/zero).
+        if skip_chain or not templates_by_chain_id[chain_id]:
+          template_features['template_aatype'] = np.full_like(
+              template_features['template_aatype'], template_padding_restype)
+
         template_features = _reduce_template_features(
             template_features, max_templates
         )
         polymer_entity_features[skip_chain][entity_id] = template_features
 
-      seen_entities[three_letter_sequence] = entity_id
+      seen_entities[entity_key] = entity_id
       feats = polymer_entity_features[skip_chain][entity_id].copy()
       feats['chain_id'] = chain_id
       np_chains_list.append(feats)
@@ -876,7 +883,8 @@ class Templates:
     # applied so that each chains templates can't see each other.
     for chain in np_chains_list:
       chain['template_aatype'] = _pad_to(
-          chain['template_aatype'], (max_templates, None)
+          chain['template_aatype'], (max_templates, None),
+          constant_values=template_padding_restype,
       )
       chain['template_atom_positions'] = _pad_to(
           chain['template_atom_positions'], (max_templates, None, None, None)
@@ -901,7 +909,8 @@ class Templates:
     # Pad along the token dimension.
     templates_features = Templates(
         aatype=_pad_to(
-            np_example['template_aatype'], (None, padding_shapes.num_tokens)
+            np_example['template_aatype'], (None, padding_shapes.num_tokens),
+            constant_values=template_padding_restype,
         ),
         atom_positions=_pad_to(
             np_example['template_atom_positions'],

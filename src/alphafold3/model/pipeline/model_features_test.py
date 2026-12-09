@@ -227,6 +227,30 @@ class ModifiedResidueTest(absltest.TestCase):
 
 class EmptyTemplateGapTest(absltest.TestCase):
 
+  def test_protenix_empty_slot_is_per_chain_before_template_padding(self):
+    # Vendor TemplateFeatureAssemblyLine.assemble builds one GAP slot for a
+    # chain without templates, then zero-pads each chain to four slots.
+    aatype = np.zeros((4, 5), np.int32)
+    aatype[0, :2] = [3, 7]
+    mask = np.zeros((4, 5, 24), np.float32)
+    mask[0, :2, :4] = 1
+    batch = {'template_aatype': aatype.copy(), 'template_atom_mask': mask.copy(),
+             'asym_id': np.array([1, 1, 2, 3, 0])}
+    model_features._empty_template_gap(batch, slots='first')
+    want = aatype.copy()
+    want[0, 2:4] = 21  # AF3 GAP, mapped to vendor GAP=31 in the embedder.
+    np.testing.assert_array_equal(batch['template_aatype'], want)
+    np.testing.assert_array_equal(batch['template_atom_mask'], mask)
+
+  def test_all_slot_dummy_remains_a_batch_level_fallback(self):
+    aatype = np.zeros((4, 2), np.int32)
+    mask = np.zeros((4, 2, 24), np.float32)
+    mask[0, 0, :4] = 1
+    batch = {'template_aatype': aatype.copy(), 'template_atom_mask': mask,
+             'asym_id': np.array([1, 2])}
+    model_features._empty_template_gap(batch, slots='all')
+    np.testing.assert_array_equal(batch['template_aatype'], aatype)
+
   def test_atoms_mode_gaps_every_slot_and_token_without_atoms(self):
     # openfold3 starts every (slot, token) as GAP: a real template keeps what it covers, the rest reads 21
     aatype = np.zeros((4, 5), np.int32)
@@ -357,6 +381,113 @@ class ConstraintTest(absltest.TestCase):
     self.assertEqual(folding_input.Input.from_json(fi.to_json()).constraints, fi.constraints)
     with self.assertRaisesRegex(ValueError, 'beyond chain'):
       _constraint_input([{'contact': {'token1': ['A', 6], 'token2': ['A', 1], 'maxDistance': 8.0}}])
+
+
+class ContinuousPolymerBondTest(absltest.TestCase):
+
+  def test_adjacent_sidechain_links_are_refused_before_filtering(self):
+    for atoms in [('SG', 'SG'), ('CG', 'N')]:
+      for reverse in (False, True):
+        with self.subTest(atoms=atoms, reverse=reverse):
+          batch, fold_input = self._fixture()
+          pair = (('C', 30, atoms[0]), ('C', 40, atoms[1]))
+          fold_input.bonded_atom_pairs = (pair[::-1] if reverse else pair,)
+          before = batch['tokens_to_ligand_ligand_bonds:gather_mask'].copy()
+          with self.assertRaisesRegex(ValueError, 'cannot represent.*adjacent polymer'):
+            model_features._filter_continuous_polymer_bonds(batch, fold_input)
+          np.testing.assert_array_equal(
+              batch['tokens_to_ligand_ligand_bonds:gather_mask'], before)
+
+  def test_declared_linear_backbone_links_remain_supported(self):
+    for names, atoms in [(('GLY', 'SEP'), ('C', 'N')),
+                         (('DA', 'DC'), ("O3'", 'P'))]:
+      for reverse in (False, True):
+        with self.subTest(names=names, reverse=reverse):
+          batch, fold_input = self._fixture()
+          batch['token_atoms_layout'].res_name[0, 0] = names[0]
+          batch['token_atoms_layout'].res_name[1:3, 0] = names[1]
+          pair = (('C', 30, atoms[0]), ('C', 40, atoms[1]))
+          fold_input.bonded_atom_pairs = (pair[::-1] if reverse else pair,)
+          model_features._filter_continuous_polymer_bonds(batch, fold_input)
+          self.assertFalse(batch['tokens_to_ligand_ligand_bonds:gather_mask'][0].any())
+
+  def test_ligand_ccd_and_discontinuous_links_are_not_refused(self):
+    for ligand in (False, True):
+      batch, fold_input = self._fixture()
+      if ligand:
+        batch['token_atoms_layout'].res_name[0, 0] = 'ATP'
+        pair = (('C', 30, 'P'), ('C', 40, 'OG'))
+      else:
+        pair = (('C', 30, 'SG'), ('C', 90, 'SG'))
+      fold_input.bonded_atom_pairs = (pair,)
+      model_features._filter_continuous_polymer_bonds(batch, fold_input)
+      if ligand:
+        self.assertTrue(batch['tokens_to_ligand_ligand_bonds:gather_mask'][0].all())
+
+  def _fixture(self):
+    from types import SimpleNamespace
+    # GLY--SEP--TPO--ASP, with two tokens of SEP, another chain, a ligand,
+    # and a distant residue. Author IDs deliberately differ from model IDs.
+    names = ['GLY', 'SEP', 'SEP', 'TPO', 'ASP', 'SEP', 'ATP', 'CYS', '']
+    chains = ['C', 'C', 'C', 'C', 'C', 'D', 'C', 'C', '']
+    residues = [30, 40, 40, 50, 60, 40, 70, 90, 0]
+    pairs = np.array([(0, 1), (1, 2), (2, 3), (3, 4), (1, 5),
+                      (4, 6), (1, 7), (0, 8)], np.int32)
+    mask = np.ones(pairs.shape, bool)
+    mask[-1] = False
+    layout = SimpleNamespace(
+        chain_id=np.array(chains)[:, None],
+        res_id=np.array(residues)[:, None],
+        res_name=np.array(names)[:, None])
+    batch = {'token_atoms_layout': layout,
+             'ref_mask': np.array([True] * 8 + [False])[:, None]}
+    for prefix in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
+      batch[f'{prefix}:gather_idxs'] = pairs.copy()
+      batch[f'{prefix}:gather_mask'] = mask.copy()
+    batch['ligand_ligand_bond_order'] = np.arange(len(pairs))
+    fold_input = SimpleNamespace(user_ccd=None, bonded_atom_pairs=(),
+                                 model_residue_id=lambda c, r: r // 10)
+    return batch, fold_input
+
+  def test_vendor_rule_filters_existing_gathers_without_authored_pairs(self):
+    batch, fold_input = self._fixture()
+    before = {k: v.copy() for k, v in batch.items() if isinstance(v, np.ndarray)}
+    model_features._declared_polymer_bonds(batch, fold_input, rule='discontinuous')
+    for prefix in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
+      # Keep SEP's internal bond, the interchain link, ligand link, and
+      # nonconsecutive polymer crosslink. Exclude the three backbone links.
+      np.testing.assert_array_equal(
+          batch[f'{prefix}:gather_mask'].all(axis=1),
+          [False, True, False, False, True, True, True, False])
+      np.testing.assert_array_equal(batch[f'{prefix}:gather_idxs'],
+                                    before[f'{prefix}:gather_idxs'])
+    np.testing.assert_array_equal(batch['ligand_ligand_bond_order'],
+                                  before['ligand_ligand_bond_order'])
+
+  def test_other_model_rules_keep_existing_gathers(self):
+    for rule in ('all', 'ligand'):
+      batch, fold_input = self._fixture()
+      expected = batch['tokens_to_ligand_ligand_bonds:gather_mask'].copy()
+      model_features._declared_polymer_bonds(batch, fold_input, rule=rule)
+      np.testing.assert_array_equal(
+          batch['tokens_to_ligand_ligand_bonds:gather_mask'], expected)
+
+  def test_existing_input_api_uses_sequence_positions(self):
+    batch, fold_input = self._fixture()
+    batch['token_atoms_layout'].res_id //= 10
+    del fold_input.model_residue_id
+    model_features._declared_polymer_bonds(batch, fold_input, rule='discontinuous')
+    np.testing.assert_array_equal(
+        batch['tokens_to_ligand_ligand_bonds:gather_mask'].all(axis=1),
+        [False, True, False, False, True, True, True, False])
+
+  def test_numbering_gaps_are_not_continuous(self):
+    batch, fold_input = self._fixture()
+    fold_input.model_residue_id = lambda c, r: r
+    expected = batch['tokens_to_ligand_ligand_bonds:gather_mask'].copy()
+    model_features._declared_polymer_bonds(batch, fold_input, rule='discontinuous')
+    np.testing.assert_array_equal(
+        batch['tokens_to_ligand_ligand_bonds:gather_mask'], expected)
 
 
 if __name__ == '__main__':

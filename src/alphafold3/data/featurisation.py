@@ -57,6 +57,7 @@ def featurise_input(
     ccd_leaving_atoms: bool = False,
     keep_modified_nucleotide_op3: bool = False,
     verbose: bool = False,
+    template_padding_restype: int = 0,
 ) -> Sequence[features.BatchDict]:
   """Featurise the folding input.
 
@@ -92,6 +93,8 @@ def featurise_input(
       where it wants one ten-atom token inflates the residue about 2.4x.
     ccd_leaving_atoms: Leaving atoms as protenix removes them: by the CCD's own
       flags, the groups at the declared bonds dropped before tokenising.
+    template_padding_restype: Restype for absent chains, slots and token padding.
+      Chai uses GAP (21); AlphaFold 3 keeps its zero padding.
     verbose: Whether to print progress messages.
 
   Returns:
@@ -111,6 +114,7 @@ def featurise_input(
           drop_ligand_leaving_atoms=drop_ligand_leaving_atoms,
           ccd_leaving_atoms=ccd_leaving_atoms,
           keep_modified_nucleotide_op3=keep_modified_nucleotide_op3,
+          template_padding_restype=template_padding_restype,
       ),
   )
 
