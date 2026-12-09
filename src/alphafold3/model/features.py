@@ -819,12 +819,12 @@ class Templates:
       # Don't compute features for chains not included in the crop, or ligands.
       skip_chain = (
           chain_type != mmcif_names.PROTEIN_CHAIN
-          or chain_num_tokens <= 4  # not cache filled
           or chain_id not in nonempty_chain_ids
       )
 
-      if three_letter_sequence in seen_entities:
-        entity_id = seen_entities[three_letter_sequence]
+      entity_key = (three_letter_sequence, tuple(templates_by_chain_id.get(chain_id, ())))
+      if entity_key in seen_entities:
+        entity_id = seen_entities[entity_key]
       else:
         entity_id = len(seen_entities) + 1
 
@@ -866,7 +866,7 @@ class Templates:
         )
         polymer_entity_features[skip_chain][entity_id] = template_features
 
-      seen_entities[three_letter_sequence] = entity_id
+      seen_entities[entity_key] = entity_id
       feats = polymer_entity_features[skip_chain][entity_id].copy()
       feats['chain_id'] = chain_id
       np_chains_list.append(feats)

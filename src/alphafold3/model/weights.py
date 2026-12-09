@@ -126,18 +126,16 @@ def ensure_weights(model_name: str, model_dir=None, *, download=True,
   spec = model_registry.get(model_name)
   model_dir = os.path.expanduser(
       str(model_dir or default_dir(spec.name, precision)))
-  import glob
+  from alphafold3.model import params
 
   wanted = spec.weights_file_for(precision)
-  if os.path.exists(os.path.join(model_dir, wanted)):
-    return model_dir
-  if glob.glob(os.path.join(model_dir, '*.bin.zst')):
-    # A hand-converted or hand-placed blob under any name. NOT gated on the
-    # precision: a directory that already holds weights is weights you already
-    # have, which is what --weights_precision says it ignores. Gating it on
-    # fp32 meant that once int8 became the default, pointing --model_dir at a
-    # directory you had converted yourself DOWNLOADED the int8 blob into it and
-    # then failed, because the directory then held two.
+  try:
+    # Use the loader's rules, including plain .bin and sharded parameters.
+    # Existing weights in an explicit directory keep their storage precision.
+    params.select_model_files(model_dir)
+  except FileNotFoundError:
+    pass
+  else:
     return model_dir
 
   if spec.weights_repo is None:
