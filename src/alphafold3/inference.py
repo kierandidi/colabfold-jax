@@ -1453,33 +1453,44 @@ def write_outputs(
     *,
     compress_large_output_files: bool = False,
     save_terms_of_use: bool = True,
+    save_full_outputs: bool = True,
+    model_name: str | None = None,
 ) -> None:
-  """Writes outputs to the specified output directory."""
+  """Write predictions, or only the top structure and summary when compact.
+
+  Library callers can select output terms with ``model_name`` without parsing
+  CLI flags. Full per-sample outputs remain the default.
+  """
   ranking_scores = []
   physicality = []
   max_ranking_score = None
   max_ranking_result = None
+  max_ranking_input = None
 
-  output_terms = model_registry.get(_MODEL.value).output_terms()
+  output_terms = model_registry.get(model_name or _runtime_flag(_MODEL)).output_terms()
 
   output_dir = epath.Path(output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
   for results_for_seed in all_inference_results:
     seed = results_for_seed.seed
     for sample_idx, result in enumerate(results_for_seed.inference_results):
-      sample_dir = output_dir / f'seed-{seed}_sample-{sample_idx}'
-      sample_dir.mkdir(parents=True, exist_ok=True)
-      post_processing.write_output(
-          inference_result=result,
-          output_dir=sample_dir,
-          name=f'{job_name}_seed-{seed}_sample-{sample_idx}',
-          compress=compress_large_output_files,
-      )
+      if save_full_outputs:
+        sample_dir = output_dir / f'seed-{seed}_sample-{sample_idx}'
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        post_processing.write_output(
+            inference_result=result,
+            output_dir=sample_dir,
+            name=f'{job_name}_seed-{seed}_sample-{sample_idx}',
+            compress=compress_large_output_files,
+            fold_input=results_for_seed.full_fold_input,
+        )
       if 'physicality' in result.metadata:
-        (sample_dir / f'{job_name}_seed-{seed}_sample-{sample_idx}_physicality.json').write_text(
-            json.dumps(result.metadata['physicality'], indent=2) + '\n')
+        if save_full_outputs:
+          (sample_dir / f'{job_name}_seed-{seed}_sample-{sample_idx}_physicality.json').write_text(
+              json.dumps(result.metadata['physicality'], indent=2) + '\n')
         physicality.append({'seed': seed, 'sample': sample_idx, **{
-            k: result.metadata['physicality'][k] for k in ('status', 'reason')}})
+            k: result.metadata['physicality'][k] for k in ('status', 'reason')
+            if k in result.metadata['physicality']}})
       ranking_score = float(result.metadata['ranking_score'])
       # WHICH model produced it. The name is already in the sample's mmCIF
       # (`_software.version`, from InferenceResult.model_id), but finding out
@@ -1493,8 +1504,9 @@ def write_outputs(
       if max_ranking_score is None or ranking_score > max_ranking_score:
         max_ranking_score = ranking_score
         max_ranking_result = result
+        max_ranking_input = results_for_seed.full_fold_input
 
-    if embeddings := results_for_seed.embeddings:
+    if save_full_outputs and (embeddings := results_for_seed.embeddings):
       embeddings_dir = output_dir / f'seed-{seed}_embeddings'
       embeddings_dir.mkdir(parents=True, exist_ok=True)
       post_processing.write_embeddings(
@@ -1503,7 +1515,7 @@ def write_outputs(
           name=f'{job_name}_seed-{seed}',
       )
 
-    if (distogram := results_for_seed.distogram) is not None:
+    if save_full_outputs and (distogram := results_for_seed.distogram) is not None:
       distogram_dir = output_dir / f'seed-{seed}_distogram'
       distogram_dir.mkdir(parents=True, exist_ok=True)
       distogram_path = distogram_dir / f'{job_name}_seed-{seed}_distogram.npz'
@@ -1519,9 +1531,15 @@ def write_outputs(
         terms_of_use=output_terms if save_terms_of_use else None,
         name=job_name,
         compress=compress_large_output_files,
+        fold_input=max_ranking_input,
+        save_full_confidences=save_full_outputs,
     )
     # Save csv of ranking scores with seeds and sample indices, to allow easier
     # comparison of ranking scores across different runs.
+    if not save_full_outputs:
+      if top_physicality := max_ranking_result.metadata.get('physicality'):
+        (output_dir / f'{job_name}_physicality.json').write_text(json.dumps(top_physicality, indent=2) + '\n')
+      return
     if physicality:
       (output_dir / f'{job_name}_physicality.json').write_text(json.dumps(physicality, indent=2) + '\n')
     ranking_scores_csv_path = output_dir / f'{job_name}_ranking_scores.csv'
@@ -1535,6 +1553,8 @@ def write_outputs(
         # One model, so the column would be the same word five times.
         writer.writerow(['seed', 'sample', 'ranking_score'])
         writer.writerows([r[:3] for r in ranking_scores])
+  else:
+    raise ValueError('No inference samples were produced')
 
 
 def replace_db_dir(

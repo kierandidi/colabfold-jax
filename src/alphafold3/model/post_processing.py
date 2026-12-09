@@ -22,13 +22,14 @@
 import dataclasses
 import datetime
 import io
-from alphafold3 import version
-from alphafold3.model import confidence_types
-from alphafold3.model import mmcif_metadata
-from alphafold3.model import model
-from etils import epath
+
 import numpy as np
 import zstandard
+from alphafold3 import version
+from alphafold3.common import folding_input
+from alphafold3.common.output_cif import finalize_prediction_cif
+from alphafold3.model import confidence_types, mmcif_metadata, model
+from etils import epath
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -56,6 +57,8 @@ class ProcessedInferenceResult:
 
 def post_process_inference_result(
     inference_result: model.InferenceResult,
+    *,
+    fold_input: folding_input.Input | None = None,
 ) -> ProcessedInferenceResult:
   """Returns cif, confidence_1d_json, confidence_2d_json, mean_confidence_1d, and ranking confidence."""
 
@@ -66,7 +69,10 @@ def post_process_inference_result(
       version=f'{version.__version__} @ {timestamp}',
       model_id=inference_result.model_id,
   )
-  cif = mmcif_metadata.add_legal_comment(cif_with_metadata.to_string())
+  cif = cif_with_metadata.to_string()
+  if fold_input is not None:
+    cif = finalize_prediction_cif(cif, fold_input)
+  cif = mmcif_metadata.add_legal_comment(cif)
   cif = cif.encode('utf-8')
   confidence_1d = confidence_types.AtomConfidence.from_inference_result(
       inference_result
@@ -102,9 +108,12 @@ def write_output(
     terms_of_use: str | None = None,
     name: str | None = None,
     compress: bool = False,
+    *,
+    fold_input: folding_input.Input | None = None,
+    save_full_confidences: bool = True,
 ) -> None:
   """Writes processed inference result to a directory."""
-  processed_result = post_process_inference_result(inference_result)
+  processed_result = post_process_inference_result(inference_result, fold_input=fold_input)
 
   output_dir = epath.Path(output_dir)
   prefix = f'{name}_' if name is not None else ''
@@ -122,7 +131,8 @@ def write_output(
       path.write_bytes(data)
 
   write_bytes(mmcif_path, processed_result.cif)
-  write_bytes(full_confidences_path, processed_result.structure_full_data_json)
+  if save_full_confidences:
+    write_bytes(full_confidences_path, processed_result.structure_full_data_json)
   summary_confidences_path.write_bytes(
       processed_result.structure_confidence_summary_json
   )

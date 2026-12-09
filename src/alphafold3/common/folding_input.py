@@ -1080,6 +1080,8 @@ class Input:
   bonded_atom_pairs: Sequence[tuple[BondAtomId, BondAtomId]] | None = None
   user_ccd: str | None = None
   bonded_atom_types: tuple[str, ...] | None = None
+  # Authored output metadata; model bond encoders retain their existing policy.
+  bonded_atom_orders: tuple[str, ...] | None = None
   residue_type_aliases: tuple[tuple[str, str], ...] = ()
   # Authored labels for host-side addressing/output; model positions may differ.
   residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
@@ -1136,6 +1138,13 @@ class Input:
     })
     if self.bonded_atom_types is not None:
       object.__setattr__(self, 'bonded_atom_types', tuple(self.bonded_atom_types))
+    if self.bonded_atom_orders is not None:
+      if len(self.bonded_atom_orders) != len(self.bonded_atom_pairs or ()):
+        raise ValueError('Bond orders must match bonded atom pairs')
+      orders = tuple(value.lower() for value in self.bonded_atom_orders)
+      if set(orders) - {'sing', 'doub', 'trip', 'quad', 'arom', 'delo', 'pi', 'poly', '?', '.'}:
+        raise ValueError('Unsupported bond order')
+      object.__setattr__(self, 'bonded_atom_orders', orders)
 
     object.__setattr__(self, 'constraints', tuple(self.constraints))
     lengths = {c.id: (len(c.sequence) if hasattr(c, 'sequence') else None) for c in self.chains}
@@ -1302,6 +1311,7 @@ class Input:
             'sequences',
             'bondedAtomPairs',
             'bondedAtomTypes',
+            'bondedAtomOrders',
             'userCCD',
             'userCCDPath',
             'constraints',
@@ -1438,6 +1448,7 @@ class Input:
         bonded_atom_pairs=bonded_atom_pairs,
         user_ccd=user_ccd,
         bonded_atom_types=raw_json.get('bondedAtomTypes'),
+        bonded_atom_orders=raw_json.get('bondedAtomOrders'),
         constraints=tuple(_parse_constraint(c, i) for i, c in enumerate(raw_json.get('constraints') or [])),
         crosslinks=tuple(crosslinks_lib.flat(raw_json.get('crosslinks') or [])),
     )
@@ -1735,6 +1746,8 @@ class Input:
             'bondedAtomPairs': bonded_atom_pairs,
             **({'bondedAtomTypes': self.bonded_atom_types}
                if self.bonded_atom_types is not None else {}),
+            **({'bondedAtomOrders': self.bonded_atom_orders}
+               if self.bonded_atom_orders is not None else {}),
             'userCCD': self.user_ccd,
             # written only when present, so an input without them serialises as before
             **({'constraints': [c.to_dict() for c in self.constraints]} if self.constraints else {}),

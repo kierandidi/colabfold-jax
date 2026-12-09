@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import gzip
 import itertools
+import logging
 import os
 from collections.abc import Mapping, Sequence
 from datetime import date
@@ -15,10 +16,22 @@ from pathlib import Path
 
 import biotite.structure as struc
 import numpy as np
+from alphafold3.common import folding_input
+from alphafold3.common.structure_io import AnnotatedStructure as AnnotatedStructure
+from alphafold3.common.structure_io import read_annotated_structure
+from alphafold3.constants import (
+    atom_types,
+    chemical_components,
+    mmcif_names,
+    residue_names,
+)
+from alphafold3.data import parsers, structure_stores
+from alphafold3.data import templates as template_search
+from alphafold3.data.tools import rdkit_utils
+from alphafold3.model import model_registry
 from atomworks.constants import METAL_ELEMENTS, STANDARD_AA
 from atomworks.enums import ChainType
-from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
-from atomworks.io.config import ParseConfig
+from atomworks.io import CIFWriteConfig, atom_array_to_file
 from atomworks.io.tools.rdkit import atom_array_to_rdkit
 from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.atom_array_plus import as_atom_array
@@ -39,13 +52,6 @@ from biotite.structure.io.pdbx.convert import (
 )
 from biotite.structure.residues import apply_residue_wise, residue_iter
 from rdkit import Chem
-
-from alphafold3.common import folding_input
-from alphafold3.constants import chemical_components, mmcif_names, residue_names
-from alphafold3.data import parsers, structure_stores
-from alphafold3.data import templates as template_search
-from alphafold3.data.tools import rdkit_utils
-from alphafold3.model import model_registry
 
 _ATOMIZED_CODE_FORMAT = "L:{index}"
 
@@ -241,6 +247,19 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
         if name in renamed.get_annotation_categories():
             renamed.del_annotation(name)
     return renamed
+
+
+def _template_atom_mask(atoms: AtomArray, selected: np.ndarray) -> np.ndarray:
+    """Keep only selected atom names that protein template encoders can consume."""
+    encoded = np.isin(atoms.atom_name, list(set(atom_types.ATOM37_ORDER) - {'OXT'}))
+    encoded |= (atoms.res_name == 'MSE') & (atoms.atom_name == 'SE')
+    if missing := set(atoms.chain_id[selected]) - set(atoms.chain_id[selected & encoded]):
+        raise ValueError(f'No encodable template atoms in chains {sorted(missing)}')
+    omitted = set(map(str, atoms.atom_name[selected & ~encoded])) - {'OXT'}
+    if omitted:
+        logging.getLogger(__name__).warning(
+            'Template encoders omit %s; these atoms remain in the input chemistry', sorted(omitted))
+    return selected & encoded
 
 
 def _coordinate_templates(
@@ -718,6 +737,8 @@ def _af2_implicit_peptide_bonds(atoms: AtomArray, fold_input: folding_input.Inpu
         fold_input, bonded_atom_pairs=tuple(bonds[i] for i in keep),
         bonded_atom_types=(tuple(fold_input.bonded_atom_types[i] for i in keep)
                            if fold_input.bonded_atom_types is not None else None),
+        bonded_atom_orders=(tuple(fold_input.bonded_atom_orders[i] for i in keep)
+                            if fold_input.bonded_atom_orders is not None else None),
     )
 
 
@@ -742,9 +763,41 @@ def _validate_residue_pair_bonds(atoms: AtomArray, model: str) -> None:
         seen.add(pair)
 
 
-def _write_prepared_input(atoms: AtomArray, path: Path, user_ccd: str | None) -> None:
-    """Write requested atom sites with the same reference CCD used by the model."""
-    extra = explicit_bond_categories(atoms)
+def write_annotated_cif(
+    atoms: AtomArray,
+    path: str | Path,
+    *,
+    user_ccd: str | None = None,
+    msa_paths_by_chain_id: Mapping[str, str | Path] | None = None,
+    template_hits_by_chain_id: Mapping[str, str | Path] | None = None,
+    extra_categories: Mapping | None = None,
+) -> None:
+    """Publish atom sites, actual links, reference CCDs and resolved file paths.
+
+    Reference-only CCD atoms are retained without becoming observed atom sites.
+    Relative reference paths are resolved from the caller's working directory.
+    Coordinate-group normalization is performed by ``annotated_cif_to_input``.
+    """
+    path = Path(path)
+    extra = dict(extra_categories or {})
+    if 'struct_conn' in extra:
+        raise ValueError('struct_conn is derived from the actual atom-array bonds')
+    extra.update(explicit_bond_categories(atoms))
+    for category, refs in (
+        ('msa_paths_by_chain_id', msa_paths_by_chain_id),
+        ('template_hits_by_chain_id', template_hits_by_chain_id),
+    ):
+        if refs is None:
+            continue
+        if missing := refs.keys() - set(atoms.chain_id):
+            raise ValueError(f'{category} refers to absent chains: {sorted(missing)}')
+        paths = {chain: str(Path(ref).resolve()) for chain, ref in refs.items()}
+        for ref in paths.values():
+            if not Path(ref).is_file():
+                raise ValueError(f'{category} needs a readable file: {ref}')
+        extra[category] = paths
+    if user_ccd is None:
+        user_ccd = _build_user_ccd_string(atoms)
     options = dict(id='prepared_input', include_entity_categories=True)
     if not user_ccd:
         atom_array_to_file(atoms, path, config=CIFWriteConfig(**options, extra_categories=extra))
@@ -776,6 +829,48 @@ def _write_prepared_input(atoms: AtomArray, path: Path, user_ccd: str | None) ->
         cif.write(handle)
 
 
+def _template_targets(atoms: AtomArray, block: CIFBlock) -> np.ndarray:
+    """Normalize canonical absolute/internal coordinate categories for templates."""
+    def values(name, width, default, dtype):
+        result = np.full((len(atoms), width) if width > 1 else len(atoms), default, dtype=dtype)
+        category = block.get(name)
+        if category is None:
+            return result
+        indices = category['idx0'].as_array(int)
+        if (block['atom_site'].row_count != len(atoms) or (indices < 0).any()
+                or (indices >= len(atoms)).any() or len(np.unique(indices)) != len(indices)):
+            raise ValueError('Ambiguous atom indices in coordinate annotation')
+        result[indices] = (np.column_stack([category[f'val{i}'].as_array(dtype) for i in range(width)])
+                           if width > 1 else category['val'].as_array(dtype))
+        return result
+
+    targets = values('condition_coordinate_1_atom', 3, np.nan, float)
+    absolute = np.isfinite(targets).all(axis=1)
+    if not np.all(absolute | np.isnan(targets).all(axis=1)):
+        raise ValueError('Partially defined coordinate annotation')
+    groups = values('condition_CoordinateGroup_1_atom', 1, -1, int)
+    if 'condition_CoordinateGroup_1_atom' not in block:
+        groups[absolute] = 0
+    if (groups < -1).any() or not np.array_equal(groups == 0, absolute):
+        raise ValueError('Coordinate group 0 must match absolute coordinate targets')
+    saved = values('condition_InternalCoordinate_1_atom', 3, np.nan, float)
+    if not np.isnan(saved[groups <= 0]).all():
+        raise ValueError('Internal coordinate targets exist outside internal groups')
+    for group in np.unique(groups[groups > 0]):
+        members = groups == group
+        xyz = saved[members]
+        if np.isnan(xyz).all():
+            xyz = atoms.coord[members]
+        if not np.isfinite(xyz).all():
+            raise ValueError(f'Coordinate group {group} has incomplete targets')
+        targets[members] = xyz
+    selected = np.isfinite(targets).all(axis=1)
+    for chain in np.unique(atoms.chain_id[selected]):
+        if len(np.unique(groups[selected & (atoms.chain_id == chain)])) > 1:
+            raise ValueError(f'Chain {chain} has multiple independent coordinate frames')
+    return targets
+
+
 def annotated_cif_to_input(
     path: str | Path,
     *,
@@ -794,46 +889,24 @@ def annotated_cif_to_input(
     model = spec.name
     of3_polymer_policy = spec.atomize_nonbackbone_bonds
     path = Path(path)
-    parsed = parse(
-        path,
-        config=ParseConfig.from_preset(
-            "minimal",
-            keep_cif_block=True,
-            return_atom_array_plus=True,
-            cif_ccd_on_mismatch="ignore",
-            add_bond_types_from_struct_conn=("covale", "disulf", "metalc"),
-        ),
-    )
-    atoms = parsed["asym_unit"][0]
-    block = parsed["cif_block"]
+    parsed = read_annotated_structure(path)
+    atoms = parsed.atom_array
+    block = parsed.cif_block
+    if block is None:
+        raise ValueError('annotated_cif_to_input requires CIF; use write_annotated_cif for a parsed PDB')
     if "template_hits_by_chain_id" in block and not spec.supports_templates:
         raise ValueError(f"{model} does not accept template search hits through this adapter")
-    groups = block.get("condition_CoordinateGroup_1_atom")
-    if groups is not None and (groups["val"].as_array(int) > 0).any():
-        raise ValueError(
-            "Normalize internal coordinate groups before building templates"
-        )
-    targets = np.full((len(atoms), 3), np.nan)
-    category = block.get("condition_coordinate_1_atom")
-    if category is not None:
-        indices = category["idx0"].as_array(int)
-        values = np.column_stack(
-            [category[f"val{i}"].as_array(float) for i in range(3)]
-        )
-        if (
-            block["atom_site"].row_count != len(atoms)
-            or (indices < 0).any()
-            or (indices >= len(atoms)).any()
-            or len(np.unique(indices)) != len(indices)
-        ):
-            raise ValueError("Ambiguous atom indices in coordinate annotation")
-        if not np.all(np.isfinite(values).all(axis=1) | np.isnan(values).all(axis=1)):
-            raise ValueError("Partially defined coordinate annotation")
-        targets[indices] = values
+    targets = _template_targets(atoms, block)
+    for annotation in ('condition_CoordinateGroup_1_atom', 'condition_InternalCoordinate_1_atom'):
+        if annotation in atoms.get_annotation_categories():
+            atoms.del_annotation(annotation)
     atoms.set_annotation("condition_coordinate_1_atom", targets)
     selected = np.isfinite(targets).all(axis=1)
     if selected.any() and not spec.supports_templates:
         raise ValueError(f"{model} has no encoder for a coordinate template")
+    selected = _template_atom_mask(atoms, selected)
+    targets[~selected] = np.nan
+    atoms.set_annotation('condition_coordinate_1_atom', targets)
     if spec.bond_policy == 'single':
         if atoms.bonds is not None:
             left, right, order = atoms.bonds.as_array().T
@@ -875,7 +948,7 @@ def annotated_cif_to_input(
     if prepared_path is not None:
         prepared_path = Path(prepared_path)
         prepared_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_prepared_input(atoms, prepared_path, user_ccd)
+        write_annotated_cif(atoms, prepared_path, user_ccd=user_ccd)
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
@@ -910,6 +983,7 @@ def annotated_cif_to_input(
     cif.block["atom_site"] = CIFCategory({key: column.as_array()[keep] for key, column in sites.items()})
     requested_bonds = None
     coordination_bonds = ()
+    bond_orders = {}
     if "struct_conn" in cif.block:
         # Retain chemical connection types and unresolved endpoints separately
         # from the native structure parser's observed-only bond representation.
@@ -920,6 +994,9 @@ def annotated_cif_to_input(
             map(str, links[f"ptnr{i}_label_atom_id"].as_array(str)), strict=True,
         )) for i in (1, 2)]
         declared_bonds = tuple(zip(*endpoints, strict=True))
+        bond_orders = {tuple(sorted(pair)): str(order).lower() for pair, order in zip(
+            declared_bonds, links['pdbx_value_order'].as_array(str), strict=True,
+        )}
         coordination_bonds = tuple(pair for pair, kind in zip(
             declared_bonds, links["conn_type_id"].as_array(str), strict=True,
         ) if kind == mmcif_names.METAL_COORDINATION)
@@ -1003,10 +1080,28 @@ def annotated_cif_to_input(
                     parents[code]
                 ]
         chain._sequence = "".join(sequence)
+    if bond_orders:
+        ligand_numbering = {
+            chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
+                atoms.res_id[atoms.chain_id == chain.id]
+            ))} for chain in fold_input.ligands
+        }
+        orders = {tuple(sorted((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
+                               for chain, res_id, atom in pair)): value
+                  for pair, value in bond_orders.items()}
+        fold_input = dataclasses.replace(fold_input, bonded_atom_orders=tuple(
+            orders.get(tuple(sorted(pair)), '?') for pair in fold_input.bonded_atom_pairs or ()))
     if spec.engine == 'af2':
         from alphafold3.af2.features import protein_chains
         fold_input = _af2_implicit_peptide_bonds(atoms, fold_input)
         protein_chains(fold_input)
-    return dataclasses.replace(fold_input, residue_type_aliases=tuple(parents.items()),
-                               coordinate_template_chains=tuple(templates),
-                               model_residue_numbering=_model_residue_numbering(atoms, fold_input))
+    fold_input = dataclasses.replace(fold_input, residue_type_aliases=tuple(parents.items()),
+                                    coordinate_template_chains=tuple(templates),
+                                    model_residue_numbering=_model_residue_numbering(atoms, fold_input))
+    if external_chains := set(block.get('template_hits_by_chain_id', {})):
+        from alphafold3.model.pipeline import template_policy
+        filtered = template_policy.apply(fold_input, spec.featurise.get('templates'))
+        surviving = {chain.id for chain in filtered.protein_chains if chain.templates}
+        if missing := external_chains - surviving:
+            raise ValueError(f'{model} template policy removes all supplied hits for chains {sorted(missing)}')
+    return fold_input
