@@ -366,7 +366,7 @@ def test_chai_backbone_template_geometry_survives_without_cb():
   assert float(jnp.max(jnp.abs(original - shifted))) > 1e-4
 
 
-@pytest.mark.parametrize('suffix', ['.cif', '.cif.zst'])
+@pytest.mark.parametrize('suffix', ['.cif', '.cif.gz', '.cif.zst'])
 def test_prepared_input_keeps_reference_only_leaving_atoms(tmp_path, suffix):
   protein = residue('ASN')
   protein = protein[(protein.element != 'H') & (protein.atom_name != 'OXT')]

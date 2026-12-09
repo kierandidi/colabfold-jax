@@ -29,6 +29,7 @@ from atomworks.io.utils.ccd import (
     custom_ccd_residues,
     get_available_ccd_codes,
 )
+from atomworks.io.utils.compression import open_compressed
 from atomworks.io.utils.io_utils import read_any
 from biotite.structure import AtomArray, get_all_residue_positions
 from biotite.structure.io.pdbx import CIFBlock, CIFCategory, CIFFile
@@ -712,27 +713,34 @@ def _write_prepared_input(atoms: AtomArray, path: Path, user_ccd: str | None) ->
     """Write requested atom sites with the same reference CCD used by the model."""
     extra = explicit_bond_categories(atoms)
     options = dict(id='prepared_input', include_entity_categories=True)
-    if user_ccd:
-        original = CIFFile.deserialize(atom_array_to_file(
-            atoms, config=CIFWriteConfig(**options, extra_categories=extra))).block
-        references = CIFFile.deserialize(user_ccd)
-        for category, id_field in (('chem_comp', 'id'), ('chem_comp_atom', 'comp_id'),
-                                   ('chem_comp_bond', 'comp_id')):
-            parts = [block[category] for block in references.values() if category in block]
-            if not parts:
-                continue
-            replaced = set(np.concatenate([part[id_field].as_array(str) for part in parts]))
-            if category in original:
-                prior = original[category]
-                keep = ~np.isin(prior[id_field].as_array(str), list(replaced))
+    if not user_ccd:
+        atom_array_to_file(atoms, path, config=CIFWriteConfig(**options, extra_categories=extra))
+        return
+    cif = CIFFile.deserialize(atom_array_to_file(
+        atoms, config=CIFWriteConfig(**options, extra_categories=extra)))
+    original = cif.block
+    references = CIFFile.deserialize(user_ccd)
+    for category, id_field in (('chem_comp', 'id'), ('chem_comp_atom', 'comp_id'),
+                               ('chem_comp_bond', 'comp_id')):
+        parts = [block[category] for block in references.values() if category in block]
+        if not parts:
+            continue
+        replaced = set(np.concatenate([part[id_field].as_array(str) for part in parts]))
+        if category in original:
+            prior = original[category]
+            keep = ~np.isin(prior[id_field].as_array(str), list(replaced))
+            if keep.any():
                 parts.insert(0, CIFCategory({key: value.as_array(str)[keep] for key, value in prior.items()}))
-            fields = list(dict.fromkeys(key for part in parts for key in part))
-            extra[category] = {
-                key: np.concatenate([part[key].as_array(str) if key in part
-                                     else np.full(part.row_count, '?') for part in parts])
-                for key in fields
-            }
-    atom_array_to_file(atoms, path, config=CIFWriteConfig(**options, extra_categories=extra))
+        fields = list(dict.fromkeys(key for part in parts for key in part))
+        original[category] = CIFCategory({
+            key: np.concatenate([part[key].as_array(str) if key in part
+                                 else np.full(part.row_count, '?') for part in parts])
+            for key in fields
+        })
+    # AtomWorks derives these reserved categories from atom sites, so merge the
+    # model's reference-only atoms after that export rather than as extra fields.
+    with open_compressed(path, 'wt') as handle:
+        cif.write(handle)
 
 
 def annotated_cif_to_input(
