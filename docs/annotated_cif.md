@@ -7,7 +7,7 @@ aliases) through `model_registry.get()`. Model capabilities are exposed as
 `supports_templates`, `msa_chain_types` and `language_model` on the spec.
 
 To install this checkout with inference dependencies in a separate Python 3.12
-environment, use `uv pip install '.[annotated-cif,runtime]'`. For NVIDIA CUDA 12,
+environment, use `uv pip install '.[annotated-cif]'`. For NVIDIA CUDA 12,
 also install `jax[cuda12]==0.10.2`. These extras must be present in the package
 version you install; older published wheels do not include them. Run `build_data`
 once to prepare the CCD data. Model weights and language-model weights are
@@ -46,6 +46,9 @@ as coordinate targets before conversion; this adapter does not change their fram
 ESMFold2 variants reject nonsingle inter-residue bonds. OpenBind rejects requested
 polymer atoms that its native leaving-atom policy would discard. Unsupported
 inputs raise an error; model accuracy still needs task-specific validation.
+Boltz2, Chai1 and BioEmu2 reject multiple atom links between the same pair of
+standard protein residues, such as a disulfide added across an existing peptide
+bond: their declared-bond feature cannot distinguish the extra link.
 
 AF2 accepts unmodified proteins only. Ordinary adjacent single peptide bonds are
 implicit in its sequence representation; explicit disulfides, cycles, other

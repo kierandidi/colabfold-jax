@@ -668,6 +668,27 @@ def _af2_implicit_peptide_bonds(atoms: AtomArray, fold_input: folding_input.Inpu
     )
 
 
+def _validate_residue_pair_bonds(atoms: AtomArray, model: str) -> None:
+    """Refuse distinct atom links that collapse onto an already declared token bond."""
+    if model not in ('boltz2', 'chai1', 'bioemu2') or atoms.bonds is None:
+        return
+    ensure_annotations(atoms, 'is_protein')
+    one_token = atoms.is_protein & np.isin(atoms.res_name, list(STANDARD_AA))
+    positions = get_all_residue_positions(atoms)
+    seen = set()
+    for left, right, _ in atoms.bonds.as_array():
+        if positions[left] == positions[right] or not (one_token[left] and one_token[right]):
+            continue
+        pair = tuple(sorted((int(positions[left]), int(positions[right]))))
+        if pair in seen:
+            labels = sorted(f'{atoms.chain_id[i]}:{atoms.res_id[i]}' for i in (left, right))
+            raise ValueError(
+                f'{model} cannot represent multiple atom links between residue pair '
+                f'{labels[0]} and {labels[1]}: they collapse onto one token bond'
+            )
+        seen.add(pair)
+
+
 def annotated_cif_to_input(
     path: str | Path,
     *,
@@ -754,6 +775,7 @@ def annotated_cif_to_input(
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     atoms = _atomize_linked_residues(atoms, ligand_bonds=of3_polymer_policy)
+    _validate_residue_pair_bonds(atoms, model)
     parents = {
         code: original
         for code, original in zip(atoms.res_name, original_names, strict=True)

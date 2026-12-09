@@ -225,3 +225,34 @@ def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, mod
   assert {pos for _, pos in chain.ptms} == {1, 3}
   assert all(parent == 'CYS' for _, parent in inp.residue_type_aliases)
   assert (('A', 1, 'SG'), ('A', 3, 'SG')) in inp.bonded_atom_pairs
+
+
+@pytest.mark.parametrize('model', ['boltz2', 'chai1', 'bioemu2'])
+@pytest.mark.parametrize('backbone,disulfide', [(True, None), (True, 2), (False, 2), (True, 3)])
+def test_reject_collapsed_residue_pair_links(tmp_path, model, backbone, disulfide):
+  residues = []
+  for number in range(1, 4):
+    atoms = residue('CYS')
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += number * 8
+    residues.append(atoms)
+  atoms = concatenate(residues)
+  links = [((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N'))] if backbone else []
+  if disulfide:
+    links.append(((1, 'SG'), (disulfide, 'SG')))
+  for pair in links:
+    indices = [np.flatnonzero((atoms.res_id == n) & (atoms.atom_name == name))[0] for n, name in pair]
+    atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  path = tmp_path / 'links.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=explicit_bond_categories(atoms)))
+  if disulfide == 2:
+    # AtomWorks supplies ordinary peptide links even when the source omits them.
+    with pytest.raises(ValueError, match=f'{model} cannot represent multiple atom links.*A:1 and A:2'):
+      annotated_cif_to_input(path, model=model)
+  else:
+    inp = annotated_cif_to_input(path, model=model)
+    if disulfide:
+      assert (('A', 1, 'SG'), ('A', disulfide, 'SG')) in inp.bonded_atom_pairs
