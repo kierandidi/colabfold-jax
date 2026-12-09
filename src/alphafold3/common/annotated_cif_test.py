@@ -122,7 +122,7 @@ def _numbering_fixture():
   return source
 
 
-@pytest.mark.parametrize('code,letter', [('SEP', 'S'), ('TPO', 'T'), ('PCA', 'Q')])
+@pytest.mark.parametrize('code,letter', [('SEP', 'S'), ('TPO', 'T'), ('PCA', 'Q'), ('CA', '?')])
 def test_generated_reference_preserves_ccd_one_letter_code(tmp_path, code, letter):
   atoms = residue(code)
   atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
