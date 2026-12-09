@@ -3211,7 +3211,10 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
     a, b = tuple(a), tuple(b)
     poly_a, poly_b = a[0] in polymers, b[0] in polymers
     if poly_a and poly_b:
-      if rule == 'ligand' and all(res_name.get((str(p[0]), int(p[1]))) in standard for p in (a, b)):
+      if rule == 'ligand' and all(
+          res_name.get((str(p[0]), int(p[1]))) in standard
+          and (str(p[0]), int(p[1])) not in features.ATOMIZED_RESIDUES
+          for p in (a, b)):
         continue                            # rf3: kept only from an atomised (non-standard) residue
       if (rule == 'discontinuous' and a[0] == b[0]
           and abs(fold_input.model_residue_id(a[0], int(a[1]))

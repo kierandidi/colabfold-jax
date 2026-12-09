@@ -283,3 +283,32 @@ def test_short_coordinate_templates_reach_features(tmp_path, model):
   np.testing.assert_array_equal(batch['template_atom_mask'][0, :3, :5], np.ones((3, 5)))
   np.testing.assert_allclose(batch['template_atom_positions'][0, :3, 1],
                              targets[atoms.atom_name == 'CA'], atol=.001)
+
+
+def test_rf3_retinal_atomization_preserves_peptide_edges():
+  from alphafold3.model import feat_batch
+  from alphafold3.model.network import evoformer
+
+  inp = folding_input.Input(name='retinal', rng_seeds=(1,), chains=[
+      folding_input.ProteinChain(id='A', sequence='AKV', ptms=()),
+      folding_input.Ligand(id='P', ccd_ids=('RET',)),
+  ], residue_numbering={'A': (206, 207, 208)}, bonded_atom_pairs=(
+      (('A', 206, 'C'), ('A', 207, 'N')),
+      (('A', 207, 'C'), ('A', 208, 'N')),
+      (('A', 207, 'NZ'), ('P', 1, 'C15')),
+  ))
+  spec = model_registry.get('rosettafold3')
+  inp = model_features.prepare_input(inp, spec)
+  ccd = decoded_ccd.get_ccd(user_ccd=inp.user_ccd)
+  def featurise():
+    return featurise_input(inp, ccd, buckets=(64,), **model_registry.featurise_kwargs(spec))
+  batch = model_features.apply(featurise()[0], spec, refeaturise=featurise,
+                              fold_input=inp, has_msa=False, seed=1)
+  layout = batch['token_atoms_layout'].item()
+  token_of = {(str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])): t
+              for t, s in zip(*np.nonzero(batch['ref_mask']))}
+  consumed = np.asarray(evoformer.token_bond_matrix(
+      feat_batch.Batch.from_data_dict(utils.remove_invalidly_typed_feats(batch)), symmetrize=True))
+  for left, right in inp.bonded_atom_pairs:
+    a, b = token_of[left], token_of[right]
+    assert consumed[a, b] == consumed[b, a] == 1
