@@ -252,10 +252,13 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
     return renamed
 
 
-def _template_atom_mask(atoms: AtomArray, selected: np.ndarray) -> np.ndarray:
+def _template_atom_mask(atoms: AtomArray, selected: np.ndarray, *, atomized_centers: bool = False) -> np.ndarray:
     """Keep only selected atom names that protein template encoders can consume."""
     encoded = np.isin(atoms.atom_name, list(set(atom_types.ATOM37_ORDER) - {'OXT'}))
     encoded |= (atoms.res_name == 'MSE') & (atoms.atom_name == 'SE')
+    if atomized_centers:
+        ensure_annotations(atoms, 'is_protein')
+        encoded |= atoms.is_protein & ~np.isin(atoms.res_name, STANDARD_AA)
     if missing := set(atoms.chain_id[selected]) - set(atoms.chain_id[selected & encoded]):
         raise ValueError(f'No encodable template atoms in chains {sorted(missing)}')
     omitted = set(map(str, atoms.atom_name[selected & ~encoded])) - {'OXT'}
@@ -948,7 +951,8 @@ def annotated_cif_to_input(
     selected = np.isfinite(targets).all(axis=1)
     if selected.any() and not spec.supports_templates:
         raise ValueError(f"{model} has no encoder for a coordinate template")
-    selected = _template_atom_mask(atoms, selected)
+    selected = _template_atom_mask(
+        atoms, selected, atomized_centers=spec.featurise.get('template_atomized_centers', False))
     targets[~selected] = np.nan
     atoms.set_annotation('condition_coordinate_1_atom', targets)
     if spec.bond_policy == 'single':
