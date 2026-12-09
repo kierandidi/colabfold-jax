@@ -1,6 +1,8 @@
 """BioEmu2 featurisation corner cases, each fixed against the stock vendor."""
 
 import json
+from unittest import mock
+import numpy as np
 
 from absl.testing import absltest
 from alphafold3.common import folding_input
@@ -71,6 +73,48 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     self.assertNotIn(('B', 'O1'), names)
     self.assertNotIn(('C', 'O1'), names)
     self.assertIn(('B', 'O4'), names)
+
+  def test_heteromer_unpaired_msa_survives_a_query_only_chain(self):
+    a3m = '>query\nAA\n' + ''.join(f'>hit{i}\nAG\n' for i in range(999))
+    fi = _input([{'protein': {'id': 'A', 'sequence': 'AA', 'unpairedMsa': a3m,
+                              'pairedMsa': '', 'templates': []}},
+                 {'protein': {'id': 'C', 'sequence': 'GG', 'unpairedMsa': '',
+                              'pairedMsa': '', 'templates': []}}])
+    features, _ = bf.featurise(fi, self.ccd)
+    msa = features['msa'].argmax(-1)
+    self.assertEqual(msa.shape, (1000, 4))
+    np.testing.assert_array_equal(msa[1:, :2], np.tile([bf._PROT['A'], bf._PROT['G']], (999, 1)))
+    np.testing.assert_array_equal(msa[1:, 2:], bf.GAP)
+    self.assertFalse(features['msa_paired'][1:].any())
+
+  def test_heteromer_unpaired_tails_are_not_paired_by_row(self):
+    fi = _input([{'protein': {'id': 'A', 'sequence': 'AA', 'unpairedMsa': '>q\nAA\n>a\nAG\n',
+                              'pairedMsa': '>q\nAA\n>p\nAV\n', 'templates': []}},
+                 {'protein': {'id': 'B', 'sequence': 'GG', 'unpairedMsa': '>q\nGG\n>b\nGL\n',
+                              'pairedMsa': '>q\nGG\n>p\nGI\n', 'templates': []}}])
+    features, _ = bf.featurise(fi, self.ccd)
+    msa = features['msa'].argmax(-1)
+    self.assertEqual(msa.shape, (4, 4))
+    np.testing.assert_array_equal(msa[1], [bf._PROT[x] for x in 'AVGI'])
+    np.testing.assert_array_equal(msa[2], [bf._PROT['A'], bf._PROT['G'], bf.GAP, bf.GAP])
+    np.testing.assert_array_equal(msa[3], [bf.GAP, bf.GAP, bf._PROT['G'], bf._PROT['L']])
+    self.assertTrue(features['msa_paired'][1].all())
+    self.assertFalse(features['msa_paired'][2:].any())
+
+  def test_heteromer_unpaired_rows_share_the_msa_cap(self):
+    fi = _input([{'protein': {'id': 'A', 'sequence': 'AA',
+                              'unpairedMsa': '>q\nAA\n' + '>a\nAG\n' * 20,
+                              'pairedMsa': '', 'templates': []}},
+                 {'protein': {'id': 'B', 'sequence': 'GG',
+                              'unpairedMsa': '>q\nGG\n' + '>b\nGL\n' * 3,
+                              'pairedMsa': '', 'templates': []}}])
+    with mock.patch.object(bf, 'MAX_SEQS', 5):
+      features, _ = bf.featurise(fi, self.ccd)
+    msa = features['msa'].argmax(-1)
+    self.assertEqual(msa.shape, (5, 4))
+    np.testing.assert_array_equal(msa[1:, 0] != bf.GAP, [True, False, True, False])
+    np.testing.assert_array_equal(msa[1:, 2] != bf.GAP, [False, True, False, True])
+    self.assertFalse(features['msa_paired'][1:].any())
 
 
 if __name__ == '__main__':

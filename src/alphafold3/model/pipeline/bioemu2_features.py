@@ -675,22 +675,37 @@ def _msa_features(chain_order, chain_info, f, centre, T):
       pairing.append({c: (k if c in protein else -1) for c in range(n_chains)})
       is_paired.append({c: (1 if c in protein else 0) for c in range(n_chains)})
     offset = depth + 1
-    max_unpaired = max(len(msas[c]) - offset for c in protein)
-    for k in range(max_unpaired):
-      pairing.append({c: ((offset + k) if c in protein and offset + k < len(msas[c]) else -1)
-                      for c in range(n_chains)})
-      is_paired.append({c: 0 for c in range(n_chains)})
-      if len(pairing) >= MAX_SEQS:
-        break
+    for k in range(offset, max(len(msas[c]) for c in protein)):
+      for chain in protein:
+        if len(pairing) >= MAX_SEQS:
+          break
+        if k >= len(msas[chain]):
+          continue
+        pairing.append({c: (k if c == chain else -1) for c in range(n_chains)})
+        is_paired.append({c: 0 for c in range(n_chains)})
   else:
     for i in protein:
       msas[i] = _encode_rows(unpaired_rows(i)[:MAX_SEQS])
     homomeric = len(set(seqs.values())) == 1 and len(protein) > 1
-    n_seqs = min(min((len(msas[c]) for c in protein), default=1), MAX_SEQS)
-    for k in range(n_seqs):
-      flag = 1 if homomeric else (1 if k == 0 else 0)
-      is_paired.append({c: flag for c in range(n_chains)})
-      pairing.append({c: (k if c in protein else (0 if k == 0 else -1)) for c in range(n_chains)})
+    if heteromeric:
+      # Independent alignments are not positionally paired. Keep each chain's
+      # rows, with gaps on other chains, even when another chain is query-only.
+      pairing.append({c: 0 for c in range(n_chains)})
+      is_paired.append({c: 1 for c in range(n_chains)})
+      for k in range(1, max(len(msas[c]) for c in protein)):
+        for chain in protein:
+          if len(pairing) >= MAX_SEQS:
+            break
+          if k >= len(msas[chain]):
+            continue
+          pairing.append({c: (k if c == chain else -1) for c in range(n_chains)})
+          is_paired.append({c: 0 for c in range(n_chains)})
+    else:
+      n_seqs = min(min((len(msas[c]) for c in protein), default=1), MAX_SEQS)
+      for k in range(n_seqs):
+        flag = 1 if homomeric else (1 if k == 0 else 0)
+        is_paired.append({c: flag for c in range(n_chains)})
+        pairing.append({c: (k if c in protein else (0 if k == 0 else -1)) for c in range(n_chains)})
   # dummy MSAs: the chain's own residue types, one row
   for c in range(n_chains):
     if c not in msas:
