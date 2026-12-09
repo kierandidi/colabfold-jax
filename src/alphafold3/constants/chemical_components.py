@@ -26,6 +26,8 @@ import functools
 import marshal
 import os
 import sys
+import tempfile
+import weakref
 import zlib
 
 from alphafold3.common import resources
@@ -45,10 +47,12 @@ _INDEX_VERSION = (2, sys.version_info[:2])
 
 
 def write_atomic(path: os.PathLike[str], write) -> None:
-  """Calls write(f) on a file of this process's own, then renames it to path: concurrent writers never interleave."""
-  tmp = f'{path}.{os.getpid()}.tmp'
+  """Publishes a complete file, with private staging for each thread/process."""
+  fd, tmp = tempfile.mkstemp(
+      prefix=os.path.basename(path) + '.', suffix='.tmp',
+      dir=os.path.dirname(path) or '.')
   try:
-    with open(tmp, 'wb') as f:
+    with os.fdopen(fd, 'wb') as f:
       write(f)
     os.replace(tmp, path)
   finally:
@@ -76,9 +80,12 @@ def write_ccd_index(ccd: Mapping[str, Mapping[str, Sequence[str]]],
 class _IndexedCcd(Mapping[str, Mapping[str, Sequence[str]]]):
   """The CCD pickle's contents, each component read from the index when asked for."""
 
-  def __init__(self, offsets, index_path):
+  def __init__(self, offsets, index_file):
     self._offsets = offsets
-    self._fd = os.open(index_path, os.O_RDONLY)
+    # Keep the same file that supplied the offsets, even when its pathname is
+    # atomically replaced by a concurrent writer. Release it with this mapping.
+    self._fd = os.dup(index_file.fileno())
+    weakref.finalize(self, os.close, self._fd)
     self._cache = {}
 
   def __getitem__(self, key):
@@ -103,9 +110,9 @@ def _read_index(path):
   """The index for the pickle at `path`, or None when it is absent, stale or foreign."""
   index = f'{path}.index'
   try:
-    if os.path.exists(path) and os.path.getmtime(index) < os.path.getmtime(path):
-      return None
     with open(index, 'rb') as f:
+      if os.path.exists(path) and os.fstat(f.fileno()).st_mtime < os.path.getmtime(path):
+        return None
       f.seek(-8, os.SEEK_END)
       end = f.tell()
       start = int.from_bytes(f.read(8), 'little')
@@ -113,9 +120,9 @@ def _read_index(path):
         return None
       f.seek(start)
       version, offsets = marshal.loads(f.read(end - start))
-    if version != _INDEX_VERSION:
-      return None
-    return _IndexedCcd(offsets, index)
+      if version != _INDEX_VERSION:
+        return None
+      return _IndexedCcd(offsets, f)
   except (OSError, EOFError, ValueError, TypeError):
     return None
 
