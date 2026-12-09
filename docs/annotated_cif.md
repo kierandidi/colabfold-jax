@@ -39,11 +39,15 @@ across explicit single backbone bonds despite label gaps; unlinked gaps remain.
 | `condition_CoordinateGroup_1_atom` / `condition_InternalCoordinate_1_atom` | Internal group membership and optional saved targets | Normalized to one independent template frame per protein chain |
 | `msa_paths_by_chain_id` | Chain A3M paths relative to the CIF | Protein/RNA by default; protein only for AF2, BioEmu2, Chai, Boltz2, IntelliFold2 and RoseTTAFold3; unavailable in ESM variants whose registry `msa` count is zero |
 | `template_hits_by_chain_id` | Per-chain search-hit A3M paths relative to the CIF | All template-capable models, with structures in `PDB_MIRROR_PATH` |
+| `folding_input` (`mode=controls`) | JSON conditioning controls alongside structural chemistry | Paired/unpaired MSAs, direct template CIFs and mappings, searches, pocket/contact restraints and named crosslinkers |
+| `folding_input` (`mode=json`) | Complete JSON request without atom sites | Sequence/SMILES-only inputs and all ordinary JSON fields, using the same parser |
 
 Coordinate templates retain their explicit residue mapping. They do not fix
 coordinates or inter-chain placement. OpenDDE v2 masks template coordinates at
-residues it treats as unknown, including MSE. A chain cannot combine coordinate
-targets and search-hit templates. Internal coordinate groups use complete saved
+residues it treats as unknown, including MSE. A chain can combine coordinate
+targets and external templates. Coordinate targets come first and retain their
+exact mapping; each external template still passes through the model's normal
+filtering and realignment. Internal coordinate groups use complete saved
 targets when supplied, otherwise their observed atom coordinates. Partial saved
 targets, group membership inconsistent with absolute targets, and multiple
 independent frames within one chain are rejected. Normalization changes the
@@ -107,10 +111,85 @@ A later refusal of an unrepresentable reference does not establish that the
 upstream declarations were preserved.
 
 `write_annotated_cif(atoms, path, *, user_ccd=None, msa_paths_by_chain_id=None,
-template_hits_by_chain_id=None, extra_categories=None)` writes actual
+template_hits_by_chain_id=None, folding_controls=None, extra_categories=None)` writes actual
 inter-residue bonds, complete custom CCD references and readable absolute file
 references. Reference-only atoms stay in CCD categories and are not added to
 `atom_site`. This is also the writer used for `prepared_path`.
+
+## JSON controls in structural CIFs
+
+The single-row category has `version=1`, `mode=controls`, and a `json` field.
+Its payload has optional `name`, `modelSeeds`, `chains`, `constraints` and
+`crosslinks` keys. The `chains` object is keyed by chain ID. Protein controls
+use the existing JSON fields `unpairedMsa`/`unpairedMsaPath`,
+`pairedMsa`/`pairedMsaPath`, `templates`, and `description`; RNA supports
+unpaired MSA and description. DNA and ligands support description. Sequence,
+modifications, CCD definitions and bonds come from the structural CIF and
+cannot be overridden in controls.
+
+```python
+from alphafold3.common.annotated_cif import write_annotated_cif
+
+write_annotated_cif(atoms, "input.cif", folding_controls={
+    "modelSeeds": [7],
+    "chains": {"A": {
+        "unpairedMsaPath": "unpaired.a3m",
+        "pairedMsaPath": "paired.a3m",
+        "templates": [{
+            "mmcifPath": "external_template.cif",
+            "queryIndices": [0, 1, 2, 3, 4],
+            "templateIndices": [10, 11, 12, 13, 14],
+        }],
+    }},
+})
+```
+
+Paths inside controls are relative to the CIF, including files compressed with
+gzip, xz or zstd. Templates can instead contain inline `mmcif`. They need the
+same single protein chain and release-date metadata as JSON templates; no PDB
+mirror or hit A3M is needed. Mappings use zero-based indices. Empty MSA strings
+and empty template lists disable searches. Omitted controls retain the
+structural adapter's no-search defaults; an explicit JSON `null` requests the
+ordinary data pipeline search. To search MSAs, set both protein MSA fields to
+`null`. To add searched templates alongside coordinate targets, set
+`templates` to `null`. Searches require configured databases and tools; pending
+searches are rejected by prediction instead of silently becoming query-only.
+
+Use `--cif_path=input.cif` with the usual data-pipeline CLI options, or pass the
+converted input to `process_fold_input(..., data_pipeline_config=...)` before
+prediction. JAX's `predict_structure` and LocalFold's runner expand named
+crosslinks before featurization. The expansion preserves authored residue
+numbering, coordinate-template provenance and bond metadata.
+
+`constraints` and `crosslinks` use their ordinary JSON schemas. Their residue
+endpoints are **one-based sequence positions**, including for crops with
+nonconsecutive authored labels. Contact/pocket constraints remain subject to
+model capabilities: Boltz2/Chai support both, BioEmu2 supports contacts, and
+sampler steering (`force`) remains unsupported. A second unpaired MSA or
+external-template definition in a legacy category and controls is rejected.
+Explicit function arguments override serialized names/seeds.
+
+`prepared_path` records all resolved conditioning inline, alongside the
+normalized coordinate annotations and chemistry. It retains search requests
+that have not yet run. Its controls no longer depend on the source MSA or
+external template files.
+
+## Sequence-only requests
+
+Use `write_fold_input_cif(fold_input, path)` for an ordinary JSON `Input` without
+observed atom sites. It writes `folding_input` with `version=1`, `mode=json` and
+the complete JSON document. The reader delegates to `Input.from_json`, retaining
+paired/unpaired MSAs, arbitrary direct templates, constraints, crosslinks,
+SMILES, custom CCDs and the distinction between missing and empty fields.
+Relative paths in a hand-authored JSON-mode CIF resolve against that CIF.
+The writer embeds resolved file contents.
+
+JSON mode must be the file's only category: combining it with structural
+annotations is rejected. This is an explicit JSON transport, and keeps JSON's
+chemistry and permissive unsupported-conditioning policy. Structural CIF mode
+keeps its atom-derived chemistry and strict conditioning checks. Thus input
+feature availability is shared, but modified-residue tokenization and bond
+policies are not claimed to be interchangeable between the two modes or engines.
 
 The output writer receives each result's folding input and preserves declared
 bond order/type metadata on matching **emitted** edges, plus the input's user CCD

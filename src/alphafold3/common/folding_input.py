@@ -185,9 +185,10 @@ def _read_file(
 class Template:
   """Structural template input."""
 
-  __slots__ = ('_mmcif', '_query_to_template')
+  __slots__ = ('_mmcif', '_query_to_template', '_coordinate_target')
 
-  def __init__(self, *, mmcif: str, query_to_template_map: Mapping[int, int]):
+  def __init__(self, *, mmcif: str, query_to_template_map: Mapping[int, int],
+               coordinate_target: bool = False):
     """Initializes the template.
 
     Args:
@@ -200,6 +201,7 @@ class Template:
       raise ValueError('The template mmCIF must be a non-empty string.')
 
     self._mmcif = mmcif
+    self._coordinate_target = coordinate_target
     # Needed to make the Template class hashable.
     self._query_to_template = tuple(query_to_template_map.items())
 
@@ -216,6 +218,11 @@ class Template:
         )
 
   @property
+  def coordinate_target(self) -> bool:
+    """Internal provenance: preserve the authored map instead of realigning."""
+    return self._coordinate_target
+
+  @property
   def query_to_template_map(self) -> Mapping[int, int]:
     return dict(self._query_to_template)
 
@@ -224,7 +231,7 @@ class Template:
     return self._mmcif
 
   def __hash__(self) -> int:
-    return hash((self._mmcif, tuple(sorted(self._query_to_template))))
+    return hash((self._mmcif, tuple(sorted(self._query_to_template)), self._coordinate_target))
 
   def __eq__(self, other: object) -> bool:
     if not isinstance(other, Template):
@@ -233,7 +240,7 @@ class Template:
     maps_equal = sorted(self._query_to_template) == sorted(
         other._query_to_template
     )
-    return mmcifs_equal and maps_equal
+    return mmcifs_equal and maps_equal and self.coordinate_target == other.coordinate_target
 
   @classmethod
   def from_dict(
@@ -261,13 +268,19 @@ class Template:
       raise ValueError('Set the template path using the "mmcifPath" field.')
     if mmcif_path:
       mmcif = _read_file(path=mmcif_path, json_path=json_path)
-    query_to_template_map = dict(
-        zip(
-            json_dict['queryIndices'],
-            json_dict['templateIndices'] or [],  # AlphaFold < 3.0.4 used None.
-            strict=True,
-        )
-    )
+    query_indices = json_dict['queryIndices']
+    # AlphaFold < 3.0.4 used None for an empty template mapping.
+    template_indices = json_dict['templateIndices'] or []
+    if len(query_indices) != len(template_indices):
+      raise ValueError('Template queryIndices and templateIndices must have equal lengths')
+    if any(not isinstance(i, int) or isinstance(i, bool) or i < 0
+           for i in (*query_indices, *template_indices)):
+      raise ValueError('Template indices must be nonnegative integers')
+    if len(set(query_indices)) != len(query_indices) or len(set(template_indices)) != len(template_indices):
+      raise ValueError('Template indices must be unique on each side of the mapping')
+    if not isinstance(mmcif, str) or not mmcif.strip():
+      raise ValueError('Template requires nonempty mmcif or mmcifPath')
+    query_to_template_map = dict(zip(query_indices, template_indices, strict=True))
     return cls(mmcif=mmcif, query_to_template_map=query_to_template_map)
 
   def to_dict(self) -> Mapping[str, Any]:
@@ -1147,6 +1160,8 @@ class Input:
   model_residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
   _model_residue_ids: Mapping[tuple[str, int], int] = dataclasses.field(init=False, repr=False, compare=False, hash=False)
   coordinate_template_chains: tuple[str, ...] = ()
+  # Search results supplement retained coordinate targets on these chains.
+  template_search_chains: tuple[str, ...] = ()
   constraints: Sequence[PocketConstraint | ContactConstraint] = ()
   crosslinks: Sequence[tuple[str, tuple[str, int], tuple[str, int]]] = ()
 
@@ -1256,7 +1271,20 @@ class Input:
     raw = json.loads(self.to_json())
     raw, dropped = crosslinks_lib.expand_json(
         raw, ccd or chemical_components.Ccd(user_ccd=self.user_ccd), remove_overlapping)
-    return Input.from_json(json.dumps(raw)), dropped
+    expanded = Input.from_json(json.dumps(raw))
+    # JSON addresses polymers by sequence position. Restore authored atom
+    # addresses and all structural provenance after adding the linker chains.
+    def authored(atom):
+      chain, residue, name = atom
+      numbers = (self.residue_numbering or {}).get(chain)
+      return (chain, numbers[residue - 1] if numbers is not None else residue, name)
+    original = {c.id: c for c in self.chains}
+    return dataclasses.replace(
+        self, chains=[original.get(c.id, c) for c in expanded.chains],
+        bonded_atom_pairs=tuple(tuple(authored(a) for a in pair) for pair in expanded.bonded_atom_pairs or ()),
+        bonded_atom_types=expanded.bonded_atom_types, bonded_atom_orders=expanded.bonded_atom_orders,
+        user_ccd=expanded.user_ccd, crosslinks=(),
+    ), dropped
 
   def sanitised_name(self) -> str:
     """Returns sanitised version of the name that can be used as a filename."""

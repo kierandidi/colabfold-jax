@@ -3770,12 +3770,15 @@ def check_constraints_supported(fold_input, spec):
   if fold_input is None:
     return
   if fold_input.bonds_are_topology:
-    if not spec.supports_templates and any(c.templates for c in fold_input.protein_chains):
+    if not spec.supports_templates and (fold_input.template_search_chains or any(
+        c.templates or c.templates is None for c in fold_input.protein_chains)):
       raise ValueError(f'{spec.name} has no encoder for supplied structural templates')
     if 'protein' not in spec.msa_chain_types and any(
-        c.unpaired_msa or c.paired_msa for c in fold_input.protein_chains):
+        c.unpaired_msa or c.paired_msa or c.unpaired_msa is None or c.paired_msa is None
+        for c in fold_input.protein_chains):
       raise ValueError(f'{spec.name} has no encoder for supplied MSAs')
-    if 'rna' not in spec.msa_chain_types and any(c.unpaired_msa for c in fold_input.rna_chains):
+    if 'rna' not in spec.msa_chain_types and any(
+        c.unpaired_msa or c.unpaired_msa is None for c in fold_input.rna_chains):
       raise ValueError(f'{spec.name} has no encoder for supplied RNA MSAs')
   if spec.engine == 'af2':
     from alphafold3.af2.features import protein_chains
@@ -3823,12 +3826,16 @@ def _constraint_tokens(batch, fold_input):
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   ref_mask = np.asarray(batch['ref_mask']).astype(bool)
   num = ref_mask.shape[0]
+  sequence_positions = {chain: {residue: i for i, residue in enumerate(numbers, 1)}
+                        for chain, numbers in (fold_input.residue_numbering or {}).items()}
   tokens = [('', 0, set()) for _ in range(num)]
   for t in range(num):
     live = np.nonzero(ref_mask[t])[0]
     if live.size:
       s = live[0]
-      tokens[t] = (str(layout.chain_id[t, s]), int(layout.res_id[t, s]),
+      chain, residue = str(layout.chain_id[t, s]), int(layout.res_id[t, s])
+      residue = sequence_positions.get(chain, {}).get(residue, residue)
+      tokens[t] = (chain, residue,
                    {str(layout.atom_name[t, a]) for a in live})
   ligand = {c.id for c in fold_input.chains if isinstance(c, fi.Ligand)}
   return tokens, ligand
