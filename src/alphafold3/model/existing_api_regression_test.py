@@ -63,7 +63,7 @@ def test_rna_only_chai_does_not_invoke_a_protein_tower(monkeypatch):
 @pytest.mark.parametrize('restype, present, asym', [
     ([0, 0, 0], [1, 1, 1], [1, 1, 1]),  # backbone-only
     ([0, 0, 0], [1, 1, 1], [1, 1, 2]),  # joint chains
-    ([0, 0, 0], [1, 0, 1], [1, 1, 1]),  # aligned, no coordinates
+    ([0, 0, 0], [1, 0, 1], [1, 1, 1]),  # aligned, no coordinates: chai-lab leaves it out (GAP)
     ([0, 21, 0], [1, 0, 1], [1, 1, 1]),  # alignment gap
     ([21, 21, 21], [0, 0, 0], [1, 1, 1]),  # empty template
 ])
@@ -89,7 +89,8 @@ def test_chai_backbone_template_geometry_survives_without_cb(restype, present, a
                                   atom_positions=pos, atom_mask=jnp.asarray(mask))
     if aggregate:
       # One normal slot, one aligned coordinate-free slot, one GAP padding slot.
-      # Both live slots count even though only the first has coordinates.
+      # Only the first has coordinates, so only it counts: chai-lab would have
+      # no residue of the second (all unresolved, all GAP).
       template = features.Templates(
           aatype=jnp.stack([template.aatype, template.aatype, jnp.full(3, 21)]),
           atom_positions=jnp.stack([pos, jnp.zeros_like(pos), jnp.zeros_like(pos)]),
@@ -114,7 +115,9 @@ def test_chai_backbone_template_geometry_survives_without_cb(restype, present, a
     if scope.endswith('/output_layer_norm'):
       values['offset'] = jnp.ones_like(values['offset'])
   actual = transformed.apply(params, jax.random.PRNGKey(2), jnp.asarray(positions))
-  covered = np.asarray(restype) != 21
+  # chai-lab's coverage: a residue with atoms. An aligned residue without any is
+  # GAP there (its hit sequence skips unresolved residues), not covered.
+  covered = np.asarray(present).astype(bool)
   expected = np.broadcast_to(np.logical_and.outer(covered, covered)[..., None], actual.shape)
   np.testing.assert_array_equal(actual, expected)
 
