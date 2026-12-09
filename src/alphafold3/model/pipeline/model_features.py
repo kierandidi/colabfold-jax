@@ -3200,13 +3200,14 @@ def _filter_continuous_polymer_bonds(batch, fold_input):
     return
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
-  polymer = {}
+  polymer, kinds = {}, {}
   for name in np.unique(layout.res_name):
     kind = ''.join((ccd.get(str(name)) or {}).get('_chem_comp.type', ())).upper()
+    kinds[str(name)] = kind
     polymer[str(name)] = ('PEPTIDE' in kind and kind != 'PEPTIDE-LIKE'
                          or 'DNA' in kind or 'RNA' in kind)
   position = fold_input.model_residue_id
-  token_residues = []
+  token_residues, residue_names = [], {}
   for t, mask in enumerate(np.asarray(batch['ref_mask']).astype(bool)):
     live = np.flatnonzero(mask)
     if not live.size:
@@ -3214,8 +3215,31 @@ def _filter_continuous_polymer_bonds(batch, fold_input):
       continue
     s = live[0]
     chain, residue = str(layout.chain_id[t, s]), int(layout.res_id[t, s])
+    residue_names[chain, residue] = str(layout.res_name[t, s])
     token_residues.append((chain, position(chain, residue),
                            polymer[str(layout.res_name[t, s])]))
+  # Relative positions imply the ordinary linear backbone only. The vendor
+  # removes every other adjacent-polymer bond from token_bonds as well, but
+  # that would silently lose an authored disulfide, sidechain staple or
+  # noncanonical backbone linkage. Refuse before changing either gather.
+  for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
+    a, b = tuple(a), tuple(b)
+    na, nb = residue_names.get(a[:2]), residue_names.get(b[:2])
+    if not (polymer.get(na) and polymer.get(nb) and a[0] == b[0]):
+      continue
+    pa, pb = position(a[0], int(a[1])), position(b[0], int(b[1]))
+    if abs(pa - pb) != 1:
+      continue
+    if pa > pb:
+      a, b, na, nb = b, a, nb, na
+    peptide = all('PEPTIDE' in kinds[n] for n in (na, nb))
+    nucleic = all('DNA' in kinds[n] or 'RNA' in kinds[n] for n in (na, nb))
+    if ((peptide and (a[2], b[2]) == ('C', 'N'))
+        or (nucleic and (a[2], b[2]) == ("O3'", 'P'))):
+      continue
+    raise ValueError(
+        'Protenix/Mol1/OpenDDE cannot represent an explicit non-backbone '
+        f'bond between adjacent polymer residues: {a!r} -- {b!r}')
   for prefix in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
     if f'{prefix}:gather_idxs' not in batch:
       continue
