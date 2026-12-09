@@ -1,6 +1,7 @@
 """The shared adapter preserves numbered inputs and rejects unsupported conditioning."""
 
 import datetime
+import json
 
 import biotite.structure as struc
 import numpy as np
@@ -384,7 +385,17 @@ def test_prepared_input_keeps_reference_only_leaving_atoms(tmp_path, suffix):
   path = tmp_path / ('prepared' + suffix)
   plain = annotated_cif_to_input(source, model='boltz2', rng_seeds=(1,))
   written = annotated_cif_to_input(source, model='boltz2', rng_seeds=(1,), prepared_path=path)
-  assert written.to_json() == plain.to_json()
+  normalized = []
+  for inp in (plain, written):
+    data = json.loads(inp.to_json())
+    ccd = CIFFile.deserialize(data['userCCD'])
+    for component in ccd.values():
+      # AtomWorks stamps each export; this metadata is not model conditioning.
+      if 'entry' in component and 'time' in component['entry']:
+        del component['entry']['time']
+    data['userCCD'] = ccd.serialize()
+    normalized.append(data)
+  assert normalized[0] == normalized[1]
   block = annotated_cif.read_any(path).block
   assert block['atom_site'].row_count == len(atoms)
   assert 'O1' not in block['atom_site']['label_atom_id'].as_array(str)
