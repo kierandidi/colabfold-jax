@@ -304,6 +304,9 @@ class StructureConfidenceFull:
     struc = inference_result.predicted_structure
     chain_ids = struc.chain_id.tolist()
     atom_plddts = struc.atom_b_factor.tolist()
+    if not inference_result.metadata.get('has_confidence', True):
+      # Structure requires finite B-factors; its placeholders are not pLDDT.
+      atom_plddts = [float('nan')] * len(atom_plddts)
     token_chain_ids = [
         str(token_id)
         for token_id in inference_result.metadata['token_chain_ids']  # pyrefly: ignore[not-iterable]

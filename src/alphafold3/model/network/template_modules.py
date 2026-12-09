@@ -457,9 +457,11 @@ class SingleTemplateEmbedding(hk.Module):
       # from s 0.999792 / z 0.999562 to s 0.999851 / z 0.999654 -- small, but
       # the same direction on BOTH tracks (tools/oracles/chai1/
       # cmp_trunk_templates.py, TMASK). chai's own mask is
-      # outer(covered_i, covered_j) & same_asym, which is what
-      # pseudo_beta_mask_2d already is here.
-      self._chai1_mask_2d = pseudo_beta_mask_2d
+      # outer(covered_i, covered_j). Coverage is distinct from pseudo-beta
+      # availability: a supplied N/CA/C frame without CB still carries geometry.
+      # Keep the existing per-chain template convention for cross-chain pairs.
+      covered = (dense_atom_mask.sum(-1) > 0).astype(dtype)
+      self._chai1_mask_2d = covered[:, None] * covered[None, :] * multichain_mask_2d
 
       act = 0
 

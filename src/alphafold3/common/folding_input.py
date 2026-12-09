@@ -22,6 +22,7 @@
 from collections.abc import Collection, Iterator, Mapping, Sequence
 import dataclasses
 import gzip
+import itertools
 import json
 import logging
 import lzma
@@ -1035,7 +1036,11 @@ def _validate_user_ccd_keys(keys: Sequence[str], component_name: str) -> None:
       '_chem_comp_bond.value_order',
       '_chem_comp_bond.pdbx_aromatic_flag',
   )
-  if missing_keys := set(mandatory_keys) - set(keys):
+  required_keys = set(mandatory_keys)
+  # Bondless components (e.g. ions) legitimately omit the whole bond category.
+  if not any(key.startswith('_chem_comp_bond.') for key in keys):
+    required_keys = {key for key in required_keys if not key.startswith('_chem_comp_bond.')}
+  if missing_keys := required_keys - set(keys):
     raise ValueError(
         f'Component {component_name} in the user-defined CCD is missing these'
         f' keys: {missing_keys}'
@@ -1712,16 +1717,15 @@ class Input:
 
   def to_json(self) -> str:
     """Converts Input to an AlphaFold JSON."""
-    deduped_chains = {}
-    deduped_chain_ids = {}
-    for chain in self.chains:
-      deduped_chains[chain.hash_without_id()] = chain
-      deduped_chain_ids.setdefault(chain.hash_without_id(), []).append(chain.id)
-
+    # Group only consecutive identical chains to preserve chain order on a JSON
+    # round-trip (chain order determines token order and mmCIF ID assignment).
     sequences = []
-    for chain_content_hash, ids in deduped_chain_ids.items():
-      chain = deduped_chains[chain_content_hash]
-      sequences.append(chain.to_dict(seq_id=ids if len(ids) > 1 else ids[0]))
+    for _, group in itertools.groupby(
+        self.chains, key=lambda c: c.hash_without_id()
+    ):
+      chains = list(group)
+      seq_id = [c.id for c in chains] if len(chains) > 1 else chains[0].id
+      sequences.append(chains[0].to_dict(seq_id=seq_id))
 
     def json_atom(atom: BondAtomId) -> BondAtomId:
       chain_id, res_id, atom_name = atom
