@@ -3186,7 +3186,7 @@ def _filter_continuous_polymer_bonds(batch, fold_input):
     kinds[str(name)] = kind
     polymer[str(name)] = ('PEPTIDE' in kind and kind != 'PEPTIDE-LIKE'
                          or 'DNA' in kind or 'RNA' in kind)
-  position = fold_input.model_residue_id
+  position = getattr(fold_input, 'model_residue_id', lambda chain, residue: residue)
   token_residues, residue_names = [], {}
   for t, mask in enumerate(np.asarray(batch['ref_mask']).astype(bool)):
     live = np.flatnonzero(mask)

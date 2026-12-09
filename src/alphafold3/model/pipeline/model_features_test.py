@@ -472,6 +472,15 @@ class ContinuousPolymerBondTest(absltest.TestCase):
       np.testing.assert_array_equal(
           batch['tokens_to_ligand_ligand_bonds:gather_mask'], expected)
 
+  def test_existing_input_api_uses_sequence_positions(self):
+    batch, fold_input = self._fixture()
+    batch['token_atoms_layout'].res_id //= 10
+    del fold_input.model_residue_id
+    model_features._declared_polymer_bonds(batch, fold_input, rule='discontinuous')
+    np.testing.assert_array_equal(
+        batch['tokens_to_ligand_ligand_bonds:gather_mask'].all(axis=1),
+        [False, True, False, False, True, True, True, False])
+
   def test_numbering_gaps_are_not_continuous(self):
     batch, fold_input = self._fixture()
     fold_input.model_residue_id = lambda c, r: r
