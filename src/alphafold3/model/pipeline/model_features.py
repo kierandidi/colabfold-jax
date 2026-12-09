@@ -786,9 +786,9 @@ def _empty_template_gap(batch, gap_index=21, slots='first'):
   zero-pads the other three. Measured on native protenix1 at ubiquitin, its
   template_aatype is exactly that -- slot 0 all 31 (gap), slots 1-3 all 0.
 
-  So the term is applied only when there is no real template anywhere, which is
-  the case these vendors build that way; a batch carrying a real template is
-  left alone.
+  Protenix builds this empty slot independently for each chain before merging
+  the chains. A template on one chain therefore does not suppress the empty
+  slot on another chain. OpenDDE's all-slot dummy is a batch-level fallback.
 
   `slots` is the vendor's own padding, and the two differ:
 
@@ -812,6 +812,14 @@ def _empty_template_gap(batch, gap_index=21, slots='first'):
   if slots == 'atoms':
     if aatype.shape[0]:
       batch['template_aatype'] = np.where(mask.any(-1), aatype, gap_index).astype(aatype.dtype)
+    return
+  if slots == 'first' and aatype.shape[0] and 'asym_id' in batch:
+    asym = np.asarray(batch['asym_id'])
+    aatype = aatype.copy()
+    for chain in np.unique(asym):
+      if chain > 0 and not mask[:, asym == chain].any():
+        aatype[0, asym == chain] = gap_index
+    batch['template_aatype'] = aatype
     return
   if not aatype.shape[0] or mask.any():
     return                                  # no slots, or a real template

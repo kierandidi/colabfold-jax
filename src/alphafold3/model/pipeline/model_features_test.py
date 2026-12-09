@@ -227,6 +227,30 @@ class ModifiedResidueTest(absltest.TestCase):
 
 class EmptyTemplateGapTest(absltest.TestCase):
 
+  def test_protenix_empty_slot_is_per_chain_before_template_padding(self):
+    # Vendor TemplateFeatureAssemblyLine.assemble builds one GAP slot for a
+    # chain without templates, then zero-pads each chain to four slots.
+    aatype = np.zeros((4, 5), np.int32)
+    aatype[0, :2] = [3, 7]
+    mask = np.zeros((4, 5, 24), np.float32)
+    mask[0, :2, :4] = 1
+    batch = {'template_aatype': aatype.copy(), 'template_atom_mask': mask.copy(),
+             'asym_id': np.array([1, 1, 2, 3, 0])}
+    model_features._empty_template_gap(batch, slots='first')
+    want = aatype.copy()
+    want[0, 2:4] = 21  # AF3 GAP, mapped to vendor GAP=31 in the embedder.
+    np.testing.assert_array_equal(batch['template_aatype'], want)
+    np.testing.assert_array_equal(batch['template_atom_mask'], mask)
+
+  def test_all_slot_dummy_remains_a_batch_level_fallback(self):
+    aatype = np.zeros((4, 2), np.int32)
+    mask = np.zeros((4, 2, 24), np.float32)
+    mask[0, 0, :4] = 1
+    batch = {'template_aatype': aatype.copy(), 'template_atom_mask': mask,
+             'asym_id': np.array([1, 2])}
+    model_features._empty_template_gap(batch, slots='all')
+    np.testing.assert_array_equal(batch['template_aatype'], aatype)
+
   def test_atoms_mode_gaps_every_slot_and_token_without_atoms(self):
     # openfold3 starts every (slot, token) as GAP: a real template keeps what it covers, the rest reads 21
     aatype = np.zeros((4, 5), np.int32)
