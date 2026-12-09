@@ -27,6 +27,13 @@ dependencies = [
 
 [project.optional-dependencies]
 annotated-cif = ["atomworks>=3.1", "biotite", "rdkit==2026.3.3"]
+runtime = [
+    "absl-py>=2.3.1",
+    "dm-haiku==0.0.17",
+    "jax==0.10.2",
+    "rdkit==2026.3.3",
+    "tokamax==0.0.12",
+]
 gcsfs = [
   # Use `uv sync --extra gcsfs` to enable GCS paths for inputs and outputs
   "gcsfs",
@@ -39,13 +46,7 @@ dev = [
 cuda12 = [
     "jax[cuda12]==0.10.2; sys_platform != 'darwin'",
 ]
-runtime = [
-    "absl-py>=2.3.1",
-    "dm-haiku==0.0.17",
-    "jax==0.10.2",
-    "rdkit==2026.3.3",
-    "tokamax==0.0.12",
-]
+runtime = ["alphafold3-colabfold[runtime]"]
 
 [tool.uv]
 package = true
