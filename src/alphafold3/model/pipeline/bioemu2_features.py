@@ -151,19 +151,27 @@ def ccd_template(ccd, code, remove_leaving=False):
     raise ValueError(f'{code} is not in the CCD')
   names = list(d['_chem_comp_atom.atom_id'])
   sym = list(d['_chem_comp_atom.type_symbol'])
-  try:
-    xyz = np.array([[float(v) for v in d['_chem_comp_atom.pdbx_model_Cartn_%s_ideal' % c]]
-                    for c in 'xyz'], dtype=float).T
-  except ValueError:
-    xyz = np.array([[float(v) for v in d['_chem_comp_atom.model_Cartn_%s' % c]]
-                    for c in 'xyz'], dtype=float).T
   keep = np.array([s.upper() not in ('H', 'D') for s in sym])   # mdtraj: D is hydrogen too
   if remove_leaving:
     keep &= np.array([f != 'Y' for f in d['_chem_comp_atom.pdbx_leaving_atom_flag']])
   old_to_new = np.full(len(names), -1)
   old_to_new[keep] = np.arange(keep.sum())
-  pos = xyz[keep]
-  pos = pos - pos.mean(0)
+  if keep.sum() == 1:
+    # A single heavy atom has no internal geometry: centering always gives zero,
+    # including ions whose CCD carries no ideal or model coordinates.
+    pos = np.zeros((1, 3), dtype=float)
+  else:
+    for field in ('pdbx_model_Cartn_%s_ideal', 'model_Cartn_%s'):
+      try:
+        pos = np.array([[float(v) for v in d['_chem_comp_atom.' + field % c]]
+                        for c in 'xyz'], dtype=float).T[keep]
+      except (KeyError, ValueError):
+        continue
+      if np.isfinite(pos).all():
+        break
+    else:
+      raise ValueError(f'{code} has no finite reference coordinates for multiple heavy atoms')
+    pos = pos - pos.mean(0)
   charge = np.array([0.0 if q in ('?', '.') else float(q) for q in d['_chem_comp_atom.charge']])[keep]
   b1 = d.get('_chem_comp_bond.atom_id_1') or []
   b2 = d.get('_chem_comp_bond.atom_id_2') or []
