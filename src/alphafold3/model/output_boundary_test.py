@@ -71,3 +71,15 @@ def test_shared_writer_rejects_no_samples(tmp_path, full_outputs, empty_seeds):
   with pytest.raises(ValueError, match='No inference samples'):
     inference.write_outputs(results, tmp_path, 'empty', model_name='bioemu2',
                             save_full_outputs=full_outputs, save_terms_of_use=False)
+
+
+def test_compact_writer_skips_full_confidence_serialization(tmp_path, structure_only_result, monkeypatch):
+  result, _ = structure_only_result
+
+  def unexpected_full_json(_self):
+    raise AssertionError('Compact output must not serialize full confidence arrays')
+
+  monkeypatch.setattr(confidence_types.StructureConfidenceFull, 'to_json', unexpected_full_json)
+  post_processing.write_output(result, tmp_path, name='compact', save_full_confidences=False)
+  assert (tmp_path / 'compact_summary_confidences.json').is_file()
+  assert not (tmp_path / 'compact_confidences.json').exists()

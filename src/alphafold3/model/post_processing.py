@@ -43,7 +43,7 @@ class ProcessedInferenceResult:
     structure_confidence_summary_json: Content of JSON file with structure
       confidences summary calculated from CIF file.
     structure_full_data_json: Content of JSON file with structure full
-      confidences calculated from CIF file.
+      confidences calculated from CIF file, or empty bytes when omitted.
     model_id: Identifier of the model that produced the inference result.
   """
 
@@ -59,6 +59,7 @@ def post_process_inference_result(
     inference_result: model.InferenceResult,
     *,
     fold_input: folding_input.Input | None = None,
+    save_full_confidences: bool = True,
 ) -> ProcessedInferenceResult:
   """Returns cif, confidence_1d_json, confidence_2d_json, mean_confidence_1d, and ranking confidence."""
 
@@ -96,7 +97,7 @@ def post_process_inference_result(
       )
       .to_json()
       .encode('utf-8')
-  )
+  ) if save_full_confidences else b''
   return ProcessedInferenceResult(
       cif=cif,
       mean_confidence_1d=float(mean_confidence_1d),
@@ -118,7 +119,8 @@ def write_output(
     save_full_confidences: bool = True,
 ) -> None:
   """Writes processed inference result to a directory."""
-  processed_result = post_process_inference_result(inference_result, fold_input=fold_input)
+  processed_result = post_process_inference_result(
+      inference_result, fold_input=fold_input, save_full_confidences=save_full_confidences)
 
   output_dir = epath.Path(output_dir)
   prefix = f'{name}_' if name is not None else ''
