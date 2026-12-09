@@ -511,7 +511,6 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
 def apply_query_letter_on_atomized(batch, fold_input):
   """An atomised protein residue's MSA query row and profile take the INPUT sequence letter, as of3 builds its query row
   from the sequence: PXZ written as G reads G there, where AF3's query row reads the CCD parent (none: UNK)."""
-  from alphafold3.common import folding_input
   from alphafold3.constants import residue_names
 
   layout = batch.get('token_atoms_layout')
@@ -519,7 +518,12 @@ def apply_query_letter_on_atomized(batch, fold_input):
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   # the sequence as typed: ProteinChain.sequence already swaps a modified position for its CCD parent (X for PXZ)
-  seqs = {c.id: getattr(c, '_sequence', c.sequence) for c in fold_input.chains if isinstance(c, folding_input.ProteinChain)}
+  numbering = fold_input.residue_numbering or {}
+  letters = {
+      (c.id, int(residue)): letter
+      for c in fold_input.protein_chains
+      for residue, letter in zip(numbering.get(c.id, range(1, len(c.sequence) + 1)), c._sequence, strict=True)
+  }
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
   standard = _standard_residues()
   mask = np.asarray(batch['ref_mask']).astype(bool)
@@ -530,11 +534,10 @@ def apply_query_letter_on_atomized(batch, fold_input):
     s = np.flatnonzero(mask[t])
     if not s.size or str(layout.res_name[t, s[0]]) in standard:
       continue
-    seq = seqs.get(str(layout.chain_id[t, s[0]]))
-    r = int(layout.res_id[t, s[0]]) - 1
-    if seq is None or not 0 <= r < len(seq):
+    letter = letters.get((str(layout.chain_id[t, s[0]]), int(layout.res_id[t, s[0]])))
+    if letter is None:
       continue
-    three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(seq[r], residue_names.UNK)
+    three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
     cls = vocab.index(three) if three in vocab else vocab.index(residue_names.UNK)
     old = int(msa[0, t])
     if old == cls:

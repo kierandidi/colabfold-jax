@@ -396,10 +396,10 @@ def annotate(inference_results, fold_input, ccd=None, mode=None):
   import os
   from alphafold3.model.pipeline import bioemu2_features as bf
   from alphafold3.model.pipeline import bioemu2_steering as st
-  from alphafold3.constants import chemical_components
+  from alphafold3.constants import decoded_ccd
   # the CCD the featuriser read (model_features._bioemu2_features), so the atom
   # names here are the ones the samples were written with
-  ccd = chemical_components.Ccd(user_ccd=fold_input.user_ccd)
+  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   mode = mode or os.environ.get('BIOEMU2_PHYSICALITY', 'high_quality')
   if mode not in (*THRESHOLDS, 'no_filter'):
     raise ValueError(f'BIOEMU2_PHYSICALITY={mode!r}: want {sorted(THRESHOLDS)} or no_filter')

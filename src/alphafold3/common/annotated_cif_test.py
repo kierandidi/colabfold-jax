@@ -1,0 +1,411 @@
+"""The shared adapter preserves numbered inputs and rejects unsupported conditioning."""
+
+import datetime
+import json
+
+import biotite.structure as struc
+import numpy as np
+import pytest
+
+pytest.importorskip('atomworks')
+from atomworks.io import CIFWriteConfig, atom_array_to_file
+from biotite.structure import concatenate
+from biotite.structure.info import residue
+from biotite.structure.io.pdbx import CIFCategory, CIFFile
+
+from alphafold3.common import annotated_cif, folding_input
+from alphafold3.common.annotated_cif import annotated_cif_to_input, explicit_bond_categories
+from alphafold3.constants import decoded_ccd
+from alphafold3.data.featurisation import featurise_input
+from alphafold3.model import model_registry
+from alphafold3.model.components import utils
+from alphafold3.model.pipeline import model_features
+
+
+@pytest.mark.parametrize('model', [*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS])
+@pytest.mark.parametrize('conditioning', ['none', 'coordinates', 'msa'])
+def test_annotated_input(tmp_path, model, conditioning):
+  residues = []
+  for number, code in zip((3, 6, 9), ('ALA', 'GLY', 'ALA'), strict=True):
+    atoms = residue(code)
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += number * 5
+    residues.append(atoms)
+  atoms = concatenate(residues)
+  selected = (atoms.res_id != 6) & np.isin(atoms.atom_name, ['N', 'CA', 'C', 'O'])
+  targets = atoms.coord[selected] + [13, -4, 2]
+  extra = {}
+  if conditioning == 'coordinates':
+    extra['condition_coordinate_1_atom'] = {
+        'idx0': np.flatnonzero(selected), **{f'val{i}': targets[:, i] for i in range(3)},
+    }
+  if conditioning == 'msa':
+    (tmp_path / 'chain.a3m').write_text('>query\nAGA\n')
+    extra['msa_paths_by_chain_id'] = {'A': 'chain.a3m'}
+  path = tmp_path / 'input.cif.zst'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True, extra_categories=extra))
+  spec = model_registry.get(model)
+  unsupported = ((not spec.supports_templates and conditioning == 'coordinates')
+                 or (not spec.msa_chain_types and conditioning == 'msa'))
+  if unsupported:
+    with pytest.raises(ValueError, match='has no encoder'):
+      annotated_cif_to_input(path, model=model)
+    return
+  result = annotated_cif_to_input(path, model=model, rng_seeds=(7,))
+  chain, = result.protein_chains
+  assert chain.sequence == 'AGA'
+  assert result.rng_seeds == (7,)
+  assert result.residue_numbering['A'] == (3, 6, 9)
+  assert chain.unpaired_msa == ('>query\nAGA\n' if conditioning == 'msa' else '')
+  if conditioning == 'coordinates':
+    template, = chain.templates
+    assert template.query_to_template_map == {0: 0, 2: 2}
+    block = CIFFile.deserialize(template.mmcif).block
+    sites = block['atom_site']
+    np.testing.assert_array_equal(block['entity_poly_seq']['num'].as_array(int), [1, 2, 3])
+    assert set(sites['label_seq_id'].as_array(int)) == {1, 3}
+    observed = np.column_stack([sites[f'Cartn_{axis}'].as_array(float) for axis in 'xyz'])
+    np.testing.assert_allclose(observed, targets, atol=0.001)
+  else:
+    assert not chain.templates
+
+
+@pytest.mark.parametrize('code', ['DA', 'MG'])
+def test_reject_msa_for_unsupported_chain(tmp_path, code):
+  atoms = residue(code)
+  atoms = atoms[atoms.element != 'H']
+  atoms.chain_id[:] = 'A'
+  (tmp_path / 'chain.a3m').write_text('>query\nA\n')
+  path = tmp_path / 'input.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(
+      include_entity_categories=True,
+      extra_categories={'msa_paths_by_chain_id': {'A': 'chain.a3m'}},
+  ))
+  with pytest.raises(ValueError, match='MSAs are supported only for protein and RNA chains'):
+    annotated_cif_to_input(path)
+
+
+@pytest.mark.parametrize('order', [struc.BondType.SINGLE, struc.BondType.DOUBLE, struc.BondType.COORDINATION])
+@pytest.mark.parametrize('kind', ['protein', 'dna', 'rna'])
+def test_model_positions_preserve_unlinked_gaps(order, kind):
+  atoms = struc.AtomArray(6)
+  atoms.chain_id[:] = 'A'
+  atoms.res_id = np.repeat([3, 6, 9], 2)
+  atoms.atom_name = np.tile(['N', 'C'] if kind == 'protein' else ['P', "O3'"], 3)
+  atoms.bonds = struc.BondList(6, np.array([[2, 1, order]]))
+  chain = (folding_input.ProteinChain(id='A', sequence='AAA', ptms=()) if kind == 'protein'
+           else getattr(folding_input, kind.title() + 'Chain')(id='A', sequence='AAA', modifications=()))
+  inp = folding_input.Input(name='gaps', rng_seeds=(1,), chains=[chain],
+      residue_numbering={'A': (3, 6, 9)})
+  expected = (1, 2, 5) if order == struc.BondType.SINGLE else (1, 4, 7)
+  assert annotated_cif._model_residue_numbering(atoms, inp) == {'A': expected}
+
+
+def _numbering_fixture():
+  residues = []
+  for chain, codes in [('A', ['ALA', 'SEP', 'GLY']), ('B', ['ALA', 'GLY'])]:
+    for number, code in enumerate(codes, 1):
+      atoms = residue(code)
+      atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+      atoms.chain_id[:] = chain
+      atoms.res_id[:] = number
+      atoms.coord += [number * 5, 20 * (chain == 'B'), 0]
+      residues.append(atoms)
+  source = concatenate(residues)
+  for chain, length in [('A', 3), ('B', 2)]:
+    for number in range(1, length):
+      left = np.flatnonzero((source.chain_id == chain) & (source.res_id == number) & (source.atom_name == 'C'))[0]
+      right = np.flatnonzero((source.chain_id == chain) & (source.res_id == number + 1) & (source.atom_name == 'N'))[0]
+      source.bonds.add_bond(left, right, struc.BondType.SINGLE)
+  return source
+
+
+@pytest.mark.parametrize('code,letter', [('SEP', 'S'), ('TPO', 'T'), ('PCA', 'Q'), ('CA', '?')])
+def test_generated_reference_preserves_ccd_one_letter_code(tmp_path, code, letter):
+  atoms = residue(code)
+  atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+  atoms.chain_id[:] = 'A'
+  path = tmp_path / 'modified.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
+  inp = annotated_cif_to_input(path, model='protenix2')
+  ccd = CIFFile.deserialize(inp.user_ccd)
+  assert ccd[code]['chem_comp']['one_letter_code'].as_item() == letter
+
+
+@pytest.mark.parametrize('letter', ['X', '?', '.'])
+def test_authored_reference_one_letter_code_takes_precedence(letter):
+  atoms = residue('SEP')
+  atoms.chain_id[:] = 'A'
+  source = CIFCategory({'id': ['SEP'], 'one_letter_code': [letter]})
+  ccd = CIFFile.deserialize(annotated_cif._build_user_ccd_string(atoms, source_chem_comp=source))
+  assert ccd['SEP']['chem_comp']['one_letter_code'].as_item() == letter
+
+
+def test_custom_shadow_does_not_inherit_named_ccd_one_letter_code():
+  from atomworks.io.utils.atom_array_plus import as_atom_array
+  atoms = as_atom_array(residue('SEP'))
+  atoms.chain_id[:] = 'A'
+  reference = atoms.copy()
+  reference.set_annotation('charge', np.zeros(len(reference), dtype=int))
+  reference.charge[reference.atom_name == 'P'] = 1
+  atoms._custom_ccd_registry = {'SEP': reference}
+  ccd = CIFFile.deserialize(annotated_cif._build_user_ccd_string(atoms))
+  assert 'one_letter_code' not in ccd['SEP']['chem_comp']
+
+
+@pytest.mark.parametrize('model', list(model_registry.MODEL_SPECS))
+def test_authored_numbering_preserves_model_features(tmp_path, model):
+  source = _numbering_fixture()
+  spec = model_registry.get(model)
+  (tmp_path / 'chain.a3m').write_text('>query\nASG\n>hit\nATG\n')
+  batches = []
+  for scale in (1, 3):
+    atoms = source.copy()
+    atoms.res_id *= scale
+    extra = explicit_bond_categories(atoms)
+    if spec.msa_chain_types:
+      extra['msa_paths_by_chain_id'] = {'A': 'chain.a3m'}
+    if spec.supports_templates:
+      selected = np.flatnonzero(atoms.chain_id == 'B')
+      extra['condition_coordinate_1_atom'] = {
+          'idx0': selected, **{f'val{i}': atoms.coord[selected, i] for i in range(3)}}
+    path = tmp_path / f'input_{scale}.cif'
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True, extra_categories=extra))
+    inp = annotated_cif_to_input(path, model=model, name='numbered', rng_seeds=(7,))
+    spec = model_registry.get(model)
+    inp = model_features.prepare_input(inp, spec)
+    ccd = decoded_ccd.get_ccd(user_ccd=inp.user_ccd)
+    def featurise():
+      return featurise_input(inp, ccd, buckets=(64,),
+          ref_max_modified_date=datetime.date(2021, 9, 30), **model_registry.featurise_kwargs(spec))
+    batch = model_features.apply(featurise()[0], spec, refeaturise=featurise,
+        fold_input=inp, has_msa=bool(spec.msa_chain_types), seed=7,
+        lm_pair=np.arange(25, dtype=np.float32).reshape(5, 5, 1), lm_pair_input_order=True)
+    authored = batch['residue_index'].copy()
+    batches.append(utils.remove_invalidly_typed_feats(batch))
+    np.testing.assert_array_equal(batch['residue_index'], authored)
+    assert set(batch['empty_output_struc'].item().res_id) == {scale, 2 * scale, 3 * scale}
+  assert batches[0].keys() == batches[1].keys()
+  for key in batches[0]:
+    np.testing.assert_array_equal(batches[0][key], batches[1][key], err_msg=key)
+
+
+@pytest.mark.parametrize('model', list(model_registry.AF2_SPECS))
+@pytest.mark.parametrize('link', ['peptide', 'disulfide', 'cycle', 'double', 'absent'])
+def test_af2_preserves_explicit_chemistry(tmp_path, model, link):
+  residues = []
+  for number in (3, 6, 9):
+    atoms = residue('CYS')
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += number * 5
+    residues.append(atoms)
+  atoms = concatenate(residues)
+  endpoints = {'peptide': ((3, 'C'), (6, 'N')), 'double': ((3, 'C'), (6, 'N')),
+               'disulfide': ((3, 'SG'), (9, 'SG')), 'cycle': ((9, 'C'), (3, 'N'))}
+  if link != 'absent':
+    indices = [np.flatnonzero((atoms.res_id == n) & (atoms.atom_name == a))[0]
+               for n, a in endpoints[link]]
+    atoms.bonds.add_bond(*indices, struc.BondType.DOUBLE if link == 'double' else struc.BondType.SINGLE)
+  path = tmp_path / 'input.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(
+      include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
+  if link not in ('peptide', 'absent'):
+    with pytest.raises(ValueError, match='AlphaFold 2 is protein-only'):
+      annotated_cif_to_input(path, model=model)
+    return
+  inp = annotated_cif_to_input(path, model=model)
+  assert not inp.bonded_atom_pairs
+  assert inp.residue_numbering['A'] == (3, 6, 9)
+  assert inp.model_residue_numbering['A'] == ((1, 2, 5) if link == 'peptide' else (1, 4, 7))
+
+
+@pytest.mark.parametrize('model', ['bioemu2', 'chai1', 'boltz2', 'intellifold2', 'rosettafold3'])
+def test_reject_supplied_rna_alignment(tmp_path, model):
+  atoms = residue('A')
+  atoms = atoms[atoms.element != 'H']
+  atoms.chain_id[:] = 'R'
+  (tmp_path / 'rna.a3m').write_text('>query\nA\n')
+  path = tmp_path / 'rna.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories={'msa_paths_by_chain_id': {'R': 'rna.a3m'}}))
+  with pytest.raises(ValueError, match='no encoder for supplied RNA MSAs'):
+    annotated_cif_to_input(path, model=model)
+
+
+@pytest.mark.parametrize('model', ['openfold3', 'openbind0'])
+def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, model):
+  residues = []
+  for number, code in enumerate(('CYS', 'ALA', 'CYS'), 1):
+    atoms = residue(code)
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += number * 5
+    residues.append(atoms)
+  atoms = concatenate(residues)
+  for a, b in (((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N')), ((1, 'SG'), (3, 'SG'))):
+    indices = [np.flatnonzero((atoms.res_id == n) & (atoms.atom_name == name))[0] for n, name in (a, b)]
+    atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  path = tmp_path / 'disulfide.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=explicit_bond_categories(atoms)))
+  inp = annotated_cif_to_input(path, model=model)
+  chain, = inp.protein_chains
+  assert chain._sequence == 'CAC'  # Query sequence, before modifications become X.
+  assert {pos for _, pos in chain.ptms} == {1, 3}
+  assert all(parent == 'CYS' for _, parent in inp.residue_type_aliases)
+  assert (('A', 1, 'SG'), ('A', 3, 'SG')) in inp.bonded_atom_pairs
+
+
+@pytest.mark.parametrize('model', ['boltz2', 'chai1', 'bioemu2'])
+@pytest.mark.parametrize('backbone,disulfide', [(True, None), (True, 2), (False, 2), (True, 3)])
+def test_reject_collapsed_residue_pair_links(tmp_path, model, backbone, disulfide):
+  residues = []
+  for number in range(1, 4):
+    atoms = residue('CYS')
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += number * 8
+    residues.append(atoms)
+  atoms = concatenate(residues)
+  links = [((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N'))] if backbone else []
+  if disulfide:
+    links.append(((1, 'SG'), (disulfide, 'SG')))
+  for pair in links:
+    indices = [np.flatnonzero((atoms.res_id == n) & (atoms.atom_name == name))[0] for n, name in pair]
+    atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  path = tmp_path / 'links.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=explicit_bond_categories(atoms)))
+  if disulfide == 2:
+    # AtomWorks supplies ordinary peptide links even when the source omits them.
+    with pytest.raises(ValueError, match=f'{model} cannot represent multiple atom links.*A:1 and A:2'):
+      annotated_cif_to_input(path, model=model)
+  else:
+    inp = annotated_cif_to_input(path, model=model)
+    if disulfide:
+      assert (('A', 1, 'SG'), ('A', disulfide, 'SG')) in inp.bonded_atom_pairs
+
+
+@pytest.mark.parametrize('model', [name for name in (*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS)
+                                  if model_registry.get(name).supports_templates])
+def test_short_coordinate_templates_reach_features(tmp_path, model):
+  residues = []
+  for number in range(1, 4):
+    atoms = residue('ALA')
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += [number * 8, number * 3, 0]
+    residues.append(atoms)
+  atoms = concatenate(residues)
+  targets = atoms.coord + [13, -4, 2]
+  path = tmp_path / 'short_template.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories={'condition_coordinate_1_atom': {
+          'idx0': np.arange(len(atoms)), **{f'val{i}': targets[:, i] for i in range(3)},
+      }}))
+  spec = model_registry.get(model)
+  inp = model_features.prepare_input(annotated_cif_to_input(path, model=model), spec)
+  batch = featurise_input(inp, decoded_ccd.get_ccd(user_ccd=inp.user_ccd), buckets=(64,),
+                         **model_registry.featurise_kwargs(spec))[0]
+  np.testing.assert_array_equal(batch['template_atom_mask'][0, :3, :5], np.ones((3, 5)))
+  np.testing.assert_allclose(batch['template_atom_positions'][0, :3, 1],
+                             targets[atoms.atom_name == 'CA'], atol=.001)
+
+
+def test_rf3_retinal_atomization_preserves_peptide_edges():
+  from alphafold3.model import feat_batch
+  from alphafold3.model.network import evoformer
+
+  inp = folding_input.Input(name='retinal', rng_seeds=(1,), chains=[
+      folding_input.ProteinChain(id='A', sequence='AKV', ptms=(),
+                                 unpaired_msa='', paired_msa='', templates=()),
+      folding_input.Ligand(id='P', ccd_ids=('RET',)),
+  ], residue_numbering={'A': (206, 207, 208)}, bonded_atom_pairs=(
+      (('A', 206, 'C'), ('A', 207, 'N')),
+      (('A', 207, 'C'), ('A', 208, 'N')),
+      (('A', 207, 'NZ'), ('P', 1, 'C15')),
+  ))
+  spec = model_registry.get('rosettafold3')
+  inp = model_features.prepare_input(inp, spec)
+  ccd = decoded_ccd.get_ccd(user_ccd=inp.user_ccd)
+  def featurise():
+    return featurise_input(inp, ccd, buckets=(64,), **model_registry.featurise_kwargs(spec))
+  batch = model_features.apply(featurise()[0], spec, refeaturise=featurise,
+                              fold_input=inp, has_msa=False, seed=1)
+  layout = batch['token_atoms_layout'].item()
+  token_of = {(str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])): t
+              for t, s in zip(*np.nonzero(batch['ref_mask']))}
+  consumed = np.asarray(evoformer.token_bond_matrix(
+      feat_batch.Batch.from_data_dict(utils.remove_invalidly_typed_feats(batch)), symmetrize=True))
+  for left, right in inp.bonded_atom_pairs:
+    a, b = token_of[left], token_of[right]
+    assert consumed[a, b] == consumed[b, a] == 1
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'chai1', 'rosettafold3', 'boltz2', 'af2_ptm'])
+@pytest.mark.parametrize('code,atom_name', [('ALA', 'O'), ('ALA', 'CA'), ('GLY', 'CA')])
+def test_sparse_coordinate_geometry_refusals(tmp_path, model, code, atom_name):
+  atoms = residue(code)
+  atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+  atoms.chain_id[:] = 'A'
+  selected = np.flatnonzero(atoms.atom_name == atom_name)
+  path = tmp_path / 'sparse.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories={'condition_coordinate_1_atom': {
+          'idx0': selected, **{f'val{i}': atoms.coord[selected, i] for i in range(3)},
+      }}))
+  unsupported = atom_name == 'O' or (code == 'ALA' and model not in ('rosettafold3', 'boltz2'))
+  if unsupported:
+    with pytest.raises(ValueError, match=f'{model} cannot consume coordinate geometry for chain A'):
+      annotated_cif_to_input(path, model=model)
+  else:
+    assert annotated_cif_to_input(path, model=model).protein_chains[0].templates
+
+
+
+
+@pytest.mark.parametrize('suffix', ['.cif', '.cif.gz', '.cif.zst'])
+def test_prepared_input_keeps_reference_only_leaving_atoms(tmp_path, suffix):
+  protein = residue('ASN')
+  protein = protein[(protein.element != 'H') & (protein.atom_name != 'OXT')]
+  protein.chain_id[:] = 'A'
+  ligand = residue('NAG')
+  ligand = ligand[(ligand.element != 'H') & (ligand.atom_name != 'O1')]
+  ligand.chain_id[:] = 'B'
+  atoms = concatenate([protein, ligand])
+  left = np.flatnonzero((atoms.chain_id == 'A') & (atoms.atom_name == 'ND2'))[0]
+  right = np.flatnonzero((atoms.chain_id == 'B') & (atoms.atom_name == 'C1'))[0]
+  atoms.bonds.add_bond(left, right, struc.BondType.SINGLE)
+  source = tmp_path / 'glycan.cif'
+  atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=explicit_bond_categories(atoms)))
+  path = tmp_path / ('prepared' + suffix)
+  plain = annotated_cif_to_input(source, model='boltz2', rng_seeds=(1,))
+  written = annotated_cif_to_input(source, model='boltz2', rng_seeds=(1,), prepared_path=path)
+  normalized = []
+  for inp in (plain, written):
+    data = json.loads(inp.to_json())
+    ccd = CIFFile.deserialize(data['userCCD'])
+    for component in ccd.values():
+      # AtomWorks stamps each export; this metadata is not model conditioning.
+      if 'entry' in component and 'time' in component['entry']:
+        del component['entry']['time']
+    data['userCCD'] = ccd.serialize()
+    normalized.append(data)
+  assert normalized[0] == normalized[1]
+  block = annotated_cif.read_any(path).block
+  assert block['atom_site'].row_count == len(atoms)
+  assert 'O1' not in block['atom_site']['label_atom_id'].as_array(str)
+  code = written.ligands[0].ccd_ids[0]
+  ccd_atoms = block['chem_comp_atom']
+  reference_o1 = ((ccd_atoms['comp_id'].as_array(str) == code)
+                  & (ccd_atoms['atom_id'].as_array(str) == 'O1'))
+  assert reference_o1.sum() == 1
+  assert ccd_atoms['pdbx_leaving_atom_flag'].as_array(str)[reference_o1].item() == 'Y'

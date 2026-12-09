@@ -87,7 +87,7 @@ def atom37_to_token_atoms(atom37, batch, per_residue=None):
   return coords, values
 
 
-def predicted_structure(af2_outputs, batch):
+def predicted_structure(af2_outputs, batch, *, model_residue_index=None):
   '''AF2's raw output dict + the featurised batch -> a Structure.
 
   The b-factor column carries AF2's pLDDT, which is what AlphaFold itself writes
@@ -108,5 +108,28 @@ def predicted_structure(af2_outputs, batch):
     plddt = ((e / e.sum(-1, keepdims=True)) * bins).sum(-1)
 
   coords, b_factors = atom37_to_token_atoms(atom37, batch, per_residue=plddt)
-  return af3_model.predicted_structure_from_coords(
+  predicted = af3_model.predicted_structure_from_coords(
       coords[None], batch, predicted_lddt=b_factors[None])
+  # AF2's ordinary peptide bonds are implicit in its sequence input. Write
+  # them explicitly when authored labels have gaps, so reading the mmCIF does
+  # not lose the network's connectivity. Genuine cropped gaps stay unlinked.
+  if model_residue_index is not None:
+    layout = batch.convert_model_output.token_atoms_layout
+    chains = np.asarray(layout.chain_id)[:, 0]
+    residues = np.asarray(batch.token_features.residue_index)
+    positions = np.asarray(model_residue_index)
+    real = np.flatnonzero(np.asarray(batch.token_features.mask))
+    existing = {frozenset((str(atom['chain_id']), int(atom['res_id']), str(atom['atom_name']))
+                         for atom in (bond.from_atom, bond.dest_atom))
+                for bond in predicted.iter_bonds()}
+    pairs = []
+    for left, right in zip(real, real[1:]):
+      if chains[left] != chains[right] or positions[right] != positions[left] + 1:
+        continue
+      pair = ((str(chains[left]), int(residues[left]), 'C'),
+              (str(chains[right]), int(residues[right]), 'N'))
+      if frozenset(pair) not in existing:
+        pairs.append(pair)
+    if pairs:
+      predicted = predicted.add_bonds(pairs, bond_type='covale')
+  return predicted
