@@ -454,23 +454,46 @@ def test_rf3_retinal_atomization_preserves_peptide_edges():
 
 
 @pytest.mark.parametrize('model', ['alphafold3', 'chai1', 'rosettafold3', 'boltz2', 'af2_ptm'])
-@pytest.mark.parametrize('code,atom_name', [('ALA', 'O'), ('ALA', 'CA'), ('GLY', 'CA')])
+@pytest.mark.parametrize('code,atom_name', [('ALA', 'O'), ('ALA', 'CA'), ('GLY', 'CA'),
+                                          ('MSE', 'SE'), ('SEP', 'P'), ('TPO', 'O1P')])
 def test_sparse_coordinate_geometry_refusals(tmp_path, model, code, atom_name):
   atoms = residue(code)
   atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+  atoms.res_id[:] = 2
+  if code in ('MSE', 'SEP', 'TPO'):
+    flanks = [residue('ALA'), residue('GLY')]
+    for number, flank in zip((1, 3), flanks, strict=True):
+      flank.res_id[:] = number
+    atoms = concatenate([flanks[0], atoms, flanks[1]])
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    for number in (1, 2):
+      left = np.flatnonzero((atoms.res_id == number) & (atoms.atom_name == 'C'))[0]
+      right = np.flatnonzero((atoms.res_id == number + 1) & (atoms.atom_name == 'N'))[0]
+      atoms.bonds.add_bond(left, right, struc.BondType.SINGLE)
   atoms.chain_id[:] = 'A'
-  selected = np.flatnonzero(atoms.atom_name == atom_name)
+  selected = np.flatnonzero((atoms.res_id == 2) & (atoms.atom_name == atom_name))
   path = tmp_path / 'sparse.cif'
   atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
       extra_categories={'condition_coordinate_1_atom': {
           'idx0': selected, **{f'val{i}': atoms.coord[selected, i] for i in range(3)},
       }}))
   unsupported = atom_name == 'O' or (code == 'ALA' and model not in ('rosettafold3', 'boltz2'))
-  if unsupported:
+  if code in ('SEP', 'TPO') and model != 'rosettafold3':
+    with pytest.raises(ValueError, match='No encodable template atoms'):
+      annotated_cif_to_input(path, model=model)
+  elif code == 'MSE' and model == 'af2_ptm':
+    with pytest.raises(ValueError, match='AlphaFold 2 is protein-only'):
+      annotated_cif_to_input(path, model=model)
+  elif unsupported:
     with pytest.raises(ValueError, match=f'{model} cannot consume coordinate geometry for chain A'):
       annotated_cif_to_input(path, model=model)
   else:
-    assert annotated_cif_to_input(path, model=model).protein_chains[0].templates
+    template, = annotated_cif_to_input(path, model=model).protein_chains[0].templates
+    sites = CIFFile.deserialize(template.mmcif).block['atom_site']
+    assert sites['label_atom_id'].as_array(str).tolist() == [atom_name]
+    np.testing.assert_allclose(
+        np.column_stack([sites[f'Cartn_{axis}'].as_array(float) for axis in 'xyz']),
+        atoms.coord[selected], atol=.001)
 
 
 
