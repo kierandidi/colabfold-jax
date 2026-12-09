@@ -33,6 +33,15 @@ class ChemicalComponentsIoTest(unittest.TestCase):
     self.assertIn(self.path.read_bytes(), payloads)
     self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+  def test_published_file_has_the_umask_mode_not_mkstemps_0600(self):
+    import os
+    old = os.umask(0o027)
+    try:
+      cc.write_atomic(self.path, lambda handle: handle.write(b'x'))
+    finally:
+      os.umask(old)
+    self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
+
   def test_failed_write_preserves_existing_file_and_cleans_staging(self):
     self.path.write_bytes(b'complete CCD')
 

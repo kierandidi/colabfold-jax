@@ -46,12 +46,32 @@ _CCD_PICKLE_FILE = resources.filename(
 _INDEX_VERSION = (2, sys.version_info[:2])
 
 
+def _umask() -> int:
+  """The process umask, read without changing it where the OS allows."""
+  try:
+    with open('/proc/self/status') as f:
+      for line in f:
+        if line.startswith('Umask:'):
+          return int(line.split()[1], 8)
+  except (OSError, ValueError):
+    pass
+  mask = os.umask(0o022)   # no read-only query elsewhere: set and put back
+  os.umask(mask)
+  return mask
+
+
 def write_atomic(path: os.PathLike[str], write) -> None:
-  """Publishes a complete file, with private staging for each thread/process."""
+  """Publishes a complete file, with private staging for each thread/process.
+
+  mkstemp creates its file 0600; the published file gets the mode an ordinary
+  open() would have given it (0666 less the umask), or a CCD pickle or index
+  written by one user of a shared install is unreadable to every other.
+  """
   fd, tmp = tempfile.mkstemp(
       prefix=os.path.basename(path) + '.', suffix='.tmp',
       dir=os.path.dirname(path) or '.')
   try:
+    os.fchmod(fd, 0o666 & ~_umask())
     with os.fdopen(fd, 'wb') as f:
       write(f)
     os.replace(tmp, path)
