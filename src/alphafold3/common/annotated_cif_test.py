@@ -256,3 +256,30 @@ def test_reject_collapsed_residue_pair_links(tmp_path, model, backbone, disulfid
     inp = annotated_cif_to_input(path, model=model)
     if disulfide:
       assert (('A', 1, 'SG'), ('A', disulfide, 'SG')) in inp.bonded_atom_pairs
+
+
+@pytest.mark.parametrize('model', [name for name in (*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS)
+                                  if model_registry.get(name).supports_templates])
+def test_short_coordinate_templates_reach_features(tmp_path, model):
+  residues = []
+  for number in range(1, 4):
+    atoms = residue('ALA')
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += [number * 8, number * 3, 0]
+    residues.append(atoms)
+  atoms = concatenate(residues)
+  targets = atoms.coord + [13, -4, 2]
+  path = tmp_path / 'short_template.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories={'condition_coordinate_1_atom': {
+          'idx0': np.arange(len(atoms)), **{f'val{i}': targets[:, i] for i in range(3)},
+      }}))
+  spec = model_registry.get(model)
+  inp = model_features.prepare_input(annotated_cif_to_input(path, model=model), spec)
+  batch = featurise_input(inp, decoded_ccd.get_ccd(user_ccd=inp.user_ccd), buckets=(64,),
+                         **model_registry.featurise_kwargs(spec))[0]
+  np.testing.assert_array_equal(batch['template_atom_mask'][0, :3, :5], np.ones((3, 5)))
+  np.testing.assert_allclose(batch['template_atom_positions'][0, :3, 1],
+                             targets[atoms.atom_name == 'CA'], atol=.001)

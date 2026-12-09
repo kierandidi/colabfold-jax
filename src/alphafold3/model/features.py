@@ -844,7 +844,6 @@ class Templates:
       # Don't compute features for chains not included in the crop, or ligands.
       skip_chain = (
           chain_type != mmcif_names.PROTEIN_CHAIN
-          or chain_num_tokens <= 4  # not cache filled
           or chain_id not in nonempty_chain_ids
       )
 
