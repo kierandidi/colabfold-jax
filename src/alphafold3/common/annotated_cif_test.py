@@ -290,7 +290,8 @@ def test_rf3_retinal_atomization_preserves_peptide_edges():
   from alphafold3.model.network import evoformer
 
   inp = folding_input.Input(name='retinal', rng_seeds=(1,), chains=[
-      folding_input.ProteinChain(id='A', sequence='AKV', ptms=()),
+      folding_input.ProteinChain(id='A', sequence='AKV', ptms=(),
+                                 unpaired_msa='', paired_msa='', templates=()),
       folding_input.Ligand(id='P', ccd_ids=('RET',)),
   ], residue_numbering={'A': (206, 207, 208)}, bonded_atom_pairs=(
       (('A', 206, 'C'), ('A', 207, 'N')),
