@@ -364,3 +364,33 @@ def test_chai_backbone_template_geometry_survives_without_cb():
   positions[1] += [7, 11, 3]
   shifted = transformed.apply(params, jax.random.PRNGKey(2), jnp.asarray(positions))
   assert float(jnp.max(jnp.abs(original - shifted))) > 1e-4
+
+
+@pytest.mark.parametrize('suffix', ['.cif', '.cif.zst'])
+def test_prepared_input_keeps_reference_only_leaving_atoms(tmp_path, suffix):
+  protein = residue('ASN')
+  protein = protein[(protein.element != 'H') & (protein.atom_name != 'OXT')]
+  protein.chain_id[:] = 'A'
+  ligand = residue('NAG')
+  ligand = ligand[(ligand.element != 'H') & (ligand.atom_name != 'O1')]
+  ligand.chain_id[:] = 'B'
+  atoms = concatenate([protein, ligand])
+  left = np.flatnonzero((atoms.chain_id == 'A') & (atoms.atom_name == 'ND2'))[0]
+  right = np.flatnonzero((atoms.chain_id == 'B') & (atoms.atom_name == 'C1'))[0]
+  atoms.bonds.add_bond(left, right, struc.BondType.SINGLE)
+  source = tmp_path / 'glycan.cif'
+  atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=explicit_bond_categories(atoms)))
+  path = tmp_path / ('prepared' + suffix)
+  plain = annotated_cif_to_input(source, model='boltz2', rng_seeds=(1,))
+  written = annotated_cif_to_input(source, model='boltz2', rng_seeds=(1,), prepared_path=path)
+  assert written.to_json() == plain.to_json()
+  block = annotated_cif.read_any(path).block
+  assert block['atom_site'].row_count == len(atoms)
+  assert 'O1' not in block['atom_site']['label_atom_id'].as_array(str)
+  code = written.ligands[0].ccd_ids[0]
+  ccd_atoms = block['chem_comp_atom']
+  reference_o1 = ((ccd_atoms['comp_id'].as_array(str) == code)
+                  & (ccd_atoms['atom_id'].as_array(str) == 'O1'))
+  assert reference_o1.sum() == 1
+  assert ccd_atoms['pdbx_leaving_atom_flag'].as_array(str)[reference_o1].item() == 'Y'

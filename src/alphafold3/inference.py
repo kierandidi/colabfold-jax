@@ -1248,6 +1248,9 @@ def _resolve_esm(use_esm, fold_input, model_runner):
   sequences = _protein_sequences(fold_input)
 
   if model_name == 'chai1':
+    if not sequences:
+      # The ESM2 projection has no bias, so no protein rows contribute zero.
+      return None, None
     print('Running the ESM2 tower for chai-1...')
     # Rows follow input-chain order; model_features maps them to cleaned batch
     # tokens by chain ID and residue index.

@@ -77,6 +77,17 @@ def test_chai_language_model_is_automatic(monkeypatch):
   assert inference._resolve_esm(False, inp, SimpleNamespace(model_name='chai1')) == (None, None)
 
 
+def test_chai_skips_language_tower_without_protein(monkeypatch):
+  def unexpected(*args, **kwargs):
+    raise AssertionError('RNA and ligands must not invoke the protein language tower')
+  monkeypatch.setattr(esm, 'embed', unexpected)
+  inp = folding_input.Input(name='rna', chains=[
+      folding_input.RnaChain(id='R', sequence='AC', modifications=()),
+      folding_input.Ligand(id='L', ccd_ids=('MG',)),
+  ], rng_seeds=(1,))
+  assert inference._resolve_esm(None, inp, SimpleNamespace(model_name='chai1')) == (None, None)
+
+
 def test_af2_network_positions_do_not_replace_output_labels(monkeypatch):
   from alphafold3.af2.inference import AF2ModelRunner
   from alphafold3.model import feat_batch

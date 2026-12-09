@@ -708,6 +708,33 @@ def _validate_residue_pair_bonds(atoms: AtomArray, model: str) -> None:
         seen.add(pair)
 
 
+def _write_prepared_input(atoms: AtomArray, path: Path, user_ccd: str | None) -> None:
+    """Write requested atom sites with the same reference CCD used by the model."""
+    extra = explicit_bond_categories(atoms)
+    options = dict(id='prepared_input', include_entity_categories=True)
+    if user_ccd:
+        original = CIFFile.deserialize(atom_array_to_file(
+            atoms, config=CIFWriteConfig(**options, extra_categories=extra))).block
+        references = CIFFile.deserialize(user_ccd)
+        for category, id_field in (('chem_comp', 'id'), ('chem_comp_atom', 'comp_id'),
+                                   ('chem_comp_bond', 'comp_id')):
+            parts = [block[category] for block in references.values() if category in block]
+            if not parts:
+                continue
+            replaced = set(np.concatenate([part[id_field].as_array(str) for part in parts]))
+            if category in original:
+                prior = original[category]
+                keep = ~np.isin(prior[id_field].as_array(str), list(replaced))
+                parts.insert(0, CIFCategory({key: value.as_array(str)[keep] for key, value in prior.items()}))
+            fields = list(dict.fromkeys(key for part in parts for key in part))
+            extra[category] = {
+                key: np.concatenate([part[key].as_array(str) if key in part
+                                     else np.full(part.row_count, '?') for part in parts])
+                for key in fields
+            }
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(**options, extra_categories=extra))
+
+
 def annotated_cif_to_input(
     path: str | Path,
     *,
@@ -807,15 +834,7 @@ def annotated_cif_to_input(
     if prepared_path is not None:
         prepared_path = Path(prepared_path)
         prepared_path.parent.mkdir(parents=True, exist_ok=True)
-        atom_array_to_file(
-            atoms,
-            prepared_path,
-            config=CIFWriteConfig(
-                id="prepared_input",
-                include_entity_categories=True,
-                extra_categories=explicit_bond_categories(atoms),
-            ),
-        )
+        _write_prepared_input(atoms, prepared_path, user_ccd)
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
