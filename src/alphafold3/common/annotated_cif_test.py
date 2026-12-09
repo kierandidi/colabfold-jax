@@ -51,7 +51,10 @@ def test_annotated_input(tmp_path, model, conditioning):
   if conditioning == 'coordinates':
     template, = chain.templates
     assert template.query_to_template_map == {0: 0, 2: 2}
-    sites = CIFFile.deserialize(template.mmcif).block['atom_site']
+    block = CIFFile.deserialize(template.mmcif).block
+    sites = block['atom_site']
+    np.testing.assert_array_equal(block['entity_poly_seq']['num'].as_array(int), [1, 2, 3])
+    assert set(sites['label_seq_id'].as_array(int)) == {1, 3}
     observed = np.column_stack([sites[f'Cartn_{axis}'].as_array(float) for axis in 'xyz'])
     np.testing.assert_allclose(observed, targets, atol=0.001)
   else:

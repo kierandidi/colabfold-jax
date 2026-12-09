@@ -272,6 +272,8 @@ def _coordinate_templates(
 
         query_indices = np.where(residue_is_templated_any)[0].tolist()
         template_atoms = chain_atoms.copy()
+        # Template indices address sequence positions, including rows without selected atoms.
+        template_atoms.res_id = get_all_residue_positions(template_atoms) + 1
         template_atoms.coord[chain_template_mask] = template_atoms.get_annotation(
             "condition_coordinate_1_atom"
         )[chain_template_mask]
