@@ -421,18 +421,17 @@ def _read_cache(cache):
   and the OS is better at that than we are. Opening costs nothing measurable.
   """
   stamp = os.path.join(cache, 'MANIFEST')
-  if not os.path.exists(stamp):
-    return None
-  keys = open(stamp).read().split('\n')
-  out = {}
-  for key in keys:
-    if not key:
-      continue
-    f = os.path.join(cache, key.replace('/', '__') + '.npy')
-    if not os.path.exists(f):
+  try:
+    with open(stamp) as fh:
+      keys = [key for key in fh.read().split('\n') if key]
+    if not keys:
       return None
-    out[key] = np.load(f, mmap_mode='r')
-  return out
+    return {key: np.load(os.path.join(cache, key.replace('/', '__') + '.npy'),
+                         mmap_mode='r') for key in keys}
+  except (OSError, ValueError, EOFError):
+    # A truncated array or a concurrent cache replacement is a cache miss,
+    # just like a missing manifest. The compressed source remains authoritative.
+    return None
 
 
 def _write_cache(cache, params):
@@ -444,24 +443,36 @@ def _write_cache(cache, params):
   frame cannot be parallelised, so the only way not to pay it repeatedly is not
   to repeat it.
 
-  Written to a temporary directory and renamed, so an interrupted write leaves
-  no half-cache for the next run to trust.
+  Writers serialize publication and reuse a cache another writer completed.
+  Each write owns its temporary directory; damaged publications are preserved
+  for diagnosis before a complete replacement is published.
   """
+  import fcntl
   import shutil
-  tmp = cache + '.partial'
-  shutil.rmtree(tmp, ignore_errors=True)
-  os.makedirs(tmp, exist_ok=True)
+  import tempfile
+  import uuid
+
+  tmp = None
   try:
-    for key, arr in params.items():
-      np.save(os.path.join(tmp, key.replace('/', '__') + '.npy'), np.asarray(arr))
-    with open(os.path.join(tmp, 'MANIFEST'), 'w') as fh:
-      fh.write('\n'.join(params))
-    shutil.rmtree(cache, ignore_errors=True)
-    os.rename(tmp, cache)
+    with open(cache + '.lock', 'a+b') as lock:
+      fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+      if _read_cache(cache) is not None:
+        return
+      tmp = tempfile.mkdtemp(prefix=os.path.basename(cache) + '.partial.',
+                             dir=os.path.dirname(cache) or '.')
+      for key, arr in params.items():
+        np.save(os.path.join(tmp, key.replace('/', '__') + '.npy'), np.asarray(arr))
+      with open(os.path.join(tmp, 'MANIFEST'), 'w') as fh:
+        fh.write('\n'.join(params))
+      if os.path.lexists(cache):
+        os.rename(cache, cache + '.invalid.' + uuid.uuid4().hex)
+      os.rename(tmp, cache)
   except OSError as err:                      # a full disk is not a fold error
-    shutil.rmtree(tmp, ignore_errors=True)
     print('esm: could not write the unpacked cache (%s); '
           'the blob will be decompressed each run' % err)
+  finally:
+    if tmp is not None:
+      shutil.rmtree(tmp, ignore_errors=True)
 
 
 def precompile(lengths, p, dims, all_states=None):
