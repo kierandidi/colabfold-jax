@@ -47,63 +47,62 @@ class AnnotatedStructure:
 
 
 def _validate_chemistry_declarations(block: CIFBlock | BinaryCIFBlock) -> None:
-    """Reject ambiguous authored chemistry before parsing discards duplicate rows."""
-    if (atoms := block.get("chem_comp_atom")) is not None:
-        identities = list(zip(atoms["comp_id"].as_array(str), atoms["atom_id"].as_array(str), strict=True))
-        if len(set(identities)) != len(identities):
-            raise ValueError("Duplicate chem_comp_atom identities are ambiguous")
-    for category in ("chem_comp_bond", "struct_conn"):
-        if (table := block.get(category)) is None:
-            continue
-        columns = {name: column.as_array(str) for name, column in table.items()}
-        if category == "chem_comp_bond":
-            keys = [
-                (code, *sorted((left, right)))
-                for code, left, right in zip(
-                    *(columns[name] for name in ("comp_id", "atom_id_1", "atom_id_2")), strict=True
-                )
-            ]
-            fields = ("value_order", "pdbx_aromatic_flag", "pdbx_stereo_config")
-        else:
-            # Keep every partner qualifier, including symmetry, altloc, insertion
-            # and transformation IDs; distinct physical partners are not duplicates.
-            qualifiers = sorted(
-                {
-                    name.replace(f"ptnr{partner}_", "ptnr_")
-                    for partner in (1, 2)
-                    for name in columns
-                    if name.startswith((f"ptnr{partner}_", f"pdbx_ptnr{partner}_"))
-                }
-            )
-            partners = []
-            for partner in (1, 2):
-                values = [
-                    columns.get(name.replace("ptnr_", f"ptnr{partner}_"), np.full(table.row_count, "?"))
-                    for name in qualifiers
-                ]
-                partners.append(
-                    [
-                        tuple("?" if value in {"", ".", "?"} else value for value in row)
-                        for row in zip(*values, strict=True)
-                    ]
-                )
-            keys = [tuple(sorted(pair)) for pair in zip(*partners, strict=True)]
-            fields = ("conn_type_id", "pdbx_value_order")
-        fields = [name for name in fields if name in columns]
-        declarations = {}
-        for index, key in enumerate(keys):
-            if category == "struct_conn":
-                kind = columns["conn_type_id"][index].lower()
-                if kind not in _BOND_TYPES:
-                    continue
-            values = (columns[name][index] for name in fields)
-            chemistry = tuple("?" if value in {"", ".", "?"} else value.upper() for value in values)
-            if category == "struct_conn" and kind == "disulf":
-                chemistry = ("COVALE", *chemistry[1:])
-            if key in declarations and declarations[key] != chemistry:
-                raise ValueError(f"Conflicting {category} declarations for {key}")
-            declarations[key] = chemistry
-
+  """Reject ambiguous authored chemistry before parsing discards duplicate rows."""
+  if (atoms := block.get("chem_comp_atom")) is not None:
+    identities = list(zip(atoms["comp_id"].as_array(str), atoms["atom_id"].as_array(str), strict=True))
+    if len(set(identities)) != len(identities):
+      raise ValueError("Duplicate chem_comp_atom identities are ambiguous")
+  for category in ("chem_comp_bond", "struct_conn"):
+    if (table := block.get(category)) is None:
+      continue
+    columns = {name: column.as_array(str) for name, column in table.items()}
+    if category == "chem_comp_bond":
+      keys = [
+        (code, *sorted((left, right)))
+        for code, left, right in zip(
+          *(columns[name] for name in ("comp_id", "atom_id_1", "atom_id_2")), strict=True
+        )
+      ]
+      fields = ("value_order", "pdbx_aromatic_flag", "pdbx_stereo_config")
+    else:
+      # Keep every partner qualifier, including symmetry, altloc, insertion
+      # and transformation IDs; distinct physical partners are not duplicates.
+      qualifiers = sorted(
+        {
+          name.replace(f"ptnr{partner}_", "ptnr_")
+          for partner in (1, 2)
+          for name in columns
+          if name.startswith((f"ptnr{partner}_", f"pdbx_ptnr{partner}_"))
+        }
+      )
+      partners = []
+      for partner in (1, 2):
+        values = [
+          columns.get(name.replace("ptnr_", f"ptnr{partner}_"), np.full(table.row_count, "?"))
+          for name in qualifiers
+        ]
+        partners.append(
+          [
+            tuple("?" if value in {"", ".", "?"} else value for value in row)
+            for row in zip(*values, strict=True)
+          ]
+        )
+      keys = [tuple(sorted(pair)) for pair in zip(*partners, strict=True)]
+      fields = ("conn_type_id", "pdbx_value_order")
+    fields = [name for name in fields if name in columns]
+    declarations = {}
+    for index, key in enumerate(keys):
+      if category == "struct_conn":
+        kind = columns["conn_type_id"][index].lower()
+        if kind not in _BOND_TYPES:
+          continue
+      values = (columns[name][index] for name in fields)
+      chemistry = tuple("?" if value in {"", ".", "?"} else value.upper() for value in values)
+      if category == "struct_conn" and kind == "disulf":
+        chemistry = ("COVALE", *chemistry[1:])
+      if key in declarations and declarations[key] != chemistry:
+        raise ValueError(f"Conflicting {category} declarations for {key}")
+      declarations[key] = chemistry
 
 
 def _validate_stereochemistry(block):
@@ -212,212 +211,210 @@ def read_annotated_structure(path: str | Path) -> AnnotatedStructure:
 
 @cache
 def _catalogue_references(code: str) -> tuple[AtomArray, ...]:
-    """Cache heavy-atom CCD references sorted by atom name."""
-    # Deposited CIFs may use a different CCD release from the one shipped with Biotite.
-    references = [get_ccd_component_from_biotite(code)] if code in get_available_ccd_codes_in_biotite() else []
-    if CCD_MIRROR_PATH and code in get_standard_ccd_codes():
-        references.append(atom_array_from_bundled_ccd_code(code))
-    references = [_retype_metal_bonds_to_coordination(ref[ref.element != "H"]) for ref in references]
-    for reference in references:
-        if len(reference) == 1 and reference.bonds is None:
-            reference.bonds = BondList(1)
-    return tuple(ref[np.argsort(ref.atom_name)] for ref in references)
+  """Cache heavy-atom CCD references sorted by atom name."""
+  # Deposited CIFs may use a different CCD release from the one shipped with Biotite.
+  references = [get_ccd_component_from_biotite(code)] if code in get_available_ccd_codes_in_biotite() else []
+  if CCD_MIRROR_PATH and code in get_standard_ccd_codes():
+    references.append(atom_array_from_bundled_ccd_code(code))
+  references = [_retype_metal_bonds_to_coordination(ref[ref.element != "H"]) for ref in references]
+  for reference in references:
+    if len(reference) == 1 and reference.bonds is None:
+      reference.bonds = BondList(1)
+  return tuple(ref[np.argsort(ref.atom_name)] for ref in references)
 
 
 def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | None:
-    """Read named-atom reference stereochemistry, or None when no coordinates were supplied."""
-    array = array[np.argsort(array.atom_name)]
-    array.bonds = BondList(len(array), np.asarray(sorted(array.bonds.as_set()), dtype=np.uint32).reshape(-1, 3))
-    mol = Chem.RWMol(
-        atom_array_to_rdkit(array, set_coord=False, sanitize=False, attempt_fixing_corrupted_molecules=False)
+  """Read named-atom reference stereochemistry, or None when no coordinates were supplied."""
+  array = array[np.argsort(array.atom_name)]
+  array.bonds = BondList(len(array), np.asarray(sorted(array.bonds.as_set()), dtype=np.uint32).reshape(-1, 3))
+  mol = Chem.RWMol(
+    atom_array_to_rdkit(array, set_coord=False, sanitize=False, attempt_fixing_corrupted_molecules=False)
+  )
+  # AtomWorks coordination edges are undirected; RDKit requires donor -> metal.
+  for left, right, order in array.bonds.as_array():
+    if (
+      order == BondType.COORDINATION
+      and array.element[left].upper() in METAL_ELEMENTS
+      and array.element[right].upper() not in METAL_ELEMENTS
+    ):
+      mol.RemoveBond(int(left), int(right))
+      mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
+  Chem.SanitizeMol(mol)
+  if not Chem.FindPotentialStereo(mol):
+    return {}
+  if not np.isfinite(array.coord).any():
+    return None
+  if not np.isfinite(array.coord).all():
+    raise ValueError(
+      "Cannot validate authored component stereochemistry without finite reference coordinates"
     )
-    # AtomWorks coordination edges are undirected; RDKit requires donor -> metal.
-    for left, right, order in array.bonds.as_array():
-        if (
-            order == BondType.COORDINATION
-            and array.element[left].upper() in METAL_ELEMENTS
-            and array.element[right].upper() not in METAL_ELEMENTS
-        ):
-            mol.RemoveBond(int(left), int(right))
-            mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
-    Chem.SanitizeMol(mol)
-    if not Chem.FindPotentialStereo(mol):
-        return {}
-    if not np.isfinite(array.coord).any():
-        return None
-    if not np.isfinite(array.coord).all():
-        raise ValueError(
-            "Cannot validate authored component stereochemistry without finite reference coordinates"
-        )
-    conformer = Chem.Conformer(len(array))
-    conformer.Set3D(True)
-    conformer.SetPositions(np.asarray(array.coord, dtype=np.float64))
-    mol.AddConformer(conformer)
-    Chem.AssignStereochemistryFrom3D(mol)
-    result = {
-        ("atom", str(array.atom_name[atom.GetIdx()])): atom.GetProp("_CIPCode")
-        for atom in mol.GetAtoms()
-        if atom.HasProp("_CIPCode")
+  conformer = Chem.Conformer(len(array))
+  conformer.Set3D(True)
+  conformer.SetPositions(np.asarray(array.coord, dtype=np.float64))
+  mol.AddConformer(conformer)
+  Chem.AssignStereochemistryFrom3D(mol)
+  result = {
+    ("atom", str(array.atom_name[atom.GetIdx()])): atom.GetProp("_CIPCode")
+    for atom in mol.GetAtoms()
+    if atom.HasProp("_CIPCode")
+  }
+  result.update(
+    {
+      (
+        "bond",
+        *sorted((str(array.atom_name[bond.GetBeginAtomIdx()]), str(array.atom_name[bond.GetEndAtomIdx()]))),
+      ): str(bond.GetStereo()).removeprefix("STEREO")
+      for bond in mol.GetBonds()
+      if bond.GetStereo() != Chem.BondStereo.STEREONONE
     }
-    result.update(
-        {
-            (
-                "bond",
-                *sorted((str(array.atom_name[bond.GetBeginAtomIdx()]), str(array.atom_name[bond.GetEndAtomIdx()]))),
-            ): str(bond.GetStereo()).removeprefix("STEREO")
-            for bond in mol.GetBonds()
-            if bond.GetStereo() != Chem.BondStereo.STEREONONE
-        }
-    )
-    return result
+  )
+  return result
 
 
 def _matches_catalogue(
-    array: AtomArray,
-    code: str,
-    declared_stereo: dict[tuple[str, ...], str] | None,
+  array: AtomArray,
+  code: str,
+  declared_stereo: dict[tuple[str, ...], str] | None,
 ) -> bool:
-    """Match the supplied atoms and stereochemistry against their CCD reference."""
-    if not len(array) or array.bonds is None or "charge" not in array.get_annotation_categories():
-        return False
-    ordered = array[np.argsort(array.atom_name)]
-    for reference in _catalogue_references(code):
-        reference = reference[np.isin(reference.atom_name, array.atom_name)]
-        if len(reference) != len(array):
-            continue
-        if (
-            np.array_equal(ordered.atom_name, reference.atom_name)
-            and np.array_equal(ordered.charge, reference.charge)
-            and np.array_equal(np.char.upper(ordered.element), np.char.upper(reference.element))
-            and ordered.bonds.as_set() == reference.bonds.as_set()
-        ):
-            if (
-                (authored_stereo := component_stereochemistry(ordered)) is not None
-                and authored_stereo != component_stereochemistry(reference)
-            ):
-                continue
-            if declared_stereo:
-                reference_stereo = component_stereochemistry(reference) or {}
-                if any(reference_stereo.get(key) != value for key, value in declared_stereo.items()):
-                    continue
-            return True
+  """Match the supplied atoms and stereochemistry against their CCD reference."""
+  if not len(array) or array.bonds is None or "charge" not in array.get_annotation_categories():
     return False
+  ordered = array[np.argsort(array.atom_name)]
+  for reference in _catalogue_references(code):
+    reference = reference[np.isin(reference.atom_name, array.atom_name)]
+    if len(reference) != len(array):
+      continue
+    if (
+      np.array_equal(ordered.atom_name, reference.atom_name)
+      and np.array_equal(ordered.charge, reference.charge)
+      and np.array_equal(np.char.upper(ordered.element), np.char.upper(reference.element))
+      and ordered.bonds.as_set() == reference.bonds.as_set()
+    ):
+      if (
+        (authored_stereo := component_stereochemistry(ordered)) is not None
+        and authored_stereo != component_stereochemistry(reference)
+      ):
+        continue
+      if declared_stereo:
+        reference_stereo = component_stereochemistry(reference) or {}
+        if any(reference_stereo.get(key) != value for key, value in declared_stereo.items()):
+          continue
+      return True
+  return False
 
 
 def _is_amide_product_nitrogen(array: AtomArray, nitrogen: int) -> bool:
-    """Recognize a source carbonyl link replacing a missing terminal CCD amide nitrogen."""
-    if array.bonds is None or array.element[nitrogen] != "N":
-        return False
-    neighbours, orders = array.bonds.get_bonds(nitrogen)
-    if len(neighbours) > 3 or not np.all(orders == BondType.SINGLE):
-        return False
-    groups = get_all_residue_positions(array)
-    for carbon in neighbours:
-        if array.element[carbon] != "C" or groups[carbon] == groups[nitrogen]:
-            continue
-        linked, orders = array.bonds.get_bonds(int(carbon))
-        if orders.sum() != 4 or not ((array.element[linked] == "O") & (orders == BondType.DOUBLE)).any():
-            continue
-        if not np.all(groups[linked[linked != nitrogen]] == groups[carbon]):
-            continue
-        observed = {
-            (str(array.atom_name[i]), int(order)) for i, order in zip(linked, orders, strict=True) if i != nitrogen
-        }
-        present = set(array.atom_name[groups == groups[carbon]])
-        for reference in _catalogue_references(str(array.res_name[carbon])):
-            centre = np.flatnonzero(reference.atom_name == array.atom_name[carbon])
-            if len(centre) != 1:
-                continue
-            linked, orders = reference.bonds.get_bonds(int(centre[0]))
-            for leaving, order in zip(linked, orders, strict=True):
-                if (
-                    order != BondType.SINGLE
-                    or reference.element[leaving] != "N"
-                    or reference.atom_name[leaving] in present
-                    or len(reference.bonds.get_bonds(int(leaving))[0]) != 1
-                ):
-                    continue
-                remaining = {
-                    (str(reference.atom_name[i]), int(o)) for i, o in zip(linked, orders, strict=True) if i != leaving
-                }
-                if observed == remaining:
-                    return True
+  """Recognize a source carbonyl link replacing a missing terminal CCD amide nitrogen."""
+  if array.bonds is None or array.element[nitrogen] != "N":
     return False
-
-
+  neighbours, orders = array.bonds.get_bonds(nitrogen)
+  if len(neighbours) > 3 or not np.all(orders == BondType.SINGLE):
+    return False
+  groups = get_all_residue_positions(array)
+  for carbon in neighbours:
+    if array.element[carbon] != "C" or groups[carbon] == groups[nitrogen]:
+      continue
+    linked, orders = array.bonds.get_bonds(int(carbon))
+    if orders.sum() != 4 or not ((array.element[linked] == "O") & (orders == BondType.DOUBLE)).any():
+      continue
+    if not np.all(groups[linked[linked != nitrogen]] == groups[carbon]):
+      continue
+    observed = {
+      (str(array.atom_name[i]), int(order)) for i, order in zip(linked, orders, strict=True) if i != nitrogen
+    }
+    present = set(array.atom_name[groups == groups[carbon]])
+    for reference in _catalogue_references(str(array.res_name[carbon])):
+      centre = np.flatnonzero(reference.atom_name == array.atom_name[carbon])
+      if len(centre) != 1:
+        continue
+      linked, orders = reference.bonds.get_bonds(int(centre[0]))
+      for leaving, order in zip(linked, orders, strict=True):
+        if (
+          order != BondType.SINGLE
+          or reference.element[leaving] != "N"
+          or reference.atom_name[leaving] in present
+          or len(reference.bonds.get_bonds(int(leaving))[0]) != 1
+        ):
+          continue
+        remaining = {
+          (str(reference.atom_name[i]), int(o)) for i, o in zip(linked, orders, strict=True) if i != leaving
+        }
+        if observed == remaining:
+          return True
+  return False
 
 
 def _validate_structure_chemistry(array, block, charges):
-    """Refuse authored chemistry the model's canonical CCD would replace."""
-    ccd_entries = build_ccd_entries_from_cif_block(block, on_mismatch='ignore') if block is not None else {}
-    ccd_stereochemistry = {}
-    declared = set()
-    if block is not None:
-        for category, kind, names in (
-            ('chem_comp_atom', 'atom', ('atom_id',)),
-            ('chem_comp_bond', 'bond', ('atom_id_1', 'atom_id_2')),
+  """Refuse authored chemistry the model's canonical CCD would replace."""
+  ccd_entries = build_ccd_entries_from_cif_block(block, on_mismatch='ignore') if block is not None else {}
+  ccd_stereochemistry = {}
+  declared = set()
+  if block is not None:
+    for category, kind, names in (
+      ('chem_comp_atom', 'atom', ('atom_id',)),
+      ('chem_comp_bond', 'bond', ('atom_id_1', 'atom_id_2')),
+    ):
+      table = block.get(category)
+      if table is None:
+        continue
+      declared.update(table['comp_id'].as_array(str))
+      if 'pdbx_stereo_config' in table:
+        for code, *atoms, stereo in zip(
+          *(table[name].as_array(str) for name in ('comp_id', *names, 'pdbx_stereo_config')), strict=True
         ):
-            table = block.get(category)
-            if table is None:
-                continue
-            declared.update(table['comp_id'].as_array(str))
-            if 'pdbx_stereo_config' in table:
-                for code, *atoms, stereo in zip(
-                    *(table[name].as_array(str) for name in ('comp_id', *names, 'pdbx_stereo_config')), strict=True
-                ):
-                    if stereo not in ('N', '?', '.', ''):
-                        ccd_stereochemistry.setdefault(str(code), {})[(kind, *sorted(atoms))] = str(stereo)
-    incomplete_ccd_codes = declared - ccd_entries.keys()
-    atom_site_chemistry = {}
-    for i, (code, atom, element, charge) in enumerate(zip(array.res_name, array.atom_name, array.element, charges, strict=True)):
-        atom_site_chemistry.setdefault(str(code), set()).add((i, str(atom), str(element), charge))
-    codes = set(array.res_name)
-    if incomplete := incomplete_ccd_codes.intersection(codes):
-        raise ValueError(
-            f"Cannot validate incomplete authored chemistry for {sorted(incomplete)}; "
-            "supply complete chem_comp_atom and chem_comp_bond definitions"
-        )
-    for code, component in ccd_entries.items():
-        if code not in codes:
-            continue
-        # AF3's user CCD includes nonstandard residues, but excludes canonical polymers.
-        if code not in STANDARD_POLYMER_RESIDUES:
-            continue
-        component = _retype_metal_bonds_to_coordination(component[component.element != "H"])
-        if not _matches_catalogue(
-            component,
-            code,
-            declared_stereo=ccd_stereochemistry.get(code),
-        ):
-            raise ValueError(
-                f"{code} has authored chemistry that differs from the supported CCD definition"
-            )
+          if stereo not in ('N', '?', '.', ''):
+            ccd_stereochemistry.setdefault(str(code), {})[(kind, *sorted(atoms))] = str(stereo)
+  incomplete_ccd_codes = declared - ccd_entries.keys()
+  atom_site_chemistry = {}
+  for i, (code, atom, element, charge) in enumerate(zip(array.res_name, array.atom_name, array.element, charges, strict=True)):
+    atom_site_chemistry.setdefault(str(code), set()).add((i, str(atom), str(element), charge))
+  codes = set(array.res_name)
+  if incomplete := incomplete_ccd_codes.intersection(codes):
+    raise ValueError(
+      f"Cannot validate incomplete authored chemistry for {sorted(incomplete)}; "
+      "supply complete chem_comp_atom and chem_comp_bond definitions"
+    )
+  for code, component in ccd_entries.items():
+    if code not in codes:
+      continue
+    # AF3's user CCD includes nonstandard residues, but excludes canonical polymers.
+    if code not in STANDARD_POLYMER_RESIDUES:
+      continue
+    component = _retype_metal_bonds_to_coordination(component[component.element != "H"])
+    if not _matches_catalogue(
+      component,
+      code,
+      declared_stereo=ccd_stereochemistry.get(code),
+    ):
+      raise ValueError(
+        f"{code} has authored chemistry that differs from the supported CCD definition"
+      )
 
-    for code, fields in atom_site_chemistry.items():
-        references = (ccd_entries[code],) if code in ccd_entries else _catalogue_references(code)
-        if not references:
-            # An unknown custom component is constructed from its observed atoms.
-            continue
-        for reference in references:
-            atoms = {str(name): i for i, name in enumerate(reference.atom_name)}
-            if all(
-                name in atoms
-                and element.upper() == str(reference.element[atoms[name]]).upper()
-                and (
-                    charge is None
-                    or (
-                        charge in (0, 1)
-                        if reference.charge[atoms[name]] == 1
-                        and _is_amide_product_nitrogen(array, index)
-                        else charge == reference.charge[atoms[name]]
-                    )
-                )
-                for index, name, element, charge in fields
-            ):
-                break
-        else:
-            raise ValueError(
-                f"atom_site chemistry for {code} conflicts with its component definition; "
-                "supply a complete supported CCD definition for altered chemistry"
-            )
+  for code, fields in atom_site_chemistry.items():
+    references = (ccd_entries[code],) if code in ccd_entries else _catalogue_references(code)
+    if not references:
+      # An unknown custom component is constructed from its observed atoms.
+      continue
+    for reference in references:
+      atoms = {str(name): i for i, name in enumerate(reference.atom_name)}
+      if all(
+        name in atoms
+        and element.upper() == str(reference.element[atoms[name]]).upper()
+        and (
+          charge is None
+          or (
+            charge in (0, 1)
+            if reference.charge[atoms[name]] == 1
+            and _is_amide_product_nitrogen(array, index)
+            else charge == reference.charge[atoms[name]]
+          )
+        )
+        for index, name, element, charge in fields
+      ):
+        break
+    else:
+      raise ValueError(
+        f"atom_site chemistry for {code} conflicts with its component definition; "
+        "supply a complete supported CCD definition for altered chemistry"
+      )
 
