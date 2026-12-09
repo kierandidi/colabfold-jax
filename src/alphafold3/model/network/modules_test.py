@@ -76,6 +76,14 @@ class GluKernelSelectionTest(parameterized.TestCase):
     self.assertEqual(implementations, ['xla' if kernel == 'xla' else None] * 2)
     self.assertTrue(np.isfinite(result).all())
 
+  @parameterized.parameters('auto', 'tokamax', 'pallas', 'volta', 'xla')
+  def test_fused_transition_declined_only_for_xla(self, kernel):
+    gc = model_config.GlobalConfig(glu_kernel=kernel, final_init='linear')
+    fused = object()
+    with mock.patch.object(modules, 'GLU_TRANSITION', lambda *a: fused):
+      got = modules.TransitionBlock.glu_kernel(modules.TransitionBlock.Config(), jnp.bfloat16, 8, gc)
+    self.assertIs(got, None if kernel == 'xla' else fused)
+
 
 if __name__ == '__main__':
   absltest.main()

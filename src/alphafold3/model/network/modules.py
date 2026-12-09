@@ -133,7 +133,7 @@ class TransitionBlock(hk.Module):
 
     num_intermediate = int(num_channels * self.config.num_intermediate_factor)
 
-    kernel = self.glu_kernel(self.config, act.dtype, num_channels)
+    kernel = self.glu_kernel(self.config, act.dtype, num_channels, self.global_config)
     if kernel is not None:
       return self._fused(act, mask, residual, kernel, num_intermediate)
 
@@ -168,9 +168,14 @@ class TransitionBlock(hk.Module):
     return out if residual is None else residual + out
 
   @staticmethod
-  def glu_kernel(config, dtype, num_channels):
-    """The fused kernel for this transition, or None."""
+  def glu_kernel(config, dtype, num_channels, global_config=None):
+    """The fused kernel for this transition, or None.
+
+    --glu_kernel=xla asks for portable XLA, so it declines the fused kernel too.
+    """
     if GLU_TRANSITION is None or not config.use_glu_kernel:
+      return None
+    if global_config is not None and global_config.glu_kernel == 'xla':
       return None
     return GLU_TRANSITION(dtype, num_channels, int(num_channels * config.num_intermediate_factor))
 
@@ -1412,7 +1417,7 @@ class PairFormerIteration(hk.Module):
     # arguments along axis 0, and handing it a (N, N) mask beside an (N, N, C)
     # activation is one more thing to get right for no gain -- masking the
     # output is pointwise, so the two are identical.
-    if not parallel and TransitionBlock.glu_kernel(self.config.pair_transition, act.dtype, act.shape[-1]):
+    if not parallel and TransitionBlock.glu_kernel(self.config.pair_transition, act.dtype, act.shape[-1], self.global_config):
       # the residual add (and OpenFold3's mask) can then happen inside a fused kernel; no sharding, it never holds the hidden
       # with PAD_KEEP every model's pair mask goes in: its padded rows then skip the transition, real rows are as before
       act = unsharded(act, mask=pair_mask if _mt else (

@@ -455,7 +455,9 @@ _GLU_KERNEL = flags.DEFINE_enum(
         ' within noise of each other while tokamax\'s GLU is worth NOTHING'
         " over plain XLA (1.013 ms against 1.009 at N=384) and Milot Mirdita's"
         ' Pallas GLU is 1.20x at every size measured.'
-        " 'xla' selects portable XLA for both triangle and transition GLUs."
+        " 'xla' selects portable XLA for the AF3 graph's triangle and transition"
+        ' GLUs, declining the fused transition kernel as well (BioEmu2, which'
+        ' runs outside that graph, still takes it).'
     ),
 )
 _NUM_SAMPLING_STEPS = flags.DEFINE_integer(
