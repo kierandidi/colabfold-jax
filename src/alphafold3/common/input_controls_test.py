@@ -134,7 +134,19 @@ def test_coordinate_and_external_template_policy_and_prepared_roundtrip(tmp_path
   for file in ('unpaired.a3m', 'paired.a3m', 'template.cif'):
     (tmp_path / file).unlink()
   reread = ac.annotated_cif_to_input(prepared, model='protenix2')
-  assert json.loads(inp.to_json()) == json.loads(reread.to_json())
+  left, right = json.loads(inp.to_json()), json.loads(reread.to_json())
+  for a, b in zip(left['sequences'][0]['protein']['templates'],
+                  right['sequences'][0]['protein']['templates'], strict=True):
+    # AtomWorks stamps each newly exported template with wall-clock time.
+    # Compare every CIF value except those export timestamps, then all JSON
+    # controls and the full model features below (without numeric tolerances).
+    def content(template):
+      block = CIFFile.deserialize(template.pop('mmcif')).block
+      return {(name, field): column.as_array(str).tolist()
+              for name, category in block.items() for field, column in category.items()
+              if (name, field) not in {('entry', 'time'), ('entry', 'date')}}
+    assert content(a) == content(b)
+  assert left == right
   _equal_features(_features(inp, 'protenix2'), _features(reread, 'protenix2'))
 
 
