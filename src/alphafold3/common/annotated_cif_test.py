@@ -59,3 +59,18 @@ def test_annotated_input(tmp_path, model, conditioning):
     np.testing.assert_allclose(observed, targets, atol=0.001)
   else:
     assert not chain.templates
+
+
+@pytest.mark.parametrize('code', ['DA', 'MG'])
+def test_reject_msa_for_unsupported_chain(tmp_path, code):
+  atoms = residue(code)
+  atoms = atoms[atoms.element != 'H']
+  atoms.chain_id[:] = 'A'
+  (tmp_path / 'chain.a3m').write_text('>query\nA\n')
+  path = tmp_path / 'input.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(
+      include_entity_categories=True,
+      extra_categories={'msa_paths_by_chain_id': {'A': 'chain.a3m'}},
+  ))
+  with pytest.raises(ValueError, match='MSAs are supported only for protein and RNA chains'):
+    annotated_cif_to_input(path)

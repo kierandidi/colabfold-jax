@@ -778,6 +778,9 @@ def annotated_cif_to_input(
         fold_input, name=name or path.stem, user_ccd=user_ccd,
         rng_seeds=tuple(int(seed) for seed in rng_seeds) if rng_seeds is not None else fold_input.rng_seeds,
     )
+    msa_chains = {chain.id for chain in (*fold_input.protein_chains, *fold_input.rna_chains)}
+    if unsupported := set(msas) - msa_chains:
+        raise ValueError(f"MSAs are supported only for protein and RNA chains: {sorted(unsupported)}")
     for chain in fold_input.protein_chains:
         chain._templates = (templates[chain.id],) if chain.id in templates else ()
         chain._paired_msa = ""
