@@ -19,17 +19,17 @@
 
 """Confidence categories for predictions."""
 
-from collections.abc import Sequence
 import dataclasses
 import enum
 import json
+from collections.abc import Mapping, Sequence
 from typing import Any, Self
 
+import jax
+import numpy as np
 from absl import logging
 from alphafold3.cpp import json_serialize
 from alphafold3.model import model
-import jax
-import numpy as np
 
 
 def _dump_json(data: Any, indent: int | None = None) -> str:
@@ -41,6 +41,36 @@ def _dump_json(data: Any, indent: int | None = None) -> str:
       separators=(',', ': '),
   )
   return json_str.replace('NaN', 'null')
+
+
+def aggregate_confidences(full: Mapping[str, Any], *, has_confidence: bool = True) -> dict[str, Any]:
+  """Summarize full-confidence arrays from any predictor's JSON or in-memory data.
+
+  pLDDT summaries use the 0..1 scale; PAE remains in Angstroms. Chain order is
+  first appearance on the token grid. Missing confidence stays missing.
+  """
+  chains = list(dict.fromkeys(map(str, full['token_chain_ids'])))
+  result = dict(chain_ids=chains, chain_plddt=None, chain_pae=None,
+                chain_pair_pae=None, overall_plddt=None, overall_pae=None)
+  if not has_confidence:
+    return result
+  token_chains = np.asarray(full['token_chain_ids'])
+  atom_chains = np.asarray(full['atom_chain_ids'])
+  plddt = np.asarray(full['atom_plddts'], dtype=np.float64)
+  pae = np.asarray(full['pae'], dtype=np.float64)
+  if plddt.shape != atom_chains.shape or pae.shape != (len(token_chains), len(token_chains)):
+    raise ValueError('Confidence arrays do not match their atom/token identities')
+
+  def mean(values, scale=1.):
+    return round(float(values.mean()) / scale, 4) if values.size and np.isfinite(values).all() else None
+
+  indices = [np.flatnonzero(token_chains == chain) for chain in chains]
+  pair = [[mean(pae[np.ix_(left, right)]) for right in indices] for left in indices]
+  result.update(
+      chain_plddt=[mean(plddt[atom_chains == chain], 100.) for chain in chains],
+      chain_pae=[row[i] for i, row in enumerate(pair)], chain_pair_pae=pair,
+      overall_plddt=mean(plddt, 100.), overall_pae=mean(pae))
+  return result
 
 
 @enum.unique
@@ -180,21 +210,29 @@ class StructureConfidenceSummary:
   ranking_score: float
   fraction_disordered: float
   has_clash: float
-  chain_pair_pae_min: np.ndarray
-  chain_pair_iptm: np.ndarray
-  chain_ptm: np.ndarray
-  chain_iptm: np.ndarray
+  chain_pair_pae_min: np.ndarray | None
+  chain_pair_iptm: np.ndarray | None
+  chain_ptm: np.ndarray | None
+  chain_iptm: np.ndarray | None
   chain_ids: Sequence[str] = dataclasses.field(default_factory=list)
+  chain_plddt: list[float | None] | None = None
+  chain_pae: list[float | None] | None = None
+  chain_pair_pae: list[list[float | None]] | None = None
+  overall_plddt: float | None = None
+  overall_pae: float | None = None
 
   @classmethod
   def from_inference_result(
       cls, inference_result: model.InferenceResult
   ) -> Self:
     """Returns a new instance based on a given inference result."""
-    # One entry per chain in the order the chain-based fields are.
-    token_chain_ids = [
-        str(c) for c in inference_result.metadata['token_chain_ids']  # pyrefly: ignore[not-iterable]
-    ]
+    has_confidence = inference_result.metadata.get('has_confidence', True)
+    aggregate = aggregate_confidences({
+        'token_chain_ids': inference_result.metadata['token_chain_ids'],
+        'atom_chain_ids': inference_result.predicted_structure.chain_id,
+        'atom_plddts': inference_result.predicted_structure.atom_b_factor,
+        'pae': inference_result.numerical_data['full_pae'],
+    }, has_confidence=has_confidence)
     return cls(
         ptm=float(inference_result.metadata['ptm']),
         iptm=float(inference_result.metadata['iptm']),
@@ -203,11 +241,11 @@ class StructureConfidenceSummary:
             inference_result.metadata['fraction_disordered']
         ),
         has_clash=float(inference_result.metadata['has_clash']),
-        chain_pair_pae_min=inference_result.metadata['chain_pair_pae_min'],  # pyrefly: ignore[bad-argument-type]
-        chain_pair_iptm=inference_result.metadata['chain_pair_iptm'],  # pyrefly: ignore[bad-argument-type]
-        chain_ptm=inference_result.metadata['iptm_ichain'],  # pyrefly: ignore[bad-argument-type]
-        chain_iptm=inference_result.metadata['iptm_xchain'],  # pyrefly: ignore[bad-argument-type]
-        chain_ids=list(dict.fromkeys(token_chain_ids)),
+        chain_pair_pae_min=inference_result.metadata['chain_pair_pae_min'] if has_confidence else None,  # pyrefly: ignore[bad-argument-type]
+        chain_pair_iptm=inference_result.metadata['chain_pair_iptm'] if has_confidence else None,  # pyrefly: ignore[bad-argument-type]
+        chain_ptm=inference_result.metadata['iptm_ichain'] if has_confidence else None,  # pyrefly: ignore[bad-argument-type]
+        chain_iptm=inference_result.metadata['iptm_xchain'] if has_confidence else None,  # pyrefly: ignore[bad-argument-type]
+        **aggregate,
     )
 
   @classmethod
@@ -223,14 +261,17 @@ class StructureConfidenceSummary:
         # Cast to np.float64 before rounding, since casting to Python float will
         # cast to a 64 bit float, potentially undoing np.float32 rounding.
         rounded_data = np.round(data.astype(np.float64), decimals=2).tolist()
-      elif isinstance(data, str):
+      elif data is None or isinstance(data, str):
         # String leaves (e.g. chain_ids entries) are passed through unchanged.
         rounded_data = data
       else:
         rounded_data = np.round(data, decimals=2)
       return rounded_data
 
-    return _dump_json(jax.tree.map(convert, dataclasses.asdict(self)), indent=1)
+    data = dataclasses.asdict(self)
+    aggregate_fields = {'chain_plddt', 'chain_pae', 'chain_pair_pae', 'overall_plddt', 'overall_pae'}
+    return _dump_json({key: value if key in aggregate_fields else jax.tree.map(convert, value)
+                       for key, value in data.items()}, indent=1)
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)

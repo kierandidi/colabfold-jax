@@ -1,5 +1,6 @@
 """BioEmu2 featurisation corner cases, each fixed against the stock vendor."""
 
+import dataclasses
 import json
 
 import numpy as np
@@ -73,6 +74,24 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     self.assertNotIn(('B', 'O1'), names)
     self.assertNotIn(('C', 'O1'), names)
     self.assertIn(('B', 'O4'), names)
+
+
+  def test_authored_ids_and_crop_gaps_have_separate_model_positions(self):
+    fi = _input([{'protein': {'id': 'A', 'sequence': 'AGA', 'unpairedMsa': '>q\nAGA\n',
+                              'pairedMsa': '', 'templates': []}}])
+    fi = dataclasses.replace(fi, residue_numbering={'A': (3, 6, 9)},
+        model_residue_numbering={'A': (1, 2, 5)},
+        bonded_atom_pairs=((('A', 3, 'C'), ('A', 6, 'N')),))
+    features, keys, topology = bf.featurise(fi, self.ccd, return_topology=True)
+    np.testing.assert_array_equal(features['residue_index'], [0, 1, 4])
+    self.assertEqual({key[1] for key in keys}, {3, 6, 9})
+    self.assertEqual(features['token_bonds'][0, 1, 0], 1)
+    self.assertEqual(features['token_bonds'][1, 2, 0], 0)
+    from alphafold3.model.pipeline.bioemu2_steering import Graph
+    bonds = set(Graph(topology, self.ccd).bonds)
+    edge = lambda a, b: tuple(sorted((keys.index(a), keys.index(b))))
+    self.assertIn(edge(('A', 3, 'C'), ('A', 6, 'N')), bonds)
+    self.assertNotIn(edge(('A', 6, 'C'), ('A', 9, 'N')), bonds)
 
 
 if __name__ == '__main__':

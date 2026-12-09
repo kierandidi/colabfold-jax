@@ -22,13 +22,14 @@
 import dataclasses
 import datetime
 import io
-from alphafold3 import version
-from alphafold3.model import confidence_types
-from alphafold3.model import mmcif_metadata
-from alphafold3.model import model
-from etils import epath
+
 import numpy as np
 import zstandard
+from alphafold3 import version
+from alphafold3.common import folding_input
+from alphafold3.common.output_cif import finalize_prediction_cif
+from alphafold3.model import confidence_types, mmcif_metadata, model
+from etils import epath
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -42,7 +43,7 @@ class ProcessedInferenceResult:
     structure_confidence_summary_json: Content of JSON file with structure
       confidences summary calculated from CIF file.
     structure_full_data_json: Content of JSON file with structure full
-      confidences calculated from CIF file.
+      confidences calculated from CIF file, or empty bytes when omitted.
     model_id: Identifier of the model that produced the inference result.
   """
 
@@ -58,6 +59,8 @@ def post_process_inference_result(
     inference_result: model.InferenceResult,
     *,
     keep_license: bool = True,
+    fold_input: folding_input.Input | None = None,
+    save_full_confidences: bool = True,
 ) -> ProcessedInferenceResult:
   """Returns cif, confidence_1d_json, confidence_2d_json, mean_confidence_1d, and ranking confidence."""
 
@@ -72,6 +75,8 @@ def post_process_inference_result(
       keep_license=keep_license,
   )
   cif = cif_with_metadata.to_string()
+  if fold_input is not None:
+    cif = finalize_prediction_cif(cif, fold_input)
   if keep_license:
     cif = mmcif_metadata.add_legal_comment(cif)
   cif = cif.encode('utf-8')
@@ -95,7 +100,7 @@ def post_process_inference_result(
       )
       .to_json()
       .encode('utf-8')
-  )
+  ) if save_full_confidences else b''
   return ProcessedInferenceResult(
       cif=cif,
       mean_confidence_1d=float(mean_confidence_1d),
@@ -114,11 +119,13 @@ def write_output(
     name: str | None = None,
     compress: bool = False,
     keep_license: bool = True,
+    fold_input: folding_input.Input | None = None,
+    save_full_confidences: bool = True,
 ) -> None:
   """Writes processed inference result to a directory."""
   processed_result = post_process_inference_result(
-      inference_result, keep_license=keep_license
-  )
+      inference_result, keep_license=keep_license, fold_input=fold_input,
+      save_full_confidences=save_full_confidences)
 
   output_dir = epath.Path(output_dir)
   prefix = f'{name}_' if name is not None else ''
@@ -136,7 +143,8 @@ def write_output(
       path.write_bytes(data)
 
   write_bytes(mmcif_path, processed_result.cif)
-  write_bytes(full_confidences_path, processed_result.structure_full_data_json)
+  if save_full_confidences:
+    write_bytes(full_confidences_path, processed_result.structure_full_data_json)
   summary_confidences_path.write_bytes(
       processed_result.structure_confidence_summary_json
   )

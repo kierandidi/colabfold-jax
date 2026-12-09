@@ -20,9 +20,12 @@
 """Script for building intermediate data."""
 
 from importlib import resources
+import gzip
 import os
 import pathlib
+import shutil
 import site
+import urllib.request
 
 import msgpack
 
@@ -38,17 +41,22 @@ def build_data():
   if libcifpp_data_dir:
     cif_path = pathlib.Path(libcifpp_data_dir) / 'components.cif'
   else:
-    for site_path in site.getsitepackages():
+    site_paths = site.getsitepackages()
+    for site_path in site_paths:
       path = pathlib.Path(site_path) / 'share/libcifpp/components.cif'
       if path.exists():
         cif_path = path
         break
     else:
-      raise ValueError(
-          'Could not find components.cif. If libcifpp is installed in a'
-          ' non-standard location, please set the LIBCIFPP_DATA_DIR environment'
-          ' variable to the directory where libcifpp is installed.'
-      )
+      cif_path = pathlib.Path(site_paths[0]) / 'share/libcifpp/components.cif'
+      cif_path.parent.mkdir(parents=True, exist_ok=True)
+      url = 'https://files.wwpdb.org/pub/pdb/data/monomers/components.cif.gz'
+      print(f'Downloading {url} to {cif_path}', flush=True)
+      with urllib.request.urlopen(url, timeout=120) as response:
+        with gzip.GzipFile(fileobj=response) as cif:
+          chemical_components.write_atomic(
+              cif_path, lambda f: shutil.copyfileobj(cif, f)
+          )
 
   out_root = resources.files(alphafold3.constants.converters)
   ccd_msgpack_path = out_root.joinpath('ccd.msgpack')

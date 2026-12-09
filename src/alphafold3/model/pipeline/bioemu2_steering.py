@@ -167,7 +167,9 @@ class Graph:
     nucleic_chains = {chain[lo] for lo, _ in residues if mol[lo] in (DNA, RNA)}
     prev = None
     for lo, hi in residues:
-      if prev is not None and chain[prev[0]] == chain[lo]:
+      positions = topo.get('model_residue_idx', res)
+      if (prev is not None and chain[prev[0]] == chain[lo]
+          and positions[lo] == positions[prev[0]] + 1):
         pa = dict((names[i], i) for i in range(*prev))
         ca = dict((names[i], i) for i in range(lo, hi))
         if chain[lo] in nucleic_chains and "O3'" in pa and 'P' in ca:

@@ -43,6 +43,17 @@ import rdkit.Chem as rd_chem
 import zstandard as zstd
 
 BondAtomId: TypeAlias = tuple[str, int, str]
+
+
+def is_implicit_peptide_bond(
+    left: BondAtomId, right: BondAtomId, *, single: bool, standard: bool
+) -> bool:
+  """Recognize a standard peptide using sequence positions, not authored IDs."""
+  left, right = sorted((left, right), key=lambda atom: atom[1])
+  return (single and standard and left[0] == right[0]
+          and right[1] == left[1] + 1 and (left[2], right[2]) == ('C', 'N'))
+
+
 # A constraint endpoint: (chain_id, res_id) for a residue, (chain_id, res_id, atom_name) for one atom. 1-based res_id,
 # written in the JSON as ["A", 12] or ["L", 1, "C3"], as bondedAtomPairs writes atoms.
 ConstraintToken: TypeAlias = tuple[str, int] | tuple[str, int, str]
@@ -1124,6 +1135,18 @@ class Input:
   rng_seeds: Sequence[int]
   bonded_atom_pairs: Sequence[tuple[BondAtomId, BondAtomId]] | None = None
   user_ccd: str | None = None
+  bonded_atom_types: tuple[str, ...] | None = None
+  # Authored output metadata; model bond encoders retain their existing policy.
+  bonded_atom_orders: tuple[str, ...] | None = None
+  # Internal annotated-structure provenance; public JSON bonds remain explicit
+  # restraints. Chai/Boltz restraint projections may omit intrinsic peptides.
+  bonds_are_topology: bool = False
+  residue_type_aliases: tuple[tuple[str, str], ...] = ()
+  # Authored labels for host-side addressing/output; model positions may differ.
+  residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
+  model_residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
+  _model_residue_ids: Mapping[tuple[str, int], int] = dataclasses.field(init=False, repr=False, compare=False, hash=False)
+  coordinate_template_chains: tuple[str, ...] = ()
   constraints: Sequence[PocketConstraint | ContactConstraint] = ()
   crosslinks: Sequence[tuple[str, tuple[str, int], tuple[str, int]]] = ()
 
@@ -1155,6 +1178,32 @@ class Input:
       object.__setattr__(
           self, 'bonded_atom_pairs', tuple(self.bonded_atom_pairs)
       )
+
+    if self.bonded_atom_types is not None:
+      if len(self.bonded_atom_types) != len(self.bonded_atom_pairs or ()):
+        raise ValueError('Bond types must match bonded atom pairs')
+      if set(self.bonded_atom_types) - {'covale', 'metalc'}:
+        raise ValueError('Unsupported bond type')
+
+    for field in ('residue_numbering', 'model_residue_numbering'):
+      if (numbering := getattr(self, field)) is not None:
+        object.__setattr__(self, field, {
+            chain: tuple(ids) for chain, ids in numbering.items()
+        })
+    object.__setattr__(self, '_model_residue_ids', {
+        (chain, authored): model
+        for chain, numbers in (self.model_residue_numbering or {}).items()
+        for authored, model in zip(self.residue_numbering[chain], numbers, strict=True)
+    })
+    if self.bonded_atom_types is not None:
+      object.__setattr__(self, 'bonded_atom_types', tuple(self.bonded_atom_types))
+    if self.bonded_atom_orders is not None:
+      if len(self.bonded_atom_orders) != len(self.bonded_atom_pairs or ()):
+        raise ValueError('Bond orders must match bonded atom pairs')
+      orders = tuple(value.lower() for value in self.bonded_atom_orders)
+      if set(orders) - {'sing', 'doub', 'trip', 'quad', 'arom', 'delo', 'pi', 'poly', '?', '.'}:
+        raise ValueError('Unsupported bond order')
+      object.__setattr__(self, 'bonded_atom_orders', orders)
 
     object.__setattr__(self, 'constraints', tuple(self.constraints))
     lengths = {c.id: (len(c.sequence) if hasattr(c, 'sequence') else None) for c in self.chains}
@@ -1320,6 +1369,8 @@ class Input:
             'modelSeeds',
             'sequences',
             'bondedAtomPairs',
+            'bondedAtomTypes',
+            'bondedAtomOrders',
             'userCCD',
             'userCCDPath',
             'constraints',
@@ -1455,12 +1506,18 @@ class Input:
         rng_seeds=[int(seed) for seed in raw_json['modelSeeds']],
         bonded_atom_pairs=bonded_atom_pairs,
         user_ccd=user_ccd,
+        bonded_atom_types=raw_json.get('bondedAtomTypes'),
+        bonded_atom_orders=raw_json.get('bondedAtomOrders'),
         constraints=tuple(_parse_constraint(c, i) for i, c in enumerate(raw_json.get('constraints') or [])),
         crosslinks=tuple(crosslinks_lib.flat(raw_json.get('crosslinks') or [])),
     )
 
   @classmethod
-  def from_mmcif(cls, mmcif_str: str, ccd: chemical_components.Ccd) -> Self:
+  def from_mmcif(
+      cls, mmcif_str: str, ccd: chemical_components.Ccd, *,
+      strict_polymer_types: bool = False,
+      fix_mse_residues: bool = True,
+  ) -> Self:
     """Loads the input from an mmCIF string.
 
     WARNING: Since rng seeds are not stored in mmCIFs, an rng seed is sampled
@@ -1469,6 +1526,9 @@ class Input:
     Args:
       mmcif_str: The mmCIF string.
       ccd: The chemical components dictionary.
+      fix_mse_residues: Whether to replace selenomethionine with methionine.
+      strict_polymer_types: Preserve declared D-peptides,
+        rejecting any other polymer type unsupported by the input classes.
 
     Returns:
       The input in an Input format.
@@ -1476,8 +1536,7 @@ class Input:
 
     struc = structure.from_mmcif(
         mmcif_str,
-        # Change MSE residues to MET residues.
-        fix_mse_residues=True,
+        fix_mse_residues=fix_mse_residues,
         # Fix arginine atom names. This is not needed since the input discards
         # any atom-level data, but kept for consistency with the paper.
         fix_arginines=True,
@@ -1485,9 +1544,8 @@ class Input:
         fix_unknown_dna=True,
         # Do not include water molecules.
         include_water=False,
-        # Do not include things like DNA/RNA hybrids. This will be changed once
-        # we have a way of handling these in the AlphaFold 3 input format.
-        include_other=False,
+        # The annotated converter preserves declared polymer chemistry explicitly.
+        include_other=strict_polymer_types,
         # Include the specific bonds defined in the mmCIF bond table, e.g.
         # covalent bonds for PTMs.
         include_bonds=True,
@@ -1499,10 +1557,18 @@ class Input:
     sequences = struc.chain_single_letter_sequence(
         include_missing_residues=True
     )
+    # Per-chain res_id (label_seq_id), aligned 1:1 with `sequences` above (same
+    # include_missing_residues). Captured so gaps in the input numbering (e.g. a
+    # crop) survive the sequence-only Input round-trip into `residue_index`.
+    res_ids_by_chain = {
+        chain: struc.residues_table.id[struc.residues_table.chain_key == key]
+        for chain, key in zip(struc.chains_table.id, struc.chains_table.key, strict=True)
+    }
 
     chains = []
+    residue_numbering: dict[str, Sequence[int]] = {}
     for chain_id, chain_type in zip(
-        struc.group_by_chain.chain_id, struc.group_by_chain.chain_type
+        struc.chains_table.id, struc.chains_table.type
     ):
       sequence = sequences[chain_id]
 
@@ -1538,7 +1604,25 @@ class Input:
             if orig != fixed
         ]
 
-        if chain_type == mmcif_names.PROTEIN_CHAIN:
+        chain_res_ids = [int(res_id) for res_id in res_ids_by_chain[chain_id]]
+        # res_id -> position lookup (to_structure) and relpos both require
+        # unique numbering within a chain; fail loudly rather than mis-map.
+        if len(set(chain_res_ids)) != len(chain_res_ids):
+          raise ValueError(
+              f'Chain {chain_id} has duplicate residue IDs {chain_res_ids};'
+              ' residue numbering (e.g. from insertion codes) must be unique.'
+          )
+        # Only record numbering that departs from the implicit default: a
+        # chain absent from the mapping already means contiguous 1..N (see
+        # the `residue_numbering` docstring). Recording the default
+        # explicitly made from_mmcif(x.to_structure()) != x for every Input
+        # built without residue_numbering, since __eq__ compares the field.
+        if chain_res_ids != list(range(1, len(chain_res_ids) + 1)):
+          residue_numbering[chain_id] = chain_res_ids
+
+        if chain_type == mmcif_names.PROTEIN_CHAIN or (
+            strict_polymer_types and chain_type == mmcif_names.POLYPEPTIDE_D_CHAIN
+        ):
           chains.append(
               ProteinChain(id=chain_id, sequence=sequence, ptms=modifications)
           )
@@ -1553,6 +1637,10 @@ class Input:
               DnaChain(
                   id=chain_id, sequence=sequence, modifications=modifications
               )
+          )
+        elif strict_polymer_types:
+          raise ValueError(
+              f'Unsupported polymer type {chain_type!r} in chain {chain_id}'
           )
 
     bonded_atom_pairs = []
@@ -1569,7 +1657,20 @@ class Input:
         # mmCIFs don't store rng seeds, so we need to sample one here.
         rng_seeds=[_sample_rng_seed()],
         bonded_atom_pairs=bonded_atom_pairs or None,
+        residue_numbering=residue_numbering or None,
     )
+
+  @property
+  def covalent_bond_pairs(self):
+    """Declared links that can remove covalent leaving groups."""
+    pairs = tuple(self.bonded_atom_pairs or ())
+    return pairs if self.bonded_atom_types is None else tuple(
+        pair for pair, kind in zip(pairs, self.bonded_atom_types, strict=True)
+        if kind != 'metalc')
+
+  def model_residue_id(self, chain: str, residue: int) -> int:
+    """Map an authored residue ID to its model position, retaining crop gaps."""
+    return self._model_residue_ids.get((chain, residue), residue)
 
   def to_structure(self, ccd: chemical_components.Ccd) -> structure.Structure:
     """Converts Input to a Structure.
@@ -1622,6 +1723,14 @@ class Input:
           else:
             raise ValueError('Ligand must have one of CCD ID or SMILES set.')
 
+    # res_id -> 0-based position within a chain. bonded_atom_pairs reference
+    # residues by res_id, which is contiguous 1..N unless residue_numbering
+    # carries gaps; in that case map through the numbering rather than assuming
+    # res_id - 1 == position.
+    def _res_position(chain_id: str, res_id: int) -> int:
+      numbering = None if self.residue_numbering is None else self.residue_numbering.get(chain_id)
+      return res_id - 1 if numbering is None else list(numbering).index(res_id)
+
     # Remap bond chain IDs from chain IDs to chain indices and convert to
     # 0-based residue indexing.
     bonded_atom_pairs = []
@@ -1629,11 +1738,19 @@ class Input:
     if self.bonded_atom_pairs is not None:
       for bond_beg, bond_end in self.bonded_atom_pairs:
         bonded_atom_pairs.append((
-            (chain_indices[bond_beg[0]], bond_beg[1] - 1, bond_beg[2]),
-            (chain_indices[bond_end[0]], bond_end[1] - 1, bond_end[2]),
+            (
+                chain_indices[bond_beg[0]],
+                _res_position(bond_beg[0], bond_beg[1]),
+                bond_beg[2],
+            ),
+            (
+                chain_indices[bond_end[0]],
+                _res_position(bond_end[0], bond_end[1]),
+                bond_end[2],
+            ),
         ))
 
-    return structure.from_sequences_and_bonds(
+    result = structure.from_sequences_and_bonds(
         sequences=sequences,
         chain_types=poly_types,
         sequence_formats=formats,
@@ -1644,6 +1761,13 @@ class Input:
         bond_type=mmcif_names.COVALENT_BOND,
         release_date=None,
     )
+    if self.residue_numbering:
+      numbering = result.residues_table.id.copy()
+      for chain, key in zip(result.chains_table.id, result.chains_table.key, strict=True):
+        if chain in self.residue_numbering:
+          numbering[result.residues_table.chain_key == key] = self.residue_numbering[chain]
+      result = result.copy_and_update_residues(res_id=numbering)
+    return result
 
   def to_json(self) -> str:
     """Converts Input to an AlphaFold JSON."""
@@ -1657,6 +1781,19 @@ class Input:
       seq_id = [c.id for c in chains] if len(chains) > 1 else chains[0].id
       sequences.append(chains[0].to_dict(seq_id=seq_id))
 
+    def json_atom(atom: BondAtomId) -> BondAtomId:
+      chain_id, res_id, atom_name = atom
+      numbering = (self.residue_numbering or {}).get(chain_id)
+      if numbering is not None:
+        res_id = numbering.index(res_id) + 1
+      return chain_id, res_id, atom_name
+
+    bonded_atom_pairs = self.bonded_atom_pairs
+    if bonded_atom_pairs is not None:
+      bonded_atom_pairs = tuple(
+          (json_atom(a), json_atom(b)) for a, b in bonded_atom_pairs
+      )
+
     alphafold_json = json.dumps(
         {
             'dialect': JSON_DIALECT,
@@ -1664,7 +1801,11 @@ class Input:
             'name': self.name,
             'sequences': sequences,
             'modelSeeds': self.rng_seeds,
-            'bondedAtomPairs': self.bonded_atom_pairs,
+            'bondedAtomPairs': bonded_atom_pairs,
+            **({'bondedAtomTypes': self.bonded_atom_types}
+               if self.bonded_atom_types is not None else {}),
+            **({'bondedAtomOrders': self.bonded_atom_orders}
+               if self.bonded_atom_orders is not None else {}),
             'userCCD': self.user_ccd,
             # written only when present, so an input without them serialises as before
             **({'constraints': [c.to_dict() for c in self.constraints]} if self.constraints else {}),

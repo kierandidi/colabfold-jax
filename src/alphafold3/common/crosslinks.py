@@ -325,6 +325,7 @@ def expand_json(raw: Mapping[str, Any], ccd, remove_overlapping_pairs: bool = Tr
   fresh = (c for c in _chain_ids() if (len(c), c) > last)
   sequences = list(raw['sequences'])
   bonds = [list(map(list, b)) for b in raw.get('bondedAtomPairs') or []]
+  original_bond_count = len(bonds)
   codes = []
   for name, a, b in flat(links):
     xl = lookup(name)
@@ -341,6 +342,9 @@ def expand_json(raw: Mapping[str, Any], ccd, remove_overlapping_pairs: bool = Tr
       codes.append(xl.code)
   raw['sequences'] = sequences
   raw['bondedAtomPairs'] = bonds
+  for field, value in (('bondedAtomTypes', 'covale'), ('bondedAtomOrders', 'sing')):
+    if raw.get(field) is not None:
+      raw[field] = [*raw[field], *([value] * (len(bonds) - original_bond_count))]
   raw['userCCD'] = (raw.get('userCCD') or '') + ''.join(blocks[c] for c in codes)
   return raw, dropped
 
