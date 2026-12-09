@@ -38,6 +38,8 @@ annotated-cif = [
 runtime = [
     "absl-py>=2.3.1",
     "dm-haiku==0.0.17",
+    # JAX's bounded persistent cache uses a group-writable, stable lock inode.
+    "filelock>=4.2.9",
     "jax==0.10.2",
     # Match upstream Apple GPU MSA behavior.
     "jax-mps==0.10.11; sys_platform == 'darwin' and platform_machine == 'arm64'",

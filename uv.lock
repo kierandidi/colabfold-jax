@@ -121,12 +121,25 @@ dependencies = [
 
 [package.optional-dependencies]
 annotated-cif = [
+    { name = "absl-py" },
     { name = "atomworks" },
     { name = "biotite" },
+    { name = "dm-haiku" },
+    { name = "filelock" },
+    { name = "jax" },
     { name = "rdkit" },
+    { name = "tokamax" },
 ]
 gcsfs = [
     { name = "gcsfs" },
+]
+runtime = [
+    { name = "absl-py" },
+    { name = "dm-haiku" },
+    { name = "filelock" },
+    { name = "jax" },
+    { name = "rdkit" },
+    { name = "tokamax" },
 ]
 
 [package.dev-dependencies]
@@ -137,41 +150,36 @@ dev = [
     { name = "pytest" },
 ]
 runtime = [
-    { name = "absl-py" },
-    { name = "dm-haiku" },
-    { name = "jax" },
-    { name = "jax-mps", marker = "sys_platform != 'linux'" },
-    { name = "rdkit" },
-    { name = "tokamax" },
+    { name = "alphafold3-colabfold", extra = ["runtime"] },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "absl-py", marker = "extra == 'runtime'", specifier = ">=2.3.1" },
+    { name = "alphafold3-colabfold", extras = ["runtime"], marker = "extra == 'annotated-cif'" },
     { name = "atomworks", marker = "extra == 'annotated-cif'", specifier = ">=3.1" },
     { name = "biotite", marker = "extra == 'annotated-cif'" },
+    { name = "dm-haiku", marker = "extra == 'runtime'", specifier = "==0.0.17" },
     { name = "dm-tree" },
     { name = "etils", extras = ["epath"] },
+    { name = "filelock", marker = "extra == 'runtime'", specifier = ">=4.2.9" },
     { name = "gcsfs", marker = "extra == 'gcsfs'" },
+    { name = "jax", marker = "extra == 'runtime'", specifier = "==0.10.2" },
     { name = "ml-collections" },
     { name = "msgpack" },
     { name = "numpy" },
     { name = "rdkit", marker = "extra == 'annotated-cif'", specifier = "==2026.3.3" },
+    { name = "rdkit", marker = "extra == 'runtime'", specifier = "==2026.3.3" },
+    { name = "tokamax", marker = "extra == 'runtime'", specifier = "==0.0.12" },
     { name = "tqdm" },
     { name = "zstandard" },
 ]
-provides-extras = ["annotated-cif", "gcsfs"]
+provides-extras = ["annotated-cif", "runtime", "gcsfs"]
 
 [package.metadata.requires-dev]
 cuda12 = [{ name = "jax", extras = ["cuda12"], marker = "sys_platform != 'darwin'", specifier = "==0.10.2" }]
 dev = [{ name = "pytest", specifier = ">=6.0" }]
-runtime = [
-    { name = "absl-py", specifier = ">=2.3.1" },
-    { name = "dm-haiku", specifier = "==0.0.17" },
-    { name = "jax", specifier = "==0.10.2" },
-    { name = "jax-mps", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.10.11" },
-    { name = "rdkit", specifier = "==2026.3.3" },
-    { name = "tokamax", specifier = "==0.0.12" },
-]
+runtime = [{ name = "alphafold3-colabfold", extras = ["runtime"] }]
 
 [[package]]
 name = "annotated-types"
@@ -449,6 +457,15 @@ epath = [
 ]
 epy = [
     { name = "typing-extensions" },
+]
+
+[[package]]
+name = "filelock"
+version = "4.2.9"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/1d/d730c664fcb4f1d264a722722a3134cf0881854f73c1fd58abf87572f232/filelock-4.2.9.tar.gz", hash = "sha256:96530b7c538d4ea08493ab067247aab7948c54d8cd622cce711c97cccc5d9896", size = 663116, upload-time = "2026-11-04T18:37:10.014Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/00/05/76184fe08339723d643ab47887a8e4de8f2921ca4e008617ab7490af7857/filelock-4.2.9-py3-none-any.whl", hash = "sha256:a379c50a729e5b68c8519a4d26489f755d9769960a236ecd838190e2a78db2e9", size = 164734, upload-time = "2026-11-04T18:37:08.273Z" },
 ]
 
 [[package]]
