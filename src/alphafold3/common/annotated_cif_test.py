@@ -312,3 +312,23 @@ def test_rf3_retinal_atomization_preserves_peptide_edges():
   for left, right in inp.bonded_atom_pairs:
     a, b = token_of[left], token_of[right]
     assert consumed[a, b] == consumed[b, a] == 1
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'chai1', 'rosettafold3', 'boltz2', 'af2_ptm'])
+@pytest.mark.parametrize('code,atom_name', [('ALA', 'O'), ('ALA', 'CA'), ('GLY', 'CA')])
+def test_sparse_coordinate_geometry_refusals(tmp_path, model, code, atom_name):
+  atoms = residue(code)
+  atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+  atoms.chain_id[:] = 'A'
+  selected = np.flatnonzero(atoms.atom_name == atom_name)
+  path = tmp_path / 'sparse.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories={'condition_coordinate_1_atom': {
+          'idx0': selected, **{f'val{i}': atoms.coord[selected, i] for i in range(3)},
+      }}))
+  unsupported = atom_name == 'O' or (code == 'ALA' and model not in ('rosettafold3', 'boltz2'))
+  if unsupported:
+    with pytest.raises(ValueError, match=f'{model} cannot consume coordinate geometry for chain A'):
+      annotated_cif_to_input(path, model=model)
+  else:
+    assert annotated_cif_to_input(path, model=model).protein_chains[0].templates

@@ -309,6 +309,25 @@ def _coordinate_templates(
     return templates
 
 
+def _validate_coordinate_geometry(atoms: AtomArray, selected: np.ndarray, model: str) -> None:
+    """Reject sparse selections whose coordinate values never enter template geometry."""
+    for chain in np.unique(atoms.chain_id[selected]):
+        mask = selected & (atoms.chain_id == chain)
+        names = set(atoms.atom_name[mask])
+        oxygen_only = names <= {'O', 'OXT'}
+        unsupported_ca = (
+            names <= {'CA', 'O', 'OXT'}
+            and model not in ('rosettafold3', 'boltz2')
+            and not np.any(mask & (atoms.res_name == 'GLY') & (atoms.atom_name == 'CA'))
+        )
+        if oxygen_only or unsupported_ca:
+            raise ValueError(
+                f'{model} cannot consume coordinate geometry for chain {chain} '
+                f'from selected atoms {sorted(names)}; supply a complete backbone '
+                'or supported pseudo-beta coordinates'
+            )
+
+
 def _validate_reference_stereochemistry(residue: AtomArray, template: AtomArray) -> None:
     """Reject a reference that contradicts any fully observed tetrahedral center."""
     observed = {str(name): i for i, name in enumerate(residue.atom_name)}
@@ -770,6 +789,7 @@ def annotated_cif_to_input(
         raise ValueError("The fully unresolved input has no atom sites for the CIF parser")
     # Query indices include unresolved residues; only selected atoms enter templates.
     templates = _coordinate_templates(atoms, selected)
+    _validate_coordinate_geometry(atoms, selected, model)
     if overlap := set(templates) & set(block.get("template_hits_by_chain_id", {})):
         raise ValueError(f"Chains have both coordinate and hit templates: {sorted(overlap)}")
     original_names = atoms.res_name

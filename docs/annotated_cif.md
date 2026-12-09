@@ -42,6 +42,9 @@ coordinates or inter-chain placement. OpenDDE v2 masks template coordinates at
 residues it treats as unknown, including MSE. A chain cannot combine coordinate
 targets and search-hit templates. Internal coordinate groups must be materialized
 as coordinate targets before conversion; this adapter does not change their frame.
+Oxygen-only coordinate targets are rejected. CA-only targets on non-glycine
+residues are rejected except for RoseTTAFold3 and Boltz2; most template encoders
+need pseudo-beta coordinates or complete N/CA/C backbone frames.
 
 ESMFold2 variants reject nonsingle inter-residue bonds. OpenBind rejects requested
 polymer atoms that its native leaving-atom policy would discard. Unsupported
