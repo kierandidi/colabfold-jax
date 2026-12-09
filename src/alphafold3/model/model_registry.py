@@ -962,6 +962,7 @@ _FEATURISE = {
     'rosettafold3': dict(**({} if os.environ.get('AF3_NO_TERMINAL_DROP')
                             else dict(drop_atoms=('OXT', 'OP3', 'O3P'))),
                          chirals=True, atomized_element_names=True,
+                         template_atomized_centers=True,
                          # atomworks keeps OXT/OP3 of an atomised residue only at the chain end
                          drop_inner_terminal_atoms=True,
                          restype_alignment=True,

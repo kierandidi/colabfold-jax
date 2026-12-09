@@ -97,6 +97,58 @@ class TemplatePolicyTest(absltest.TestCase):
     rows = [l.split() for l in out.splitlines() if l.startswith(('ATOM', 'HETATM'))]
     self.assertEqual(len(rows), 5)
 
+  def test_rf3_atomized_centers_keep_raw_atoms_and_partial_masks(self):
+    import datetime
+    import types
+    import numpy as np
+    from alphafold3 import structure
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import mmcif_names
+    template = structure.from_atom_arrays(
+        name='centers', release_date=datetime.date(2020, 1, 1),
+        chain_id=np.array(['A'] * 6, dtype=object),
+        chain_type=np.array([mmcif_names.PROTEIN_CHAIN] * 6, dtype=object),
+        res_id=np.array([1, 2, 2, 2, 3, 3], np.int32),
+        res_name=np.array(['ALA', 'MSE', 'MSE', 'MSE', 'SEP', 'SEP'], dtype=object),
+        atom_name=np.array(['CA', 'N', 'C', 'SE', 'N', 'P'], dtype=object),
+        atom_element=np.array(['C', 'N', 'C', 'SE', 'N', 'P'], dtype=object),
+        atom_x=np.array([12, 1, 3, 7, 4, 9], np.float32),
+        atom_y=np.zeros(6, np.float32), atom_z=np.zeros(6, np.float32),
+    )
+    fold_input = fi.Input(name='centers', rng_seeds=[1], chains=[fi.ProteinChain(
+        id='A', sequence='AMS', ptms=[('MSE', 2), ('SEP', 3)], unpaired_msa='', paired_msa='',
+        templates=[fi.Template(mmcif=template.to_mmcif(), query_to_template_map={0: 0, 1: 1, 2: 2})])])
+    names = np.full((8, 24), '', dtype=object)
+    names[0, :3] = ['N', 'CA', 'C']
+    names[1:, 0] = ['N', 'C', 'SE', 'CE', 'N', 'P', 'O1P']
+    ref_mask = names != ''
+    batch = dict(
+        token_atoms_layout=types.SimpleNamespace(
+            chain_id=np.full((8, 24), 'A', dtype=object),
+            res_id=np.broadcast_to(np.array([1, 2, 2, 2, 2, 3, 3, 3])[:, None], (8, 24)),
+            atom_name=names),
+        ref_mask=ref_mask, is_protein=np.ones(8, bool),
+        template_aatype=np.array([[0, 12, 12, 12, 12, 15, 15, 15]], np.int32),
+        template_atom_positions=np.full((1, 8, 24, 3), 42, np.float32),
+        template_atom_mask=np.ones((1, 8, 24), bool))
+    standard = batch['template_atom_positions'][:, 0].copy()
+    aatype = batch['template_aatype'].copy()
+    template_policy.atomized_template_centers(batch, fold_input)
+    np.testing.assert_array_equal(batch['template_atom_positions'][:, 0], standard)
+    np.testing.assert_array_equal(batch['template_aatype'], aatype)
+    self.assertTrue(batch['template_atom_mask'][:, 0].all())
+    for token, x in [(1, 1), (2, 3), (3, 7), (5, 4), (6, 9)]:
+      np.testing.assert_array_equal(batch['template_atom_positions'][0, token, 1], [x, 0, 0])
+      self.assertEqual(batch['template_atom_mask'][0, token].sum(), 1)
+    self.assertFalse(batch['template_atom_mask'][0, [4, 7]].any())
+    expected_pos = batch['template_atom_positions'].copy()
+    expected_mask = batch['template_atom_mask'].copy()
+    batch['token_atoms_layout'].res_id = batch['token_atoms_layout'].res_id * 10
+    numbered = types.SimpleNamespace(chains=fold_input.chains, residue_numbering={'A': [10, 20, 30]})
+    template_policy.atomized_template_centers(batch, numbered)
+    np.testing.assert_array_equal(batch['template_atom_positions'], expected_pos)
+    np.testing.assert_array_equal(batch['template_atom_mask'], expected_mask)
+
 
 if __name__ == '__main__':
   absltest.main()

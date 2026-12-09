@@ -2498,6 +2498,9 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     from alphafold3.model.pipeline import template_policy
     if template_policy.resolve(knobs['templates'])['modified'] == 'unk_restype':
       template_policy.unknown_restype_templates(batch, fold_input)
+  if knobs.get('template_atomized_centers') and fold_input is not None:
+    from alphafold3.model.pipeline import template_policy
+    template_policy.atomized_template_centers(batch, fold_input)
   # 'no_msa': helixfold3 builds its GAP-typed mock templates only in its no-MSA mode; when it
   # runs its MSA pipeline an absent template is four zero slots typed ALA, AF3's own padding
   # (its MSA pipeline runs whenever a chain carries an alignment OR templates)

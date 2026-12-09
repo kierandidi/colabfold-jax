@@ -142,6 +142,63 @@ _UNK_RESTYPE, _GAP_RESTYPE = 20, 21   # our protein UNK and gap indices
 _BACKBONE_DENSE = (0, 1, 2, 4)
 
 
+def atomized_template_centers(batch, fold_input):
+  """RF3 conditions an atomized token on its own atom, not its residue's CA.
+
+  Keep the existing dense template representation: only the center slot read
+  by RF3 is populated for each atomized protein token. Read the original atom
+  names so that SE and phosphate atoms are not lost through atom37 or MSE
+  normalization. An absent template atom stays unconditioned.
+  """
+  from alphafold3 import structure
+  from alphafold3.common import folding_input as fi
+  from alphafold3.model import protein_data_processing
+  layout = batch.get('token_atoms_layout')
+  if layout is None or 'template_aatype' not in batch:
+    return batch
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  ref_mask = np.asarray(batch['ref_mask']).astype(bool)
+  atomized = (ref_mask.sum(-1) == 1) & np.asarray(batch['is_protein']).astype(bool)
+  if not atomized.any():
+    return batch
+  aatype = np.asarray(batch['template_aatype'])
+  pos = np.array(batch['template_atom_positions'], copy=True)
+  mask = np.array(batch['template_atom_mask'], copy=True)
+  for chain in fold_input.chains:
+    if not isinstance(chain, fi.ProteinChain) or not chain.templates:
+      continue
+    tokens = np.flatnonzero(atomized & (layout.chain_id[:, 0] == chain.id))
+    if not len(tokens):
+      continue
+    numbering = (getattr(fold_input, 'residue_numbering', None) or {}).get(chain.id)
+    query_of = None if numbering is None else {int(residue): i for i, residue in enumerate(numbering)}
+    names = {str(layout.atom_name[t, ref_mask[t].argmax()]) for t in tokens}
+    atom_order = {name: i for i, name in enumerate(sorted(names))}
+    for k, template in enumerate(chain.templates[:aatype.shape[0]]):
+      struc = structure.from_mmcif(
+          template.mmcif, fix_mse_residues=False, fix_arginines=False,
+          include_bonds=False, include_water=False, include_other=True,
+      ).filter_to_entity_type(protein=True)
+      arrays = struc.to_res_arrays(include_missing_residues=True, atom_order=atom_order)
+      for t in tokens:
+        residue = int(layout.res_id[t, 0])
+        query = residue - 1 if query_of is None else query_of[residue]
+        hit = template.query_to_template_map.get(query)
+        pos[k, t] = 0
+        mask[k, t] = 0
+        if hit is None or hit >= len(arrays.atom_mask):
+          continue
+        name = str(layout.atom_name[t, ref_mask[t].argmax()])
+        atom = atom_order[name]
+        if arrays.atom_mask[hit, atom] and arrays.atom_occupancy[hit, atom] > 0:
+          center = protein_data_processing.RESTYPE_RIGIDGROUP_DENSE_ATOM_IDX[aatype[k, t], 0, 1]
+          pos[k, t, center] = arrays.atom_positions[hit, atom]
+          mask[k, t, center] = 1
+  batch['template_atom_positions'] = pos
+  batch['template_atom_mask'] = mask
+  return batch
+
+
 def unknown_restype_templates(batch, fold_input):
   """modified='unk_restype', on the featurised batch: each template residue outside the 20 standard amino acids
   (raw name: SEP, MSE, UNK, ...) reads restype UNK, with its N, CA, C and CB taken by atom name from the template
