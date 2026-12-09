@@ -534,6 +534,11 @@ resort to running AlphaFold 3 in the slow CPU-only mode even though it has a GPU
     uv run build_data
     ```
 
+    `build_data` downloads the full wwPDB CCD to the environment's
+    `site-packages/share/libcifpp/components.cif` when it is missing, and reuses
+    that file on later runs, including offline. To use an existing full CCD,
+    set `LIBCIFPP_DATA_DIR` to the directory containing `components.cif`.
+
 6.  Check the installation by running the AlphaFold 3 data test:
 
     ```sh
