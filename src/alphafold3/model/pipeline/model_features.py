@@ -3184,6 +3184,51 @@ def _add_token_bonds(batch, pairs, order_code):
   return batch
 
 
+def _filter_continuous_polymer_bonds(batch, fold_input):
+  """Apply Protenix's polymer exclusion to bonds already in the AF3 gathers.
+
+  The shared featuriser can supply explicit polymer-polymer bonds before the
+  model-specific additions run. Protenix/OpenDDE get_bond_features excludes
+  inter-residue polymer bonds, then restores only discontinuous ones. Keep
+  intra-residue bonds, ligand links, chain breaks and inter-chain crosslinks.
+  This changes the network feature only; the authored topology stays intact.
+  """
+  from alphafold3.constants import chemical_components
+
+  layout = batch.get('token_atoms_layout')
+  if layout is None:
+    return
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
+  polymer = {}
+  for name in np.unique(layout.res_name):
+    kind = ''.join((ccd.get(str(name)) or {}).get('_chem_comp.type', ())).upper()
+    polymer[str(name)] = ('PEPTIDE' in kind and kind != 'PEPTIDE-LIKE'
+                         or 'DNA' in kind or 'RNA' in kind)
+  position = fold_input.model_residue_id
+  token_residues = []
+  for t, mask in enumerate(np.asarray(batch['ref_mask']).astype(bool)):
+    live = np.flatnonzero(mask)
+    if not live.size:
+      token_residues.append(None)
+      continue
+    s = live[0]
+    chain, residue = str(layout.chain_id[t, s]), int(layout.res_id[t, s])
+    token_residues.append((chain, position(chain, residue),
+                           polymer[str(layout.res_name[t, s])]))
+  for prefix in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
+    if f'{prefix}:gather_idxs' not in batch:
+      continue
+    mask = np.array(batch[f'{prefix}:gather_mask'])
+    for row in np.flatnonzero(mask.all(axis=1)):
+      a, b = batch[f'{prefix}:gather_idxs'][row]
+      left, right = token_residues[a], token_residues[b]
+      if (left is not None and right is not None and left[2] and right[2]
+          and left[0] == right[0] and abs(left[1] - right[1]) == 1):
+        mask[row] = False
+    batch[f'{prefix}:gather_mask'] = mask
+
+
 def _declared_polymer_bonds(batch, fold_input, rule='all'):
   """bondedAtomPairs that AF3 does not featurise, as token bonds, by the vendor's own rule.
 
@@ -3200,11 +3245,13 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   """
   from alphafold3.model import features
 
+  rule = 'all' if rule is True else rule
+  if rule == 'discontinuous' and fold_input is not None:
+    _filter_continuous_polymer_bonds(batch, fold_input)
   pairs_in = getattr(fold_input, 'bonded_atom_pairs', None) if fold_input is not None else None
   layout = batch.get('token_atoms_layout')
   if not pairs_in or layout is None:
     return batch
-  rule = 'all' if rule is True else rule
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   polymers = {c.id for c in fold_input.chains if type(c).__name__ in ('ProteinChain', 'RnaChain', 'DnaChain')}
   standard = _standard_residue_names()
