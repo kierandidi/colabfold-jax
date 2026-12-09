@@ -128,8 +128,28 @@ jax.tree_util.register_dataclass(
 )
 
 
+def equivalent_residue_aliases(
+    aliases: Sequence[tuple[str, str]], ccd: chemical_components.Ccd
+) -> dict[str, str]:
+  """Group generated protein aliases by named atoms and exact reference chemistry."""
+  representatives = {}
+  result = {}
+  for alias, parent in aliases:
+    if parent not in residue_names.PROTEIN_TYPES:
+      continue
+    mol = rdkit_utils.mol_from_ccd_cif(ccd[alias])
+    names = tuple(sorted(atom.GetProp('atom_name') for atom in mol.GetAtoms()))
+    indices = {name: index + 1 for index, name in enumerate(names)}
+    for atom in mol.GetAtoms():
+      atom.SetAtomMapNum(indices[atom.GetProp('atom_name')])
+    key = (parent, names, Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True))
+    result[alias] = representatives.setdefault(key, alias)
+  return result
+
+
 def _compute_asym_entity_and_sym_id(
     all_tokens: atom_layout.AtomLayout,
+    entity_aliases: Mapping[str, str] | None = None,
 ) -> Chains:
   """Compute asym_id, entity_id and sym_id.
 
@@ -141,6 +161,7 @@ def _compute_asym_entity_and_sym_id(
   """
 
   # Find identical sequences and assign entity_id and sym_id to every chain.
+  entity_aliases = entity_aliases or {}
   seq_to_entity_id_sym_id = {}
   seen_chain_ids = set()
   chain_ids = []
@@ -151,7 +172,7 @@ def _compute_asym_entity_and_sym_id(
     if chain_id not in seen_chain_ids:
       asym_id = len(seen_chain_ids) + 1
       seen_chain_ids.add(chain_id)
-      seq = ','.join(all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
+      seq = tuple(entity_aliases.get(name, name) for name in all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
       if seq not in seq_to_entity_id_sym_id:
         entity_id = len(seq_to_entity_id_sym_id) + 1
         sym_id = 1
@@ -184,6 +205,8 @@ def tokenizer(
     max_atoms_per_token: int,
     flatten_non_standard_residues: bool,
     logging_name: str,
+    *,
+    flatten_mse: bool = False,
 ) -> tuple[atom_layout.AtomLayout, atom_layout.AtomLayout, np.ndarray]:
   """Maps a flat atom layout to tokens for evoformer.
 
@@ -244,7 +267,7 @@ def tokenizer(
     )
     if chain_type in mmcif_names.PEPTIDE_CHAIN_TYPES:
       res_name = res_names[0]
-      nonstandard = res_name not in residue_names.PROTEIN_TYPES_WITH_UNKNOWN and res_name != residue_names.MSE
+      nonstandard = res_name not in residue_names.PROTEIN_TYPES_WITH_UNKNOWN and (res_name != residue_names.MSE or flatten_mse)
       # one token holds at most max_atoms_per_token atoms; a bigger modified residue is atomised, not truncated
       if atomize or (nonstandard and (flatten_non_standard_residues or len(idxs) > max_atoms_per_token)):
         # For non-standard protein residues take all atoms.
@@ -477,6 +500,7 @@ class MSA:
       logging_name: str,
       max_paired_sequence_per_species: int,
       resolve_msa_overlaps: bool = True,
+      query_sequence_by_chain_id: Mapping[str, str] | None = None,
   ) -> Self:
     """Compute the msa features."""
     seen_entities = {}
@@ -487,7 +511,8 @@ class MSA:
         name=logging_name,
     )
     prot = substruct.filter_to_entity_type(protein=True)
-    num_unique_chains = len(set(prot.chain_single_letter_sequence().values()))
+    query_sequences = substruct.chain_single_letter_sequence() | (query_sequence_by_chain_id or {})
+    num_unique_chains = len({query_sequences[c] for c in prot.chain_single_letter_sequence()})
     need_msa_pairing = num_unique_chains > 1
 
     np_chains_list = []
@@ -502,7 +527,7 @@ class MSA:
       three_letter_sequence = ','.join(chain_tokens.res_name.tolist())
       chain_num_tokens = len(chain_tokens.atom_name)
       if chain_type in mmcif_names.POLYMER_CHAIN_TYPES:
-        sequence = substruct.chain_single_letter_sequence()[b_chain_id]
+        sequence = query_sequences[b_chain_id]
         if chain_type in mmcif_names.NUCLEIC_ACID_CHAIN_TYPES:
           # Only allow nucleic residue types for nucleic chains (can have some
           # protein residues in e.g. tRNA, but that causes MSA search failures).
@@ -1034,6 +1059,7 @@ class TokenFeatures:
       cls,
       all_tokens: atom_layout.AtomLayout,
       padding_shapes: PaddingShapes,
+      entity_aliases: Mapping[str, str] | None = None,
   ) -> Self:
     """Compute the per-token features."""
 
@@ -1061,7 +1087,7 @@ class TokenFeatures:
     aatype = np.array(aatype, dtype=np.int32)
 
     mask = np.ones(all_tokens.shape[0], dtype=bool)
-    chains = _compute_asym_entity_and_sym_id(all_tokens)
+    chains = _compute_asym_entity_and_sym_id(all_tokens, entity_aliases)
     m = dict(zip(chains.chain_id, chains.asym_id))
     asym_id = np.array([m[c] for c in all_tokens.chain_id], dtype=np.int32)
 
@@ -1224,6 +1250,68 @@ jax.tree_util.register_dataclass(
 )
 
 
+def _atom_keys(layout: atom_layout.AtomLayout) -> list[tuple[str, int, str]]:
+  """(chain_id, res_id, atom_name) of every entry in ``layout``, flattened."""
+  return list(
+      zip(
+          layout.chain_id.ravel().tolist(),
+          layout.res_id.ravel().tolist(),
+          layout.atom_name.ravel().tolist(),
+      )
+  )
+
+
+def _bond_atom_is_token(
+    all_tokens: atom_layout.AtomLayout,
+    bond_layout: atom_layout.AtomLayout,
+) -> np.ndarray:
+  """Mask of bond ends whose own atom is a token, i.e. whose residue is atomized.
+
+  Args:
+    all_tokens: AtomLayout for tokens; shape (num_tokens,).
+    bond_layout: Bond ends to test; shape (num_bonds, 2).
+
+  Returns:
+    Boolean array shaped like ``bond_layout.atom_name``.
+  """
+  tokens = set(_atom_keys(all_tokens))
+  flat = [key in tokens for key in _atom_keys(bond_layout)]
+  return np.array(flat, dtype=bool).reshape(bond_layout.atom_name.shape)
+
+
+def _bond_layout_at_token_centres(
+    all_tokens: atom_layout.AtomLayout,
+    bond_layout: atom_layout.AtomLayout,
+) -> atom_layout.AtomLayout:
+  """Address polymer bond ends by their residue token.
+
+  Standard polymer residues are represented by one token at CA (proteins) or
+  C1' (nucleic acids), whereas an atomized modified residue exposes the actual
+  bonded atom as a token.  Preserve the latter and remap only non-token bond
+  atoms.  This makes an explicit polymer--polymer crosslink visible to the
+  existing bond embedding without changing tokenization or pair dimensions.
+  """
+  if bond_layout.chain_type is None:
+    raise ValueError('Bond layout must carry chain_type to locate polymer tokens')
+
+  atom_names = bond_layout.atom_name.copy()
+  is_own_token = _bond_atom_is_token(all_tokens, bond_layout)
+  peptide_mask = np.isin(
+      bond_layout.chain_type, list(mmcif_names.PEPTIDE_CHAIN_TYPES)
+  )
+  nucleic_mask = np.isin(
+      bond_layout.chain_type,
+      list(mmcif_names.NUCLEIC_ACID_CHAIN_TYPES) + [mmcif_names.OTHER_CHAIN],
+  )
+  atom_names[peptide_mask & ~is_own_token] = 'CA'
+  atom_names[nucleic_mask & ~is_own_token] = "C1'"
+  return atom_layout.AtomLayout(
+      atom_name=atom_names,
+      res_id=bond_layout.res_id,
+      chain_id=bond_layout.chain_id,
+  )
+
+
 @dataclasses.dataclass(frozen=True)
 class PolymerLigandBondInfo:
   """Contains information about polymer-ligand bonds."""
@@ -1255,26 +1343,7 @@ class PolymerLigandBondInfo:
     """
 
     if bond_layout is not None:
-      # Must convert to list before calling np.isin, will not work raw.
-      peptide_types = list(mmcif_names.PEPTIDE_CHAIN_TYPES)
-      nucleic_types = list(mmcif_names.NUCLEIC_ACID_CHAIN_TYPES) + [
-          mmcif_names.OTHER_CHAIN
-      ]
-      # These atom renames are so that we can use the atom layout code with
-      # all_tokens, which only has a single atom per token.
-      atom_names = bond_layout.atom_name.copy()
-      atom_names[np.isin(bond_layout.chain_type, peptide_types)] = 'CA'  # pyrefly: ignore[bad-argument-type]
-      atom_names[np.isin(bond_layout.chain_type, nucleic_types)] = "C1'"  # pyrefly: ignore[bad-argument-type]
-      # an atomised residue's token is the bonded atom itself
-      atomized = np.vectorize(lambda c, r: (str(c), int(r)) in ATOMIZED_RESIDUES, otypes=[bool])(
-          bond_layout.chain_id, bond_layout.res_id) if ATOMIZED_RESIDUES else False
-      atom_names = np.where(atomized, bond_layout.atom_name, atom_names)
-      adjusted_bond_layout = atom_layout.AtomLayout(
-          atom_name=atom_names,
-          res_id=bond_layout.res_id,
-          chain_id=bond_layout.chain_id,
-          chain_type=bond_layout.chain_type,
-      )
+      adjusted_bond_layout = _bond_layout_at_token_centres(all_tokens, bond_layout)
       # Remove bonds that are not in the crop.
       cropped_tokens_to_bonds = atom_layout.compute_gather_idxs(
           source_layout=all_tokens, target_layout=adjusted_bond_layout
@@ -1460,6 +1529,7 @@ class LigandLigandBondInfo:
       bond_layout: atom_layout.AtomLayout | None,
       padding_shapes: PaddingShapes,
       ccd: chemical_components.Ccd | None = None,
+      polymer_polymer_bonds: atom_layout.AtomLayout | None = None,
   ) -> Self:
     """Computes the InterChainBondInfo features.
 
@@ -1520,6 +1590,19 @@ class LigandLigandBondInfo:
           atom_name=np.array([], dtype=object).reshape(s),
           res_id=np.array([], dtype=int).reshape(s),
           chain_id=np.array([], dtype=object).reshape(s),
+      )
+    if polymer_polymer_bonds is not None and polymer_polymer_bonds.atom_name.size:
+      polymer_token_bonds = _bond_layout_at_token_centres(
+          all_tokens, polymer_polymer_bonds
+      )
+      adjusted_bond_layout = atom_layout.AtomLayout(
+          **{
+              field: np.concatenate([
+                  getattr(adjusted_bond_layout, field),
+                  getattr(polymer_token_bonds, field),
+              ])
+              for field in ('atom_name', 'res_id', 'chain_id')
+          }
       )
     # 10 x num_tokens as max_inter_bonds_ratio + max_intra_bonds_ration = 2.061.
     adjusted_bond_layout = adjusted_bond_layout.copy_and_pad_to(

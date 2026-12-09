@@ -30,6 +30,8 @@ from alphafold3.common import base_config
 from alphafold3.common import folding_input
 from alphafold3.constants import chemical_components
 from alphafold3.constants import mmcif_names
+from alphafold3.constants import residue_names
+from alphafold3.model.atom_layout import atom_layout
 from alphafold3.model import feat_batch
 from alphafold3.model import features
 from alphafold3.model.pipeline import inter_chain_bonds
@@ -52,6 +54,91 @@ INNER_TERMINAL_ATOMS = False
 # Atom slots per token when a model keeps a whole modified residue on one token (boltz2) and one has more than 24 heavy
 # atoms; process-wide, set per input by model_features.prepare_input. None: the config's max_atoms_per_token.
 MAX_ATOMS_PER_TOKEN = None
+
+
+def _without_linear_polymer_backbone_bonds(
+    struct: structure.Structure,
+    bond_layout: atom_layout.AtomLayout,
+    *,
+    flatten_non_standard_residues: bool,
+    of3_weights: bool = False,
+) -> atom_layout.AtomLayout:
+  """Remove sequence-adjacent backbone links from explicit crosslink features.
+
+  Deposited structures can enumerate every peptide or phosphodiester bond.
+  Those links are already represented by sequence adjacency for single-token
+  residues and must not be fed through the ligand-bond channel. AF3 keeps
+  atomized modified-residue backbones explicit, while OF3 represents every
+  sequence-adjacent backbone link implicitly. Non-adjacent crosslinks remain
+  explicit for both weight families.
+  """
+  if not bond_layout.atom_name.size:
+    return bond_layout
+  if bond_layout.res_name is None:
+    raise ValueError('Polymer bond layout must carry residue names')
+
+  residue_positions = {
+      (chain, int(res_id)): position
+      for chain, key in zip(struct.chains_table.id, struct.chains_table.key, strict=True)
+      for position, res_id in enumerate(struct.residues_table.id[struct.residues_table.chain_key == key])
+  }
+  keep = np.ones(bond_layout.atom_name.shape[0], dtype=bool)
+  peptide_types = set(mmcif_names.PEPTIDE_CHAIN_TYPES)
+  nucleic_types = {
+      *mmcif_names.NUCLEIC_ACID_CHAIN_TYPES,
+      mmcif_names.OTHER_CHAIN,
+  }
+  for index in range(bond_layout.atom_name.shape[0]):
+    chain_a, chain_b = bond_layout.chain_id[index]
+    if chain_a != chain_b:
+      continue
+    position_a = residue_positions.get(
+        (chain_a, int(bond_layout.res_id[index, 0]))
+    )
+    position_b = residue_positions.get(
+        (chain_b, int(bond_layout.res_id[index, 1]))
+    )
+    if position_a is None or position_b is None:
+      raise ValueError('Polymer bond endpoint is absent from residue numbering')
+    if abs(position_a - position_b) != 1:
+      continue
+
+    atom_a, atom_b = bond_layout.atom_name[index]
+    res_name_a, res_name_b = bond_layout.res_name[index]
+    chain_types = set(bond_layout.chain_type[index])
+    residue_by_atom = {atom_a: position_a, atom_b: position_b}
+    peptide_backbone_is_implicit = (
+        of3_weights
+        or not flatten_non_standard_residues
+        or all(
+            res_name in residue_names.PROTEIN_TYPES_WITH_UNKNOWN
+            or res_name == residue_names.MSE
+            for res_name in (res_name_a, res_name_b)
+        )
+    )
+    nucleic_backbone_is_implicit = (
+        of3_weights
+        or not flatten_non_standard_residues
+        or all(
+            res_name in residue_names.NUCLEIC_TYPES_WITH_2_UNKS
+            for res_name in (res_name_a, res_name_b)
+        )
+    )
+    is_linear_peptide = (
+        chain_types <= peptide_types
+        and {atom_a, atom_b} == {'C', 'N'}
+        and residue_by_atom['N'] == residue_by_atom['C'] + 1
+        and peptide_backbone_is_implicit
+    )
+    is_linear_nucleic = (
+        chain_types <= nucleic_types
+        and {atom_a, atom_b} == {"O3'", 'P'}
+        and residue_by_atom['P'] == residue_by_atom["O3'"] + 1
+        and nucleic_backbone_is_implicit
+    )
+    if is_linear_peptide or is_linear_nucleic:
+      keep[index] = False
+  return bond_layout[keep]
 
 
 def calculate_bucket_size(
@@ -195,6 +282,9 @@ class WholePdbPipeline:
       templates_by_chain_id: Mapping[str, Sequence[folding_input.Template]],
       random_seed: int | None = None,
       ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
+      bond_leaving_atoms: dict[tuple[str, int], set[str]] | None = None,
+      query_sequence_by_chain_id: Mapping[str, str] | None = None,
+      entity_aliases: Mapping[str, str] | None = None,
   ) -> feat_batch.Batch:
     """Computes features for a structure and associated MSAs/templates."""
     if random_seed is None:
@@ -203,6 +293,31 @@ class WholePdbPipeline:
     random_state = np.random.RandomState(seed=random_seed)
     logging_name = f'{struct.name}, random_seed={random_seed}'
     logging.info('Processing %s', logging_name)
+
+    # Capture explicit polymer crosslinks before coordinate-based cleaning.
+    # FoldInput bonds are user constraints and may intentionally begin open;
+    # unrelated malformed bonds should still receive the standard cleanup.
+    polymer_polymer_bonds = inter_chain_bonds.get_bond_layout(
+        bond_threshold=np.inf,
+        struct=struct,
+        allowed_chain_types1=list(mmcif_names.POLYMER_CHAIN_TYPES),
+        allowed_chain_types2=list(mmcif_names.POLYMER_CHAIN_TYPES),
+        include_bond_types=(
+            mmcif_names.COVALENT_BOND,
+            mmcif_names.DISULFIDE_BRIDGE,
+        ),
+        allow_multiple_bonds_per_atom=True,
+        include_intra_chain_polymer=True,
+    )
+    if INNER_TERMINAL_ATOMS == 'leaving_all':
+      polymer_polymer_bonds = polymer_polymer_bonds[
+          ~np.isin(polymer_polymer_bonds.res_name, list(features._STANDARD_RESIDUES)).any(axis=1)
+      ]
+    else:
+      polymer_polymer_bonds = _without_linear_polymer_backbone_bonds(
+          struct, polymer_polymer_bonds,
+          flatten_non_standard_residues=self._config.flatten_non_standard_residues,
+      )
 
     # Clean structure.
     cleaned_struc = structure_cleaning.clean_structure(
@@ -215,7 +330,7 @@ class WholePdbPipeline:
         filter_leaving_atoms=self._config.drop_ligand_leaving_atoms,
         only_glycan_ligands_for_leaving_atoms=True,
         covalent_bonds_only=True,
-        remove_polymer_polymer_bonds=True,
+        remove_polymer_polymer_bonds=False,
         remove_bad_bonds=True,
         fix_standalone_glycans=self._config.fix_standalone_glycans,
     )
@@ -248,6 +363,8 @@ class WholePdbPipeline:
             drop_ligand_leaving_atoms=self._config.drop_ligand_leaving_atoms,
             fix_standalone_glycans=self._config.fix_standalone_glycans,
             ccd_leaving=ccd_leaving,
+            polymer_bond_source=struct,
+            bond_leaving_atoms=bond_leaving_atoms,
             keep_modified_nucleotide_op3=(
                 self._config.keep_modified_nucleotide_op3),
         )
@@ -264,6 +381,7 @@ class WholePdbPipeline:
             max_atoms_per_token=MAX_ATOMS_PER_TOKEN or self._config.max_atoms_per_token,
             flatten_non_standard_residues=self._config.flatten_non_standard_residues,
             logging_name=logging_name,
+            flatten_mse=True,
         )
     )
     total_tokens = len(all_tokens.atom_name)
@@ -325,6 +443,7 @@ class WholePdbPipeline:
     # Extract per-token features
     batch_token_features = features.TokenFeatures.compute_features(
         all_tokens=all_tokens,
+        entity_aliases=entity_aliases,
         padding_shapes=padding_shapes,
     )
 
@@ -368,6 +487,7 @@ class WholePdbPipeline:
         logging_name=logging_name,
         max_paired_sequence_per_species=self._config.max_paired_sequence_per_species,
         resolve_msa_overlaps=self._config.resolve_msa_overlaps,
+        query_sequence_by_chain_id=query_sequence_by_chain_id,
     )
 
     # Create template features
@@ -429,6 +549,7 @@ class WholePdbPipeline:
         ligand_ligand_bonds,
         padding_shapes,
         ccd=ccd,
+        polymer_polymer_bonds=polymer_polymer_bonds,
     )
 
     # Create the Pseudo-beta layout for distogram head and distance error head.
@@ -477,11 +598,15 @@ class WholePdbPipeline:
   ) -> features.BatchDict:
     """Takes requests from in_queue, adds (key, serialized ex) to out_queue."""
     struct = fold_input.to_structure(ccd=ccd)
+    res_name_of = dict(zip(zip(struct.chain_id, struct.res_id), struct.res_name))
+    bond_leaving_atoms = structure_cleaning.declared_bond_leaving_atoms(
+        fold_input.covalent_bond_pairs, res_name_of, ccd
+    )
     ccd_leaving = None
     if self._config.ccd_leaving_atoms:
       # read before cleaning, which drops the polymer-polymer bonds
       res_name_of = dict(zip(zip(struct.chain_id.tolist(), struct.res_id.tolist()), struct.res_name.tolist()))
-      ccd_leaving = structure_cleaning.declared_bond_leaving_atoms(fold_input.bonded_atom_pairs, res_name_of, ccd)
+      ccd_leaving = structure_cleaning.declared_bond_leaving_atoms(fold_input.covalent_bond_pairs, res_name_of, ccd)
       if self._config.ccd_leaving_atoms == 'polymer':
         # boltz parses a ligand whole: its side of a declared bond keeps the CCD leaving atoms
         ligand = set(struct.chain_id[np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))].tolist())
@@ -502,7 +627,7 @@ class WholePdbPipeline:
           if leaving:
             ccd_leaving.setdefault((str(chain.id), int(position)), set()).update(leaving)
     if INNER_TERMINAL_ATOMS:
-      ccd_leaving = dict(ccd_leaving or {})
+      ccd_leaving = dict(ccd_leaving or bond_leaving_atoms)
       polymer = ~np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))
       chains, res_ids, res_names = struct.chain_id[polymer], struct.res_id[polymer], struct.res_name[polymer]
       protein = struct.chain_type[polymer] == mmcif_names.PROTEIN_CHAIN
@@ -560,8 +685,18 @@ class WholePdbPipeline:
         templates_by_chain_id=templates_by_chain_id,
         random_seed=random_seed,
         ccd_leaving=ccd_leaving,
+        bond_leaving_atoms=bond_leaving_atoms,
+        query_sequence_by_chain_id={c.id: c._sequence for c in fold_input.protein_chains}
+            if fold_input.residue_type_aliases else None,
+        entity_aliases=features.equivalent_residue_aliases(fold_input.residue_type_aliases, ccd),
     )
     np_example = batch.as_data_dict()
+    if fold_input.model_residue_numbering:
+      layout = batch.convert_model_output.token_atoms_layout
+      indices = np_example['residue_index'].copy()
+      for token, (chain, residue) in enumerate(zip(layout.chain_id[:, 0], layout.res_id[:, 0])):
+        indices[token] = fold_input.model_residue_id(str(chain), int(residue))
+      np_example['model_residue_index'] = indices
 
     for name, value in np_example.items():
       if (

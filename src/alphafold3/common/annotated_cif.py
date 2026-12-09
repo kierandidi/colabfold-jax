@@ -1,0 +1,1167 @@
+"""Translate annotated CIFs into shared folding inputs using AtomWorks.
+
+Model-specific template and atom policies are selected by predictor name.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import gzip
+import itertools
+import logging
+import os
+import string
+from collections.abc import Mapping, Sequence
+from datetime import date
+from pathlib import Path
+
+import biotite.structure as struc
+import numpy as np
+from alphafold3.common import folding_input
+from alphafold3.common.structure_io import AnnotatedStructure as AnnotatedStructure
+from alphafold3.common.structure_io import component_stereochemistry, read_annotated_structure
+from alphafold3.constants import (
+    atom_types,
+    chemical_components,
+    mmcif_names,
+    residue_names,
+)
+from alphafold3.cpp import cif_dict
+from alphafold3.data import msa, parsers, structure_stores
+from alphafold3.data import templates as template_search
+from alphafold3.data.tools import rdkit_utils
+from alphafold3.model import model_registry
+from atomworks.constants import METAL_ELEMENTS, STANDARD_AA
+from atomworks.enums import ChainType
+from atomworks.io import CIFWriteConfig, atom_array_to_file
+from atomworks.io.tools.rdkit import atom_array_to_rdkit
+from atomworks.io.utils.annotator import ensure_annotations
+from atomworks.io.utils.atom_array_plus import as_atom_array
+from atomworks.io.utils.bonds import hash_atom_array
+from atomworks.io.utils.ccd import (
+    atom_array_from_bundled_ccd_code,
+    atom_array_from_ccd_code,
+    build_ccd_entries_from_cif_block,
+    custom_ccd_residues,
+    get_available_ccd_codes,
+)
+from atomworks.io.utils.compression import open_compressed
+from atomworks.io.utils.io_utils import read_any
+from biotite.structure import AtomArray, get_all_residue_positions
+from biotite.structure.io.pdbx import CIFBlock, CIFCategory, CIFFile
+from biotite.structure.io.pdbx.convert import (
+    PDBX_BOND_TYPE_TO_ORDER,
+    PDBX_BOND_TYPE_TO_TYPE_ID,
+)
+from biotite.structure.residues import apply_residue_wise, residue_iter
+from rdkit import Chem
+
+_ATOMIZED_CODE_FORMAT = "L:{index}"
+
+
+def explicit_bond_categories(array: AtomArray) -> dict[str, dict[str, np.ndarray]]:
+    """Serialize actual inter-residue bonds without inferring or omitting canonical links."""
+    if array.bonds is None:
+        return {}
+    left, right, order = array.bonds.as_array().T
+    positions = get_all_residue_positions(array)
+    inter = positions[left] != positions[right]
+    left, right, order = left[inter], right[inter], order[inter]
+    if not len(left):
+        return {}
+    columns = {
+        "id": np.arange(1, len(left) + 1),
+        "conn_type_id": np.array([PDBX_BOND_TYPE_TO_TYPE_ID[o] for o in order]),
+        "pdbx_value_order": np.array(
+            [PDBX_BOND_TYPE_TO_ORDER[o] or "?" for o in order]
+        ),
+    }
+    for partner, indices in enumerate((left, right), 1):
+        for field, annotation in (
+            ("label_asym_id", "chain_id"),
+            ("label_comp_id", "res_name"),
+            ("label_seq_id", "res_id"),
+            ("label_atom_id", "atom_name"),
+        ):
+            columns[f"ptnr{partner}_{field}"] = array.get_annotation(annotation)[
+                indices
+            ]
+        columns[f"pdbx_ptnr{partner}_PDB_ins_code"] = np.where(
+            array.ins_code[indices] == "", ".", array.ins_code[indices]
+        )
+        if "transformation_id" in array.get_annotation_categories():
+            columns[f"ptnr{partner}_transformation_id"] = array.transformation_id[
+                indices
+            ].astype(str)
+    return {"struct_conn": columns}
+
+
+def _rename_residues_for_af3(atom_array: AtomArray) -> AtomArray:
+    """Preserve waters, UNL and protein-linked modifiers via observed-atom custom CCDs."""
+    renamed = atom_array.copy()
+    ensure_annotations(renamed, "is_polymer", "is_standard_aa")
+    residue_starts = struc.get_residue_starts(renamed, add_exclusive_stop=True)
+    atom_to_residue = np.repeat(
+        np.arange(len(residue_starts) - 1), np.diff(residue_starts)
+    )
+
+    # AF3 drops water chains in both from_mmcif and cleaning, and all-UNL chains in cleaning.
+    # Custom non-CCD residue names bypass those filters.
+    water_mask = struc.filter_solvent(renamed)
+    filtered_mask = water_mask | (renamed.res_name == "UNL")
+    modifier_residues = set(atom_to_residue[filtered_mask].tolist())
+    if "chain_type" in renamed.get_annotation_categories():
+        renamed.chain_type[water_mask] = ChainType.NON_POLYMER
+    bonds = renamed.bonds.as_array()[:, :2] if renamed.bonds is not None else []
+    for atom_i, atom_j in bonds:
+        atom_i, atom_j = int(atom_i), int(atom_j)
+        if atom_to_residue[atom_i] == atom_to_residue[atom_j]:
+            continue
+        for polymer_atom, modifier_atom in ((atom_i, atom_j), (atom_j, atom_i)):
+            if (
+                renamed.is_polymer[polymer_atom]
+                and renamed.is_standard_aa[polymer_atom]
+                and not renamed.is_polymer[modifier_atom]
+            ):
+                modifier_residues.add(int(atom_to_residue[modifier_atom]))
+                break
+
+    if not modifier_residues:
+        return atom_array
+    if renamed.bonds is None:
+        renamed.bonds = struc.BondList(len(renamed))
+
+    res_names = np.asarray(renamed.res_name).astype(object)
+    existing_codes = set(np.unique(renamed.res_name).astype(str).tolist())
+    code_by_graph: dict[str, str] = {}
+    graph_annotations = ("element", "atom_name", "res_name")
+    if "charge" in renamed.get_annotation_categories():
+        graph_annotations += ("charge",)
+    next_index = 0
+    for residue_index in sorted(modifier_residues):
+        start, stop = (
+            int(residue_starts[residue_index]),
+            int(residue_starts[residue_index + 1]),
+        )
+        graph_hash = hash_atom_array(
+            renamed[start:stop],
+            annotations=graph_annotations,
+            bond_order=True,
+            cast_aromatic_bonds_to_same_type=True,
+            use_md5=True,
+        )
+        if graph_hash not in code_by_graph:
+            code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+            next_index += 1
+            while code in existing_codes:
+                code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+                next_index += 1
+            code_by_graph[graph_hash] = code
+            existing_codes.add(code)
+        res_names[start:stop] = code_by_graph[graph_hash]
+
+    renamed.set_annotation("res_name", res_names.astype(str))
+    for name in ("is_standard_aa", "is_standard_dna", "is_standard_rna"):
+        if name in renamed.get_annotation_categories():
+            renamed.del_annotation(name)
+    return renamed
+
+
+def _amide_leaving_atom(atoms: AtomArray, carbon: int, nitrogen: int) -> str | None:
+    """Identify a parent amide nitrogen replaced in the supplied covalent product."""
+    if atoms.res_name[carbon] not in STANDARD_AA or (atoms.element[carbon], atoms.element[nitrogen]) != ("C", "N"):
+        return None
+    neighbors, orders = atoms.bonds.get_bonds(carbon)
+    if orders.sum() != 4 or not ((atoms.element[neighbors] == "O") & (orders == 2)).any():
+        return None
+    template = atom_array_from_bundled_ccd_code(str(atoms.res_name[carbon]))
+    template = template[~np.isin(template.element, ("H", "D", "T"))]
+    center = np.flatnonzero(template.atom_name == atoms.atom_name[carbon])
+    if len(center) != 1:
+        return None
+    neighbors, orders = template.bonds.get_bonds(int(center[0]))
+    same_residue = (atoms.chain_id == atoms.chain_id[carbon]) & (atoms.res_id == atoms.res_id[carbon])
+    present = set(atoms.atom_name[same_residue])
+    missing = [str(template.atom_name[i]) for i, order in zip(neighbors, orders, strict=True)
+               if order == 1 and template.element[i] == "N" and len(template.bonds.get_bonds(int(i))[0]) == 1
+               and template.atom_name[i] not in present]
+    if len(missing) > 1:
+        raise ValueError("Ambiguous replaced amide nitrogen")
+    return missing[0] if missing else None
+
+
+def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> AtomArray:
+    """Assign custom CCD codes to linked products requiring atom-level representation.
+
+    Every model needs reacted amides; OpenFold3/OpenBind also need explicit nonbackbone links.
+    """
+    if atom_array.bonds is None:
+        return atom_array
+    ensure_annotations(atom_array, "is_protein", "is_nucleic_acid")
+    is_polymer = atom_array.is_protein | atom_array.is_nucleic_acid
+
+    targets: set[tuple[str, int]] = set()
+    positions = get_all_residue_positions(atom_array)
+    for i, j, bond_type in atom_array.bonds.as_array():
+        if positions[i] == positions[j]:
+            continue
+        if bond_type == 1 and (
+            _amide_leaving_atom(atom_array, int(i), int(j)) or _amide_leaving_atom(atom_array, int(j), int(i))
+        ):
+            targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
+                           for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
+        if ligand_bonds and bond_type == 1:
+            left, right = sorted((i, j), key=positions.__getitem__)
+            peptide = (
+                atom_array.chain_id[left] == atom_array.chain_id[right]
+                and positions[right] == positions[left] + 1
+                and (atom_array.atom_name[left], atom_array.atom_name[right]) == ("C", "N")
+            )
+            if not peptide:
+                targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
+                               for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
+        if not ligand_bonds or is_polymer[i] == is_polymer[j]:
+            continue
+        polymer_idx = i if is_polymer[i] else j
+        # Non-standard residues are already atomized by AF3, so leave their identity alone.
+        if str(atom_array.res_name[polymer_idx]) not in STANDARD_AA:
+            continue
+        targets.add(
+            (str(atom_array.chain_id[polymer_idx]), int(atom_array.res_id[polymer_idx]))
+        )
+
+    if not targets:
+        return atom_array
+    renamed = atom_array.copy()
+    # Skip codes already present, including any minted by _rename_residues_for_af3,
+    # so two structurally different residues never share one custom CCD code.
+    existing_codes = set(np.unique(renamed.res_name).astype(str).tolist())
+    next_index = 1
+    for chain_id, res_id in sorted(targets):
+        code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+        next_index += 1
+        while code in existing_codes:
+            code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+            next_index += 1
+        existing_codes.add(code)
+        mask = (renamed.chain_id == chain_id) & (renamed.res_id == res_id)
+        renamed.res_name[mask] = code
+    for name in ("is_standard_aa", "is_standard_dna", "is_standard_rna"):
+        if name in renamed.get_annotation_categories():
+            renamed.del_annotation(name)
+    return renamed
+
+
+def _template_atom_mask(atoms: AtomArray, selected: np.ndarray) -> np.ndarray:
+    """Keep only selected atom names that protein template encoders can consume."""
+    encoded = np.isin(atoms.atom_name, list(set(atom_types.ATOM37_ORDER) - {'OXT'}))
+    encoded |= (atoms.res_name == 'MSE') & (atoms.atom_name == 'SE')
+    if missing := set(atoms.chain_id[selected]) - set(atoms.chain_id[selected & encoded]):
+        raise ValueError(f'No encodable template atoms in chains {sorted(missing)}')
+    omitted = set(map(str, atoms.atom_name[selected & ~encoded])) - {'OXT'}
+    if omitted:
+        logging.getLogger(__name__).warning(
+            'Template encoders omit %s; these atoms remain in the input chemistry', sorted(omitted))
+    return selected & encoded
+
+
+def _coordinate_templates(
+    atom_array: AtomArray, template_mask: np.ndarray
+) -> dict[str, folding_input.Template]:
+    """Build per-chain protein templates using only selected coordinate targets."""
+    if not np.any(template_mask):
+        return {}
+
+    ensure_annotations(atom_array, "is_protein")
+    non_protein_templated = template_mask & ~atom_array.is_protein
+    if np.any(non_protein_templated):
+        bad_res = np.unique(atom_array.res_name[non_protein_templated])
+        raise ValueError(
+            f"Template query  selects non-protein residues: {bad_res}. "
+            "AF3 structural templating is only supported for protein chains; "
+            "exclude them in the query (e.g. '& ~is_nucleic_acid')."
+        )
+
+    templates = {}
+    for chain_id in np.unique(atom_array.chain_id):
+        chain_mask = atom_array.chain_id == chain_id
+        chain_atoms = atom_array[chain_mask]
+        chain_template_mask = template_mask[chain_mask]
+        if not np.any(chain_template_mask):
+            continue
+
+        residue_is_templated_any = apply_residue_wise(
+            chain_atoms, chain_template_mask, np.any
+        )
+
+        query_indices = np.where(residue_is_templated_any)[0].tolist()
+        template_atoms = chain_atoms.copy()
+        # Template indices address sequence positions, including rows without selected atoms.
+        template_atoms.res_id = get_all_residue_positions(template_atoms) + 1
+        template_atoms.coord[chain_template_mask] = template_atoms.get_annotation(
+            "condition_coordinate_1_atom"
+        )[chain_template_mask]
+        # Keep the complete sequence for OpenBind's whole-chain realignment;
+        # a repeated sparse fragment can otherwise align to a different residue.
+        # Only selected atoms are written below, so unselected coordinates never
+        # become template evidence. Templates do not consume covalent bonds.
+        template_atoms.bonds = None
+        template_atoms.set_annotation("occupancy", np.ones(len(template_atoms)))
+        template_atoms.set_annotation("b_factor", np.zeros(len(template_atoms)))
+        if "entity_id" in template_atoms.get_annotation_categories():
+            template_atoms.del_annotation("entity_id")
+        config = CIFWriteConfig(
+            id=f"template_chain_{chain_id}",
+            include_entity_categories=True,
+            save_standard_annotations=False,
+            extra_categories={
+                "pdbx_audit_revision_history": {
+                    "revision_date": date.today().isoformat()
+                }
+            },
+        )
+        cif = CIFFile.deserialize(atom_array_to_file(template_atoms, config=config))
+        sites = cif.block["atom_site"]
+        selected_rows = chain_template_mask[sites["atom_array_index"].as_array(int)]
+        cif.block["atom_site"] = CIFCategory(
+            {key: column.as_array()[selected_rows] for key, column in sites.items()}
+        )
+        templates[chain_id] = folding_input.Template(
+            mmcif=cif.serialize(), query_to_template_map={i: i for i in query_indices},
+        )
+    return templates
+
+
+def _validate_coordinate_geometry(atoms: AtomArray, selected: np.ndarray, model: str) -> None:
+    """Reject sparse selections whose coordinate values never enter template geometry."""
+    for chain in np.unique(atoms.chain_id[selected]):
+        mask = selected & (atoms.chain_id == chain)
+        names = set(atoms.atom_name[mask])
+        oxygen_only = names <= {'O', 'OXT'}
+        unsupported_ca = (
+            names <= {'CA', 'O', 'OXT'}
+            and model not in ('rosettafold3', 'boltz2')
+            and not np.any(mask & (atoms.res_name == 'GLY') & (atoms.atom_name == 'CA'))
+        )
+        if oxygen_only or unsupported_ca:
+            raise ValueError(
+                f'{model} cannot consume coordinate geometry for chain {chain} '
+                f'from selected atoms {sorted(names)}; supply a complete backbone '
+                'or supported pseudo-beta coordinates'
+            )
+
+
+def _validate_reference_stereochemistry(residue: AtomArray, template: AtomArray) -> None:
+    """Reject a reference that contradicts any fully observed tetrahedral center."""
+    observed = {str(name): i for i, name in enumerate(residue.atom_name)}
+    for center in np.flatnonzero(np.isin(template.stereo, ("R", "S"))):
+        if str(template.atom_name[center]) not in observed:
+            continue
+        neighbors, _ = template.bonds.get_bonds(int(center))
+        retained = [int(i) for i in neighbors if template.element[i] not in ("H", "D")
+                    and str(template.atom_name[i]) in observed]
+        for group in itertools.combinations(retained, 3):
+            indices = [int(center), *group]
+            reference = template.coord[indices]
+            actual = residue.coord[[observed[str(template.atom_name[i])] for i in indices]]
+            if not np.isfinite(actual).all() or not np.isfinite(reference).all():
+                continue
+            expected_volume = float(np.linalg.det(reference[1:] - reference[0]))
+            actual_volume = float(np.linalg.det(actual[1:] - actual[0]))
+            if abs(expected_volume) < .05 or abs(actual_volume) < .05 or expected_volume * actual_volume < 0:
+                raise ValueError("Observed local stereochemistry conflicts with the reference geometry")
+
+
+def _complete_reference_geometry(residue: AtomArray, template: AtomArray) -> AtomArray:
+    """Fill missing local tetrahedral geometry from a compatible authored CCD."""
+    observed = {str(name): i for i, name in enumerate(residue.atom_name)}
+    names = {str(name): i for i, name in enumerate(template.atom_name)}
+    finite = np.isfinite(residue.coord).all(axis=1)
+    if finite.all() or not np.isfinite(template.coord).all():
+        return residue
+    needed = False
+    for center in np.flatnonzero(np.isin(template.stereo, ("R", "S"))):
+        if str(template.atom_name[center]) not in observed:
+            continue
+        neighbors, _ = template.bonds.get_bonds(int(center))
+        retained = [int(i) for i in neighbors if template.element[i] not in ("H", "D")
+                    and str(template.atom_name[i]) in observed]
+        local = [int(center), *retained]
+        needed |= not finite[[observed[str(template.atom_name[i])] for i in local]].all()
+    if not needed:
+        return residue
+    # Missing alkene geometry remains unsupported; a tetrahedral fit cannot specify E/Z.
+    for left, right, order in template.bonds.as_array():
+        if order != 2:
+            continue
+        if all(any(i != other and template.element[i] not in ("H", "D")
+                   for i in template.bonds.get_bonds(int(center))[0])
+               for center, other in ((left, right), (right, left))):
+            return residue
+    reference = template.coord[[names[str(name)] for name in residue.atom_name]]
+    if finite.any():
+        if finite.sum() < 3 or np.linalg.matrix_rank(residue.coord[finite] - residue.coord[finite].mean(0)) < 2:
+            return residue
+        reference = struc.superimpose(residue.coord[finite], reference[finite]).apply(reference)
+    completed = residue.copy()
+    completed.coord[~finite] = reference[~finite]
+    _validate_reference_stereochemistry(completed, template)
+    return completed
+
+
+def _alias_reference_ccd(
+    residue: AtomArray,
+    template: AtomArray,
+    external_bonds: Mapping[tuple[str, int, str], int],
+    *,
+    authored_reference: bool = False,
+) -> CIFBlock:
+    """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
+    names = {str(name): i for i, name in enumerate(template.atom_name)}
+    if str(template.res_name[0]) in STANDARD_AA and not np.isfinite(residue.coord).all():
+        # Standard amino-acid identity specifies its reference stereochemistry.
+        _validate_reference_stereochemistry(residue, template)
+        residue = residue.copy()
+        residue.coord = template.coord[[names[str(name)] for name in residue.atom_name]].copy()
+    elif authored_reference:
+        residue = _complete_reference_geometry(residue, template)
+    context: dict[int, int] = {}
+    for name in residue.atom_name:
+        index = names[str(name)]
+        key = (str(residue.chain_id[0]), int(residue.res_id[0]), str(name))
+        if not external_bonds.get(key) or template.stereo[index] not in ("R", "S"):
+            continue
+        neighbors, _ = template.bonds.get_bonds(index)
+        todo = list(neighbors)
+        while todo:
+            neighbor = int(todo.pop())
+            if (neighbor in context or template.atom_name[neighbor] in residue.atom_name
+                    or template.element[neighbor] in ("H", "D")
+                    or not template.is_leaving_atom[neighbor]):
+                continue
+            context[neighbor] = index
+            todo.extend(template.bonds.get_bonds(neighbor)[0])
+    if context:
+        # Replacing a sugar's leaving O1 with H erases anomeric C1 stereo.
+        # Native declared-bond handling removes these atoms from prediction layouts.
+        extra = template[sorted(context)].copy()
+        observed = {str(name): i for i, name in enumerate(residue.atom_name)}
+        for center in set(context.values()):
+            neighbors, _ = template.bonds.get_bonds(center)
+            anchors = [center, *[int(i) for i in neighbors if str(template.atom_name[i]) in observed]]
+            fixed = residue.coord[[observed[str(template.atom_name[i])] for i in anchors]]
+            if len(anchors) < 3 or not np.isfinite(fixed).all():
+                raise ValueError("Missing local geometry for a stereogenic reference attachment")
+            transform = struc.superimpose(fixed, template.coord[anchors])
+            selected = np.array([context[i] == center for i in sorted(context)])
+            extra.coord[selected] = transform.apply(extra.coord[selected])
+        extra.chain_id[:] = residue.chain_id[0]
+        extra.res_id[:] = residue.res_id[0]
+        extra.res_name[:] = residue.res_name[0]
+        residue = struc.concatenate([as_atom_array(residue, suppress_loss_warnings=True), extra])
+        indices = {str(name): i for i, name in enumerate(residue.atom_name)}
+        for left, right, order in template.bonds.as_array():
+            left_name, right_name = str(template.atom_name[left]), str(template.atom_name[right])
+            if ((int(left) in context or int(right) in context)
+                    and left_name in indices and right_name in indices):
+                residue.bonds.add_bond(indices[left_name], indices[right_name], int(order))
+    mol = Chem.RWMol(atom_array_to_rdkit(
+        residue, hydrogen_policy="keep", sanitize=False,
+        attempt_fixing_corrupted_molecules=False, set_coord=True,
+    ))
+    # AtomWorks coordination edges are undirected; RDKit counts donor -> metal.
+    for left, right, order in residue.bonds.as_array():
+        if (
+            order == struc.BondType.COORDINATION
+            and residue.element[left].upper() in METAL_ELEMENTS
+            and residue.element[right].upper() not in METAL_ELEMENTS
+        ):
+            mol.RemoveBond(int(left), int(right))
+            mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
+    for atom in mol.GetAtoms():
+        name = atom.GetProp("atom_name")
+        matches = np.flatnonzero(template.atom_name == name)
+        if len(matches) != 1:
+            raise ValueError(f"Ambiguous reference atom {template.res_name[0]}:{name}")
+        neighbors, orders = template.bonds.get_bonds(int(matches[0]))
+        caps = ~np.isin(template.atom_name[neighbors], residue.atom_name)
+        if np.any(~np.isin(orders[caps], (1, 2, 3))):
+            raise ValueError(f"Cannot cap cut aromatic reference bonds at {name}")
+        hydrogens = int(orders[caps].sum())
+        key = (str(residue.chain_id[0]), int(residue.res_id[0]), name)
+        if (atom.GetSymbol() == "N" and atom.GetFormalCharge() == 0 and external_bonds.get(key)
+                and all(bond.GetBondType() == Chem.BondType.SINGLE for bond in atom.GetBonds())):
+            # A reacted neutral amine cannot inherit the protonated parent's valence.
+            hydrogens = min(hydrogens, max(0, 3 - atom.GetDegree()))
+        atom.SetNoImplicit(True)
+        atom.SetNumExplicitHs(hydrogens)
+    Chem.SanitizeMol(mol)
+    capped = False
+    for atom in mol.GetAtoms():
+        key = (str(residue.chain_id[0]), int(residue.res_id[0]), atom.GetProp("atom_name"))
+        count = min(atom.GetNumRadicalElectrons(), external_bonds.get(key, 0))
+        if count:
+            # Authored reaction products may already omit displaced CCD atoms/Hs.
+            # Restore only the valence exposed by cutting a declared covalent bond.
+            atom.SetNumExplicitHs(atom.GetNumExplicitHs() + count)
+            atom.SetNumRadicalElectrons(atom.GetNumRadicalElectrons() - count)
+            capped = True
+    if capped:
+        Chem.SanitizeMol(mol)
+    coords = mol.GetConformer().GetPositions()
+    for stereo in Chem.FindPotentialStereo(mol):
+        if stereo.type == Chem.StereoType.Atom_Tetrahedral:
+            centers = [stereo.centeredOn]
+        elif stereo.type == Chem.StereoType.Bond_Double:
+            bond = mol.GetBondWithIdx(stereo.centeredOn)
+            centers = [bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()]
+        else:
+            continue
+        local = set(centers)
+        for index in centers:
+            local.update(a.GetIdx() for a in mol.GetAtomWithIdx(index).GetNeighbors() if a.GetAtomicNum() > 1)
+        if not np.isfinite(coords[sorted(local)]).all():
+            names = ":".join(mol.GetAtomWithIdx(i).GetProp("atom_name") for i in centers)
+            raise ValueError(
+                "Unresolved local coordinates cannot specify reference stereochemistry "
+                f"for {template.res_name[0]}:{names}"
+            )
+    Chem.AssignStereochemistryFrom3D(mol)
+    # H coordinates retain tetrahedral orientation when the CCD is read again.
+    mol = Chem.AddHs(mol, addCoords=True)
+    ccd = rdkit_utils.mol_to_ccd_cif(mol, str(residue.res_name[0]))
+    reference = CIFFile.deserialize(ccd.to_string()).block
+    if context:
+        flags = dict(zip(template.atom_name, template.is_leaving_atom, strict=True))
+        reference["chem_comp_atom"]["pdbx_leaving_atom_flag"] = [
+            "Y" if flags.get(name, False) else "N"
+            for name in reference["chem_comp_atom"]["atom_id"].as_array(str)
+        ]
+    return reference
+
+
+def _build_user_ccd_string(
+    atom_array: AtomArray, alias_parents: Mapping[str, str] | None = None,
+    source_chem_comp: CIFCategory | None = None,
+) -> str | None:
+    """Build explicit CCD entries for nonstandard residues and model aliases.
+
+    Each component code must denote the same chemistry throughout the input.
+    """
+    ensure_annotations(
+        atom_array, "is_standard_aa", "is_standard_dna", "is_standard_rna"
+    )
+    nonstandard_mask = ~(
+        atom_array.is_standard_aa
+        | atom_array.is_standard_dna
+        | atom_array.is_standard_rna
+    )
+    if not np.any(nonstandard_mask):
+        return None
+
+    user_ccd_arrays: dict[str, AtomArray] = {}
+    for res_array in residue_iter(atom_array[nonstandard_mask]):
+        res_name = res_array.res_name[0]
+        user_ccd_arrays.setdefault(res_name, res_array)
+
+    registry = getattr(atom_array, "_custom_ccd_registry", {})
+    references = dict(alias_parents or {})
+    for name in user_ccd_arrays.keys() & registry.keys():
+        if not np.isfinite(registry[name].coord).all():
+            # Unaliased reaction products also need local stereo when their
+            # supplied CCD has no usable reference geometry.
+            references.setdefault(name, name)
+    external_bonds: dict[tuple[str, int, str], int] = {}
+    reacted_aliases: set[str] = set()
+    if references and atom_array.bonds is not None:
+        positions = get_all_residue_positions(atom_array)
+        for left, right, order in atom_array.bonds.as_array():
+            if positions[left] == positions[right]:
+                continue
+            if order != struc.BondType.COORDINATION:
+                reacted_aliases.update(map(str, atom_array.res_name[[left, right]]))
+            if order not in (1, 2, 3):
+                continue
+            for index in (left, right):
+                key = (str(atom_array.chain_id[index]), int(atom_array.res_id[index]), str(atom_array.atom_name[index]))
+                external_bonds[key] = external_bonds.get(key, 0) + int(order)
+
+    config = CIFWriteConfig(
+        include_entity_categories=True,
+        id="user_ccd_entry",
+        extra_categories={
+            "pdbx_audit_revision_history": {"revision_date": date.today().isoformat()}
+        },
+    )
+    user_ccd_cif_blocks = {
+        name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block
+        for name, arr in user_ccd_arrays.items()
+    }
+    # AtomWorks serializes the reference graph but omits one_letter_code.
+    # Protenix/OpenDDE read that field, so replacing a known CCD with this
+    # generated block otherwise turns e.g. SEP/TPO into UNK. Keep an authored
+    # value (including explicit unknowns); only recover a bundled value for an
+    # unchanged named reference graph, never for a custom shadow or alias.
+    authored_letters = {}
+    if source_chem_comp is not None and "one_letter_code" in source_chem_comp:
+        authored_letters = dict(zip(source_chem_comp["id"].as_array(str),
+                                    source_chem_comp["one_letter_code"].as_array(str), strict=True))
+    def graph(atoms):
+        atoms = atoms[~np.isin(atoms.element, ("H", "D", "T"))]
+        if atoms.bonds is None:
+            atoms.bonds = struc.BondList(len(atoms))
+        return hash_atom_array(
+            atoms,
+            annotations=("element", "atom_name", "charge"),
+            bond_order=True, cast_aromatic_bonds_to_same_type=True,
+        )
+
+    bundled_ccd = chemical_components.Ccd()
+    for name, block in user_ccd_cif_blocks.items():
+        if name in authored_letters:
+            block["chem_comp"]["one_letter_code"] = [authored_letters[name]]
+            continue
+        entry = bundled_ccd.get(name)
+        if entry is None or "_chem_comp.one_letter_code" not in entry:
+            continue
+        if name in registry:
+            supplied = registry[name]
+            bundled = atom_array_from_bundled_ccd_code(name)
+            if graph(supplied) != graph(bundled):
+                continue
+        block["chem_comp"]["one_letter_code"] = list(entry["_chem_comp.one_letter_code"])
+    with custom_ccd_residues(registry):
+        available = get_available_ccd_codes()
+        for alias, parent in references.items():
+            if alias not in user_ccd_arrays or parent not in available:
+                continue
+            template = atom_array_from_ccd_code(parent)
+            residue = user_ccd_arrays[alias]
+            authored = registry.get(parent)
+            if (authored is not None and alias not in reacted_aliases
+                    and np.isfinite(authored.coord).all() and graph(residue) == graph(authored)):
+                # An unchanged alias retains the authored reference, independent
+                # of unconditioned atom-site geometry. Check every alias instance
+                # for reaction bonds before taking this shortcut.
+                reference = CIFFile.deserialize(atom_array_to_file(
+                    residue, config=dataclasses.replace(config, ccd_entries={alias: authored}),
+                )).block
+            else:
+                # A heavy-only authored component does not authorize inferred Hs.
+                if not np.isin(template.element, ("H", "D")).any():
+                    continue
+                reference = _alias_reference_ccd(
+                    residue, template, external_bonds, authored_reference=parent in registry,
+                )
+            original_atoms = user_ccd_cif_blocks[alias]["chem_comp_atom"]
+            reference_atoms = reference["chem_comp_atom"]
+            names = reference_atoms["atom_id"].as_array(str)
+            for field, column in original_atoms.items():
+                if field not in reference_atoms:
+                    values = dict(zip(
+                        original_atoms["atom_id"].as_array(str),
+                        column.as_array(str), strict=True,
+                    ))
+                    reference_atoms[field] = [values.get(name, "?") for name in names]
+            for category in ("chem_comp_atom", "chem_comp_bond"):
+                if category in reference:
+                    user_ccd_cif_blocks[alias][category] = reference[category]
+
+    for name, block in user_ccd_cif_blocks.items():
+        parent = references.get(name, name)
+        source = registry.get(parent)
+        if source is not None and source.bonds is not None and len(source.bonds.as_array()):
+            generated = build_ccd_entries_from_cif_block(block, on_mismatch="ignore")[name]
+            # CIP labels are comparable only when the named heavy-atom graph
+            # is unchanged; reaction/capping changes need their own policy.
+            if graph(source) == graph(generated):
+                expected = component_stereochemistry(source)
+                if expected:
+                    encoded = rdkit_utils.mol_from_ccd_cif(
+                        cif_dict.from_string(CIFFile({name: block}).serialize()))
+                    by_name = {atom.GetProp("atom_name"): atom for atom in encoded.GetAtoms()}
+                    for key, value in expected.items():
+                        if key[0] == "atom":
+                            atom = by_name[key[1]]
+                            actual = atom.GetProp("_CIPCode") if atom.HasProp("_CIPCode") else None
+                        else:
+                            bond = encoded.GetBondBetweenAtoms(by_name[key[1]].GetIdx(), by_name[key[2]].GetIdx())
+                            actual = str(bond.GetStereo()).removeprefix("STEREO")
+                        if actual != value:
+                            raise ValueError(
+                                f"Cannot preserve authored CCD stereochemistry for {parent}:{key[1:]} "
+                                "in the generated reference; supply a complete representable CCD definition"
+                            )
+        if "chem_comp_bond" not in block:
+            continue
+        bonds = block["chem_comp_bond"]
+        names = np.sort(np.column_stack([bonds[f"atom_id_{i}"].as_array(str) for i in (1, 2)]), axis=1)
+        order = np.lexsort((names[:, 1], names[:, 0]))
+        block["chem_comp_bond"] = CIFCategory({key: column.as_array()[order] for key, column in bonds.items()})
+
+    return CIFFile(user_ccd_cif_blocks).serialize()
+
+
+def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> None:
+    """Reject requested atoms removed by the OpenFold3/OpenBind polymer policy."""
+    ensure_annotations(atoms, "is_protein", "is_nucleic_acid")
+    standard = {*residue_names.PROTEIN_TYPES_WITH_UNKNOWN, *residue_names.NUCLEIC_TYPES_WITH_2_UNKS}
+    ccd = chemical_components.Ccd(user_ccd=user_ccd)
+    for residue in residue_iter(atoms[atoms.is_protein | atoms.is_nucleic_acid]):
+        code = str(residue.res_name[0])
+        leaving = {"OXT"} if residue.is_protein[0] else {"OP3", "O3P"}
+        if code not in standard:
+            entry = ccd.get(code) or {}
+            leaving = {name for name, flag, element in zip(
+                entry.get("_chem_comp_atom.atom_id", ()),
+                entry.get("_chem_comp_atom.pdbx_leaving_atom_flag", ()),
+                entry.get("_chem_comp_atom.type_symbol", ()), strict=True,
+            ) if flag == "Y" and element != "H"} or leaving
+        # The output contract already permits the native terminal peptide OXT omission.
+        missing = leaving & set(residue.atom_name)
+        if residue.is_protein[0] and "OXT" in missing:
+            terminal = atoms[np.flatnonzero(atoms.chain_id == residue.chain_id[0])[-1]]
+            if (residue.res_id[0] == terminal.res_id
+                    and residue.ins_code[0] == terminal.ins_code):
+                missing.discard("OXT")
+        if missing:
+            raise ValueError(
+                f"OpenFold3/OpenBind cannot retain requested polymer atoms {sorted(missing)} "
+                f"in {code} at chain {residue.chain_id[0]} residue {residue.res_id[0]}"
+            )
+
+
+def _model_residue_numbering(atoms: AtomArray, fold_input: folding_input.Input) -> dict[str, tuple[int, ...]] | None:
+    """Collapse authored gaps only across explicit single backbone bonds."""
+    bonds = set()
+    if atoms.bonds is not None:
+        for left, right, order in atoms.bonds.as_array():
+            if order == struc.BondType.SINGLE:
+                bonds.add(frozenset(
+                    (str(atoms.chain_id[i]), int(atoms.res_id[i]), str(atoms.atom_name[i]))
+                    for i in (left, right)
+                ))
+    result = {}
+    for chain in fold_input.chains:
+        numbers = (fold_input.residue_numbering or {}).get(chain.id)
+        if not numbers:
+            continue
+        tail, head = ('C', 'N') if isinstance(chain, folding_input.ProteinChain) else ("O3'", 'P')
+        positions = [1]
+        for left, right in zip(numbers, numbers[1:]):
+            linked = frozenset(((chain.id, left, tail), (chain.id, right, head))) in bonds
+            positions.append(positions[-1] + (1 if linked else right - left))
+        result[chain.id] = tuple(positions)
+    return result or None
+
+
+def _af2_implicit_peptide_bonds(atoms: AtomArray, fold_input: folding_input.Input) -> folding_input.Input:
+    """Omit only the ordinary peptide links already implicit in AF2's sequence.
+
+    Author labels need not be consecutive. Adjacency is sequence order, and the
+    source must actually contain a SINGLE C--N bond. Cycles, disulfides, missing
+    links and other bond orders must never be mistaken for ordinary peptides.
+    """
+    implicit = set()
+    positions = get_all_residue_positions(atoms)
+    if atoms.bonds is not None:
+        for i, j, order in atoms.bonds.as_array():
+            left, right = i, j
+            if folding_input.is_implicit_peptide_bond(
+                (str(atoms.chain_id[left]), int(positions[left]), str(atoms.atom_name[left])),
+                (str(atoms.chain_id[right]), int(positions[right]), str(atoms.atom_name[right])),
+                single=order == struc.BondType.SINGLE,
+                standard=atoms.res_name[left] in STANDARD_AA and atoms.res_name[right] in STANDARD_AA,
+            ):
+                implicit.add(frozenset((str(atoms.chain_id[k]), int(atoms.res_id[k]), str(atoms.atom_name[k]))
+                                      for k in (left, right)))
+    bonds = fold_input.bonded_atom_pairs or ()
+    keep = [i for i, pair in enumerate(bonds) if frozenset(pair) not in implicit]
+    return dataclasses.replace(
+        fold_input, bonded_atom_pairs=tuple(bonds[i] for i in keep),
+        bonded_atom_types=(tuple(fold_input.bonded_atom_types[i] for i in keep)
+                           if fold_input.bonded_atom_types is not None else None),
+        bonded_atom_orders=(tuple(fold_input.bonded_atom_orders[i] for i in keep)
+                            if fold_input.bonded_atom_orders is not None else None),
+    )
+
+
+def _validate_residue_pair_bonds(atoms: AtomArray, model: str) -> None:
+    """Refuse distinct atom links that collapse onto an already declared token bond."""
+    if model not in ('boltz2', 'chai1', 'bioemu2') or atoms.bonds is None:
+        return
+    ensure_annotations(atoms, 'is_protein')
+    one_token = atoms.is_protein & np.isin(atoms.res_name, list(STANDARD_AA))
+    positions = get_all_residue_positions(atoms)
+    seen = set()
+    for left, right, _ in atoms.bonds.as_array():
+        if positions[left] == positions[right] or not (one_token[left] and one_token[right]):
+            continue
+        pair = tuple(sorted((int(positions[left]), int(positions[right]))))
+        if pair in seen:
+            labels = sorted(f'{atoms.chain_id[i]}:{atoms.res_id[i]}' for i in (left, right))
+            raise ValueError(
+                f'{model} cannot represent multiple atom links between residue pair '
+                f'{labels[0]} and {labels[1]}: they collapse onto one token bond'
+            )
+        seen.add(pair)
+
+
+def write_annotated_cif(
+    atoms: AtomArray,
+    path: str | Path,
+    *,
+    user_ccd: str | None = None,
+    msa_paths_by_chain_id: Mapping[str, str | Path] | None = None,
+    template_hits_by_chain_id: Mapping[str, str | Path] | None = None,
+    extra_categories: Mapping | None = None,
+) -> None:
+    """Publish atom sites, actual links, reference CCDs and resolved file paths.
+
+    Reference-only CCD atoms are retained without becoming observed atom sites.
+    Relative reference paths are resolved from the caller's working directory.
+    Coordinate-group normalization is performed by ``annotated_cif_to_input``.
+    """
+    path = Path(path)
+    extra = dict(extra_categories or {})
+    if 'struct_conn' in extra:
+        raise ValueError('struct_conn is derived from the actual atom-array bonds')
+    extra.update(explicit_bond_categories(atoms))
+    for category, refs in (
+        ('msa_paths_by_chain_id', msa_paths_by_chain_id),
+        ('template_hits_by_chain_id', template_hits_by_chain_id),
+    ):
+        if refs is None:
+            continue
+        if missing := refs.keys() - set(atoms.chain_id):
+            raise ValueError(f'{category} refers to absent chains: {sorted(missing)}')
+        paths = {chain: str(Path(ref).resolve()) for chain, ref in refs.items()}
+        for ref in paths.values():
+            if not Path(ref).is_file():
+                raise ValueError(f'{category} needs a readable file: {ref}')
+        extra[category] = paths
+    if user_ccd is None:
+        user_ccd = _build_user_ccd_string(atoms)
+    options = dict(id='prepared_input', include_entity_categories=True)
+    if not user_ccd:
+        atom_array_to_file(atoms, path, config=CIFWriteConfig(**options, extra_categories=extra))
+        return
+    cif = CIFFile.deserialize(atom_array_to_file(
+        atoms, config=CIFWriteConfig(**options, extra_categories=extra)))
+    original = cif.block
+    references = CIFFile.deserialize(user_ccd)
+    for category, id_field in (('chem_comp', 'id'), ('chem_comp_atom', 'comp_id'),
+                               ('chem_comp_bond', 'comp_id')):
+        parts = [block[category] for block in references.values() if category in block]
+        if not parts:
+            continue
+        replaced = set(np.concatenate([part[id_field].as_array(str) for part in parts]))
+        if category in original:
+            prior = original[category]
+            keep = ~np.isin(prior[id_field].as_array(str), list(replaced))
+            if keep.any():
+                parts.insert(0, CIFCategory({key: value.as_array(str)[keep] for key, value in prior.items()}))
+        fields = list(dict.fromkeys(key for part in parts for key in part))
+        original[category] = CIFCategory({
+            key: np.concatenate([part[key].as_array(str) if key in part
+                                 else np.full(part.row_count, '?') for part in parts])
+            for key in fields
+        })
+    # AtomWorks derives these reserved categories from atom sites, so merge the
+    # model's reference-only atoms after that export rather than as extra fields.
+    with open_compressed(path, 'wt') as handle:
+        cif.write(handle)
+
+
+def _template_targets(atoms: AtomArray, block: CIFBlock) -> np.ndarray:
+    """Normalize canonical absolute/internal coordinate categories for templates."""
+    def values(name, width, default, dtype):
+        result = np.full((len(atoms), width) if width > 1 else len(atoms), default, dtype=dtype)
+        category = block.get(name)
+        if category is None:
+            return result
+        indices = category['idx0'].as_array(int)
+        if (block['atom_site'].row_count != len(atoms) or (indices < 0).any()
+                or (indices >= len(atoms)).any() or len(np.unique(indices)) != len(indices)):
+            raise ValueError('Ambiguous atom indices in coordinate annotation')
+        result[indices] = (np.column_stack([category[f'val{i}'].as_array(dtype) for i in range(width)])
+                           if width > 1 else category['val'].as_array(dtype))
+        return result
+
+    targets = values('condition_coordinate_1_atom', 3, np.nan, float)
+    absolute = np.isfinite(targets).all(axis=1)
+    if not np.all(absolute | np.isnan(targets).all(axis=1)):
+        raise ValueError('Partially defined coordinate annotation')
+    groups = values('condition_CoordinateGroup_1_atom', 1, -1, int)
+    if 'condition_CoordinateGroup_1_atom' not in block:
+        groups[absolute] = 0
+    if (groups < -1).any() or not np.array_equal(groups == 0, absolute):
+        raise ValueError('Coordinate group 0 must match absolute coordinate targets')
+    saved = values('condition_InternalCoordinate_1_atom', 3, np.nan, float)
+    if not np.isnan(saved[groups <= 0]).all():
+        raise ValueError('Internal coordinate targets exist outside internal groups')
+    for group in np.unique(groups[groups > 0]):
+        members = groups == group
+        xyz = saved[members]
+        if np.isnan(xyz).all():
+            xyz = atoms.coord[members]
+        if not np.isfinite(xyz).all():
+            raise ValueError(f'Coordinate group {group} has incomplete targets')
+        targets[members] = xyz
+    selected = np.isfinite(targets).all(axis=1)
+    for chain in np.unique(atoms.chain_id[selected]):
+        if len(np.unique(groups[selected & (atoms.chain_id == chain)])) > 1:
+            raise ValueError(f'Chain {chain} has multiple independent coordinate frames')
+    return targets
+
+
+def annotated_cif_to_input(
+    path: str | Path,
+    *,
+    name: str | None = None,
+    rng_seeds: Sequence[int] | None = None,
+    model: str = "alphafold3",
+    prepared_path: str | Path | None = None,
+) -> folding_input.Input:
+    """Read one materialized assembly and its per-chain MSA paths.
+
+    Coordinate annotations are soft protein templates, not hard constraints.
+    ``prepared_path`` optionally records the model's residue aliases for mapping
+    its predictions back to the original atoms. It does not change coordinates.
+    """
+    spec = model_registry.get(model)
+    model = spec.name
+    of3_polymer_policy = spec.atomize_nonbackbone_bonds
+    path = Path(path)
+    parsed = read_annotated_structure(path)
+    atoms = parsed.atom_array
+    block = parsed.cif_block
+    if block is None:
+        raise ValueError('annotated_cif_to_input requires CIF; use write_annotated_cif for a parsed PDB')
+    if "template_hits_by_chain_id" in block and not spec.supports_templates:
+        raise ValueError(f"{model} does not accept template search hits through this adapter")
+    targets = _template_targets(atoms, block)
+    for annotation in ('condition_CoordinateGroup_1_atom', 'condition_InternalCoordinate_1_atom'):
+        if annotation in atoms.get_annotation_categories():
+            atoms.del_annotation(annotation)
+    atoms.set_annotation("condition_coordinate_1_atom", targets)
+    selected = np.isfinite(targets).all(axis=1)
+    if selected.any() and not spec.supports_templates:
+        raise ValueError(f"{model} has no encoder for a coordinate template")
+    selected = _template_atom_mask(atoms, selected)
+    targets[~selected] = np.nan
+    atoms.set_annotation('condition_coordinate_1_atom', targets)
+    if spec.bond_policy == 'single':
+        if atoms.bonds is not None:
+            left, right, order = atoms.bonds.as_array().T
+            positions = get_all_residue_positions(atoms)
+            if np.any((positions[left] != positions[right]) & ~np.isin(order, (struc.BondType.ANY, struc.BondType.SINGLE))):
+                raise ValueError(f"{model} supports only single inter-residue bonds")
+    if not spec.msa_chain_types and "msa_paths_by_chain_id" in block:
+        raise ValueError(f"{model} has no encoder for supplied MSAs")
+    msas = {}
+    if "msa_paths_by_chain_id" in block:
+        for chain, column in block["msa_paths_by_chain_id"].items():
+            if chain not in atoms.chain_id:
+                raise ValueError(f"MSA refers to absent chain {chain}")
+            ref = path.parent / column.as_item()
+            with (gzip.open if ref.suffix == ".gz" else open)(ref, "rt") as handle:
+                msas[chain] = handle.read()
+    # Template chemistry belongs to the supplied structure. Model-only aliases
+    # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
+    resolved = np.isfinite(atoms.coord).all(axis=1)
+    if not resolved.any():
+        raise ValueError("The fully unresolved input has no atom sites for the CIF parser")
+    # Query indices include unresolved residues; only selected atoms enter templates.
+    templates = _coordinate_templates(atoms, selected)
+    _validate_coordinate_geometry(atoms, selected, model)
+    if overlap := set(templates) & set(block.get("template_hits_by_chain_id", {})):
+        raise ValueError(f"Chains have both coordinate and hit templates: {sorted(overlap)}")
+    original_names = atoms.res_name
+    atoms = _rename_residues_for_af3(atoms)
+    atoms = _atomize_linked_residues(atoms, ligand_bonds=of3_polymer_policy)
+    _validate_residue_pair_bonds(atoms, model)
+    parents = {
+        code: original
+        for code, original in zip(atoms.res_name, original_names, strict=True)
+        if code != original
+    }
+    user_ccd = _build_user_ccd_string(atoms, parents, block.get("chem_comp"))
+    if of3_polymer_policy:
+        _validate_openbind_polymer_atoms(atoms, user_ccd)
+    if prepared_path is not None:
+        prepared_path = Path(prepared_path)
+        prepared_path.parent.mkdir(parents=True, exist_ok=True)
+        write_annotated_cif(atoms, prepared_path, user_ccd=user_ccd)
+    atoms.set_annotation("occupancy", np.ones(len(atoms)))
+    atoms.set_annotation("b_factor", np.zeros(len(atoms)))
+    if "entity_id" in atoms.get_annotation_categories():
+        atoms.del_annotation("entity_id")
+    cif = CIFFile.deserialize(atom_array_to_file(
+        atoms.copy(),
+        config=CIFWriteConfig(
+            id=name or path.stem, include_entity_categories=True,
+            extra_categories=explicit_bond_categories(atoms),
+        ),
+    ))
+    # Retain full polymer sequence metadata while omitting unobserved atom sites.
+    sites = cif.block["atom_site"]
+    chain_entities = dict(zip(
+        sites["label_asym_id"].as_array(str), sites["label_entity_id"].as_array(str), strict=True,
+    ))
+    cif.block["struct_asym"] = CIFCategory({
+        "id": list(chain_entities), "entity_id": list(chain_entities.values()),
+    })
+    polymer_entities = cif.block["entity_poly"]["entity_id"].as_array(str) if "entity_poly" in cif.block else []
+    nonpoly = ~np.isin(sites["label_entity_id"].as_array(str), polymer_entities)
+    if nonpoly.any():
+        # Match native parsing's temporary scheme for single/multi-residue ligands,
+        # using the full input to retain unobserved residues and author insertions.
+        fields = ("label_asym_id", "label_comp_id", "auth_seq_id", "pdbx_PDB_ins_code", "auth_asym_id")
+        records = list(dict.fromkeys(zip(*(sites[k].as_array(str)[nonpoly] for k in fields), strict=True)))
+        cif.block["pdbx_nonpoly_scheme"] = CIFCategory(dict(zip(
+            ("asym_id", "mon_id", "pdb_seq_num", "pdb_ins_code", "pdb_strand_id"),
+            zip(*records, strict=True), strict=True,
+        )))
+    keep = resolved[sites["atom_array_index"].as_array(int)]
+    cif.block["atom_site"] = CIFCategory({key: column.as_array()[keep] for key, column in sites.items()})
+    requested_bonds = None
+    coordination_bonds = ()
+    bond_orders = {}
+    if "struct_conn" in cif.block:
+        # Retain chemical connection types and unresolved endpoints separately
+        # from the native structure parser's observed-only bond representation.
+        links = cif.block["struct_conn"]
+        endpoints = [list(zip(
+            map(str, links[f"ptnr{i}_label_asym_id"].as_array(str)),
+            map(int, links[f"ptnr{i}_label_seq_id"].as_array(int)),
+            map(str, links[f"ptnr{i}_label_atom_id"].as_array(str)), strict=True,
+        )) for i in (1, 2)]
+        declared_bonds = tuple(zip(*endpoints, strict=True))
+        bond_orders = {tuple(sorted(pair)): str(order).lower() for pair, order in zip(
+            declared_bonds, links['pdbx_value_order'].as_array(str), strict=True,
+        )}
+        coordination_bonds = tuple(pair for pair, kind in zip(
+            declared_bonds, links["conn_type_id"].as_array(str), strict=True,
+        ) if kind == mmcif_names.METAL_COORDINATION)
+        if not resolved.all():
+            requested_bonds = declared_bonds
+            del cif.block["struct_conn"]
+    fold_input = folding_input.Input.from_mmcif(
+        cif.serialize(), ccd=chemical_components.Ccd(user_ccd=user_ccd),
+        strict_polymer_types=True, fix_mse_residues=False,
+    )
+    fold_input = dataclasses.replace(
+        fold_input, name=name or path.stem, user_ccd=user_ccd,
+        rng_seeds=tuple(int(seed) for seed in rng_seeds) if rng_seeds is not None else fold_input.rng_seeds,
+    )
+    msa_chains = {chain.id for chain in (*fold_input.protein_chains, *fold_input.rna_chains)}
+    if unsupported := set(msas) - msa_chains:
+        raise ValueError(f"MSAs are supported only for protein and RNA chains: {sorted(unsupported)}")
+    if 'rna' not in spec.msa_chain_types and set(msas) & {chain.id for chain in fold_input.rna_chains}:
+        raise ValueError(f"{model} has no encoder for supplied RNA MSAs")
+    for chain in fold_input.protein_chains:
+        chain._templates = (templates[chain.id],) if chain.id in templates else ()
+        chain._paired_msa = ""
+        chain._unpaired_msa = msas.get(chain.id, "")
+    for chain in fold_input.rna_chains:
+        chain._unpaired_msa = msas.get(chain.id, "")
+    for chain_id, column in block.get("template_hits_by_chain_id", {}).items():
+        chain = next((c for c in fold_input.protein_chains if c.id == chain_id), None)
+        if chain is None:
+            raise ValueError(f"Template hits refer to absent protein chain {chain_id}")
+        a3m = (path.parent / column.as_item()).read_text()
+        mirror = Path(os.environ["PDB_MIRROR_PATH"])
+        structures = {}
+        for _, description in parsers.lazy_parse_fasta_string(a3m):
+            code = description.split("_", 1)[0].lower()
+            candidates = [d / f"{code}{suffix}" for d in (mirror / code[1:3], mirror)
+                          for suffix in (".cif.zst", ".cif.gz", ".cif")]
+            source = next((p for p in candidates if p.is_file()), None)
+            if source is None:
+                raise FileNotFoundError(f"Template {code} not found in {mirror}")
+            structures[code] = read_any(source).serialize()
+        hits = template_search.Templates.from_hmmsearch_a3m(
+            query_sequence=chain.sequence, a3m=a3m, max_template_date=date(2021, 9, 30),
+            structure_store=structure_stores.StructureStore(structures),
+        ).filter(max_subsequence_ratio=0.95, min_align_ratio=0.1, min_hit_length=10,
+                 deduplicate_sequences=True, max_hits=4)
+        chain._templates = tuple(folding_input.Template(
+            mmcif=structure.to_mmcif(), query_to_template_map=hit.query_to_hit_mapping
+        ) for hit, structure in hits.get_hits_with_structures())
+        if not chain.templates:
+            raise ValueError(f"No usable templates for chain {chain_id}")
+    missing_chains = set(atoms.chain_id) - {chain.id for chain in fold_input.chains}
+    if missing_chains:
+        raise ValueError(f"CIF conversion cannot represent chains with unsupported types: {sorted(map(str, missing_chains))}")
+    if requested_bonds is not None or coordination_bonds:
+        # Native ligand residues use 1..N even when source author IDs differ.
+        ligand_numbering = {
+            chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
+                atoms.res_id[atoms.chain_id == chain.id]
+            ))} for chain in fold_input.ligands
+        }
+        def native_pair(pair: tuple[folding_input.BondAtomId, folding_input.BondAtomId]) -> tuple[folding_input.BondAtomId, ...]:
+            """Translate source ligand numbering into native sequence positions."""
+            return tuple((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
+                         for chain, res_id, atom in pair)
+
+        if requested_bonds is not None:
+            fold_input = dataclasses.replace(fold_input, bonded_atom_pairs=tuple(map(native_pair, requested_bonds)))
+        if coordination_bonds:
+            coordination = {tuple(sorted(native_pair(pair))) for pair in coordination_bonds}
+            types = tuple("metalc" if tuple(sorted(pair)) in coordination else "covale"
+                          for pair in fold_input.bonded_atom_pairs)
+            if types.count("metalc") != len(coordination):
+                raise ValueError("Native input cannot retain every declared coordination bond")
+            fold_input = dataclasses.replace(fold_input, bonded_atom_types=types)
+    # Atomization changes token chemistry, not the query's amino-acid sequence.
+    for chain in fold_input.protein_chains:
+        sequence = list(chain._sequence)
+        for code, position in chain.ptms:
+            if parents.get(code) in STANDARD_AA:
+                sequence[position - 1] = residue_names.PROTEIN_COMMON_THREE_TO_ONE[
+                    parents[code]
+                ]
+        chain._sequence = "".join(sequence)
+    # Validate supplied alignments before either backend consumes them, after
+    # restoring the parent sequence of atomized modified residues.
+    insertion_translation = str.maketrans('', '', string.ascii_lowercase)
+    for chain in (*fold_input.protein_chains, *fold_input.rna_chains):
+        if chain.id not in msas:
+            continue
+        poly_type = (mmcif_names.PROTEIN_CHAIN if isinstance(chain, folding_input.ProteinChain)
+                     else mmcif_names.RNA_CHAIN)
+        query = chain._sequence
+        alignment = msa.Msa.from_a3m(query, poly_type, msas[chain.id], deduplicate=False)
+        for row_index, row in enumerate(alignment.sequences, 1):
+            aligned_length = len(row.translate(insertion_translation))
+            if aligned_length != len(query):
+                raise ValueError(f'MSA row {row_index} of chain {chain.id} has aligned length '
+                                 f'{aligned_length}; expected {len(query)}')
+    if bond_orders:
+        ligand_numbering = {
+            chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
+                atoms.res_id[atoms.chain_id == chain.id]
+            ))} for chain in fold_input.ligands
+        }
+        orders = {tuple(sorted((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
+                               for chain, res_id, atom in pair)): value
+                  for pair, value in bond_orders.items()}
+        fold_input = dataclasses.replace(fold_input, bonded_atom_orders=tuple(
+            orders.get(tuple(sorted(pair)), '?') for pair in fold_input.bonded_atom_pairs or ()))
+    if spec.engine == 'af2':
+        from alphafold3.af2.features import protein_chains
+        fold_input = _af2_implicit_peptide_bonds(atoms, fold_input)
+        protein_chains(fold_input)
+    fold_input = dataclasses.replace(fold_input, bonds_are_topology=True,
+                                    residue_type_aliases=tuple(parents.items()),
+                                    coordinate_template_chains=tuple(templates),
+                                    model_residue_numbering=_model_residue_numbering(atoms, fold_input))
+    if external_chains := set(block.get('template_hits_by_chain_id', {})):
+        from alphafold3.model.pipeline import template_policy
+        filtered = template_policy.apply(fold_input, spec.featurise.get('templates'))
+        surviving = {chain.id for chain in filtered.protein_chains if chain.templates}
+        if missing := external_chains - surviving:
+            raise ValueError(f'{model} template policy removes all supplied hits for chains {sorted(missing)}')
+    return fold_input

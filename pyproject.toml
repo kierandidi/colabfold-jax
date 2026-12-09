@@ -26,6 +26,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+annotated-cif = [
+    "atomworks>=3.1",
+    "biotite",
+    "rdkit==2026.3.3",
+    # The shared registry and template readers import runtime configuration.
+    "alphafold3-colabfold[runtime]",
+]
+runtime = [
+    "absl-py>=2.3.1",
+    "dm-haiku==0.0.17",
+    "jax==0.10.2",
+    "rdkit==2026.3.3",
+    "tokamax==0.0.12",
+]
 gcsfs = [
   # Use `uv sync --extra gcsfs` to enable GCS paths for inputs and outputs
   "gcsfs",
@@ -38,13 +52,7 @@ dev = [
 cuda12 = [
     "jax[cuda12]==0.10.2; sys_platform != 'darwin'",
 ]
-runtime = [
-    "absl-py>=2.3.1",
-    "dm-haiku==0.0.17",
-    "jax==0.10.2",
-    "rdkit==2025.9.4",
-    "tokamax==0.0.12",
-]
+runtime = ["alphafold3-colabfold[runtime]"]
 
 [tool.uv]
 package = true
@@ -88,6 +96,7 @@ manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 
 [project.scripts]
+colabfold-jax = "alphafold3.inference:run"
 build_data = "alphafold3.build_data:build_data"
 
 [tool.pytest.ini_options]
