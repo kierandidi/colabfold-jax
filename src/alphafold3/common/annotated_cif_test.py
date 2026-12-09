@@ -155,6 +155,66 @@ def test_custom_shadow_does_not_inherit_named_ccd_one_letter_code():
   assert 'one_letter_code' not in ccd['SEP']['chem_comp']
 
 
+@pytest.mark.parametrize('code,case', [
+    ('HOH', 'authored'), ('HOH', 'heavy'), ('GOL', 'rows'),
+    ('BTN', 'authored'), ('FUM', 'authored'), ('BTN', 'heavy'),
+    ('HOH', 'linked_first'), ('HOH', 'linked_second'),
+    ('HOH', 'missing'), ('HOH', 'bundled'),
+    ('GOL', 'charge'), ('GOL', 'bond'),
+])
+def test_alias_reference_authority(monkeypatch, code, case):
+  from atomworks.enums import ChainType
+  from atomworks.io.utils.atom_array_plus import as_atom_array
+  from atomworks.io.utils.ccd import atom_array_from_ccd_code, build_ccd_entries_from_cif_block
+  template = atom_array_from_ccd_code(code).copy()
+  if case == 'heavy':
+    template = template[~np.isin(template.element, ('H', 'D'))]
+  observed = template[~np.isin(template.element, ('H', 'D'))].copy()
+  observed.coord[:, 0] *= -1
+  observed.coord += [20, -10, 5]
+  observed.res_name[:] = 'ZAL'
+  observed.chain_id[:] = 'A'
+  observed.set_annotation('chain_type', np.full(len(observed), int(ChainType.NON_POLYMER)))
+  copies = [observed.copy(), observed.copy()]
+  for number, atoms in enumerate(copies, 1):
+    atoms.res_id[:] = number
+    atoms.coord += number * 7
+  if case.startswith('linked'):
+    spectator = copies[0][:1].copy()
+    spectator.res_name[:] = 'ZEXT'
+    spectator.res_id[:] = 3
+    copies.append(spectator)
+  atoms = as_atom_array(concatenate(copies))
+  if case.startswith('linked'):
+    atoms.bonds.add_bond(0 if case == 'linked_first' else len(observed), len(atoms) - 1, 1)
+  if case == 'charge':
+    atoms.charge[0] += 1
+  if case == 'bond':
+    left, right, _ = atoms.bonds.as_array()[0]
+    atoms.bonds.add_bond(int(left), int(right), 2)
+  if case == 'rows':
+    template = template[np.arange(len(template))[::-1]]
+  if case == 'missing':
+    template.coord[:] = np.nan
+  atoms._custom_ccd_registry = {} if case == 'bundled' else {code: template}
+  def fallback(*args, **kwargs):
+    raise RuntimeError('reference fallback selected')
+  monkeypatch.setattr(annotated_cif, '_alias_reference_ccd', fallback)
+  if case in ('linked_first', 'linked_second', 'missing', 'bundled', 'charge', 'bond'):
+    with pytest.raises(RuntimeError, match='reference fallback selected'):
+      annotated_cif._build_user_ccd_string(atoms, {'ZAL': code})
+    return
+  if code == 'BTN' and case == 'heavy':
+    with pytest.raises(ValueError, match='Cannot preserve authored CCD stereochemistry'):
+      annotated_cif._build_user_ccd_string(atoms, {'ZAL': code})
+    return
+  block = CIFFile.deserialize(annotated_cif._build_user_ccd_string(atoms, {'ZAL': code}))['ZAL']
+  encoded = build_ccd_entries_from_cif_block(block, on_mismatch='ignore')['ZAL']
+  indices = {str(name): i for i, name in enumerate(template.atom_name)}
+  assert set(encoded.atom_name) == set(template.atom_name)
+  np.testing.assert_allclose(encoded.coord, template.coord[[indices[str(name)] for name in encoded.atom_name]])
+
+
 @pytest.mark.parametrize('model', list(model_registry.MODEL_SPECS))
 def test_authored_numbering_preserves_model_features(tmp_path, model):
   source = _numbering_fixture()

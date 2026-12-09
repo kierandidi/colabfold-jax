@@ -571,10 +571,15 @@ def _build_user_ccd_string(
             # supplied CCD has no usable reference geometry.
             references.setdefault(name, name)
     external_bonds: dict[tuple[str, int, str], int] = {}
+    reacted_aliases: set[str] = set()
     if references and atom_array.bonds is not None:
         positions = get_all_residue_positions(atom_array)
         for left, right, order in atom_array.bonds.as_array():
-            if positions[left] == positions[right] or order not in (1, 2, 3):
+            if positions[left] == positions[right]:
+                continue
+            if order != struc.BondType.COORDINATION:
+                reacted_aliases.update(map(str, atom_array.res_name[[left, right]]))
+            if order not in (1, 2, 3):
                 continue
             for index in (left, right):
                 key = (str(atom_array.chain_id[index]), int(atom_array.res_id[index]), str(atom_array.atom_name[index]))
@@ -630,12 +635,23 @@ def _build_user_ccd_string(
             if alias not in user_ccd_arrays or parent not in available:
                 continue
             template = atom_array_from_ccd_code(parent)
-            # A heavy-only authored component does not authorize inferred Hs.
-            if not np.isin(template.element, ("H", "D")).any():
-                continue
-            reference = _alias_reference_ccd(
-                user_ccd_arrays[alias], template, external_bonds, authored_reference=parent in registry,
-            )
+            residue = user_ccd_arrays[alias]
+            authored = registry.get(parent)
+            if (authored is not None and alias not in reacted_aliases
+                    and np.isfinite(authored.coord).all() and graph(residue) == graph(authored)):
+                # An unchanged alias retains the authored reference, independent
+                # of unconditioned atom-site geometry. Check every alias instance
+                # for reaction bonds before taking this shortcut.
+                reference = CIFFile.deserialize(atom_array_to_file(
+                    residue, config=dataclasses.replace(config, ccd_entries={alias: authored}),
+                )).block
+            else:
+                # A heavy-only authored component does not authorize inferred Hs.
+                if not np.isin(template.element, ("H", "D")).any():
+                    continue
+                reference = _alias_reference_ccd(
+                    residue, template, external_bonds, authored_reference=parent in registry,
+                )
             original_atoms = user_ccd_cif_blocks[alias]["chem_comp_atom"]
             reference_atoms = reference["chem_comp_atom"]
             names = reference_atoms["atom_id"].as_array(str)
