@@ -97,6 +97,11 @@ SOURCES = {
         file='opendde.pt'),
     # OpenDDE-v2 (OpenDDE 2.0.0, its default model), pinned to the revision its release notes name; under the
     # OpenDDE-v2 Community License (LICENSE-OpenDDE-v2.md in the same repository).
+    # Helico (Open-Athena, Apache-2.0): the contact-conditioned, MSA-free checkpoint, at the revision ported and verified
+    'helico': dict(
+        url='https://huggingface.co/timodonnell/helico/resolve/'
+            '52e5a9de1dd1b2333c6a31c687fc29c40521cbf2/contacts-msafree-01-step6000.pt',
+        file='contacts-msafree-01-step6000.pt'),
     'opendde_v2': dict(
         url='https://huggingface.co/aurekaresearch/OpenDDE/resolve/'
             'e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt',

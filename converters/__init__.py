@@ -28,6 +28,9 @@ _ENTRY_POINTS = {
     # checkpoint. The entry point exists to pin the NAME, and refuses a
     # checkpoint whose shape does not match it.
     'protenix1': ('protenix2', 'convert_protenix1_weights'),
+    # Helico (Open-Athena, Apache-2.0): Protenix v1 trained without alignments and conditioned on a contact map -
+    # protenix2's map composed with Helico's own Protenix loader inverted (converters/helico.py)
+    'helico': ('helico', 'convert_helico_weights'),
     'rosettafold3': ('rosettafold3', 'convert_rosettafold3_weights'),
     'chai1': ('chai1', 'convert_chai1_weights'),
     'bioemu2': ('bioemu2', 'convert_bioemu2_weights'),
