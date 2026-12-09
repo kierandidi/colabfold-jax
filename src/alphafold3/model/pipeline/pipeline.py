@@ -295,10 +295,10 @@ class WholePdbPipeline:
     logging_name = f'{struct.name}, random_seed={random_seed}'
     logging.info('Processing %s', logging_name)
 
-    # Only annotated topology can add this projection. Ordinary JSON keeps
-    # the released model's bond policy; AF3 excludes every polymer-polymer bond.
+    # Annotated topology is independent of the model's terminal-atom policy.
+    # Ordinary JSON keeps the released model's polymer-polymer bond policy.
     polymer_polymer_bonds = None
-    if bonds_are_topology and INNER_TERMINAL_ATOMS:
+    if bonds_are_topology:
       polymer_polymer_bonds = inter_chain_bonds.get_bond_layout(
           bond_threshold=np.inf,
           struct=struct,
@@ -332,7 +332,7 @@ class WholePdbPipeline:
         filter_leaving_atoms=self._config.drop_ligand_leaving_atoms,
         only_glycan_ligands_for_leaving_atoms=True,
         covalent_bonds_only=True,
-        remove_polymer_polymer_bonds=not (bonds_are_topology and INNER_TERMINAL_ATOMS),
+        remove_polymer_polymer_bonds=not bonds_are_topology,
         remove_bad_bonds=True,
         fix_standalone_glycans=self._config.fix_standalone_glycans,
     )
