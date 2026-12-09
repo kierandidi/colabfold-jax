@@ -46,6 +46,11 @@ def test_identical_sequences_keep_distinct_templates(second, length, template_pa
       inp, ccd, buckets=(32,), ref_max_modified_date=datetime.date(2021, 9, 30),
       template_padding_restype=template_padding_restype,
   )
+  if length <= 4:
+    # AlphaFold 3's rule (and Protenix's): a chain this short takes no template.
+    assert not batch['template_atom_mask'].any()
+    np.testing.assert_array_equal(batch['template_aatype'], template_padding_restype)
+    return
   positions = [1] if second is None else [1, length + second[0]]
   coords = [[0, 1, 2]] if second is None else [[0, 1, 2], [second[1], 1, 2]]
   np.testing.assert_array_equal(

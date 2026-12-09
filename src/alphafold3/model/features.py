@@ -820,6 +820,9 @@ class Templates:
       # Don't compute features for chains not included in the crop, or ligands.
       skip_chain = (
           chain_type != mmcif_names.PROTEIN_CHAIN
+          # AlphaFold 3 and Protenix (TemplateFeaturizer.assemble) both give a
+          # chain of four tokens or fewer no template, even one supplied.
+          or chain_num_tokens <= 4  # not cache filled
           or chain_id not in nonempty_chain_ids
       )
 
