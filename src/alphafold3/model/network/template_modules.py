@@ -457,9 +457,15 @@ class SingleTemplateEmbedding(hk.Module):
       # from s 0.999792 / z 0.999562 to s 0.999851 / z 0.999654 -- small, but
       # the same direction on BOTH tracks (tools/oracles/chai1/
       # cmp_trunk_templates.py, TMASK). chai's own mask is
-      # outer(covered_i, covered_j) & same_asym, which is what
-      # pseudo_beta_mask_2d already is here.
-      self._chai1_mask_2d = pseudo_beta_mask_2d
+      # template_mask_i & template_mask_j with template_mask = restype != gap
+      # (chai_lab templates/context.py) - a resolved, aligned residue, the CB or
+      # not - and NO chain term: its trunk graph ANDs template_input_masks with
+      # token_pair_mask only (trunk.pt forward_*: `template_mask =
+      # template_input_masks & token_pair_mask`); the same_asym factor is only
+      # in its template mask FEATURES. Resolved = has atoms: chai's hit sequence
+      # leaves unresolved residues out (parse_m8_to_template_hits).
+      covered = jnp.any(dense_atom_mask > 0, axis=-1).astype(pseudo_beta_mask_2d.dtype)
+      self._chai1_mask_2d = covered[:, None] * covered[None, :]
 
       act = 0
 
