@@ -11,7 +11,7 @@ pytest.importorskip('atomworks')
 from atomworks.io import CIFWriteConfig, atom_array_to_file
 from biotite.structure import concatenate
 from biotite.structure.info import residue
-from biotite.structure.io.pdbx import CIFFile
+from biotite.structure.io.pdbx import CIFCategory, CIFFile
 
 from alphafold3.common import annotated_cif, folding_input
 from alphafold3.common.annotated_cif import annotated_cif_to_input, explicit_bond_categories
@@ -120,6 +120,39 @@ def _numbering_fixture():
       right = np.flatnonzero((source.chain_id == chain) & (source.res_id == number + 1) & (source.atom_name == 'N'))[0]
       source.bonds.add_bond(left, right, struc.BondType.SINGLE)
   return source
+
+
+@pytest.mark.parametrize('code,letter', [('SEP', 'S'), ('TPO', 'T'), ('PCA', 'Q')])
+def test_generated_reference_preserves_ccd_one_letter_code(tmp_path, code, letter):
+  atoms = residue(code)
+  atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+  atoms.chain_id[:] = 'A'
+  path = tmp_path / 'modified.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
+  inp = annotated_cif_to_input(path, model='protenix2')
+  ccd = CIFFile.deserialize(inp.user_ccd)
+  assert ccd[code]['chem_comp']['one_letter_code'].as_item() == letter
+
+
+@pytest.mark.parametrize('letter', ['X', '?', '.'])
+def test_authored_reference_one_letter_code_takes_precedence(letter):
+  atoms = residue('SEP')
+  atoms.chain_id[:] = 'A'
+  source = CIFCategory({'id': ['SEP'], 'one_letter_code': [letter]})
+  ccd = CIFFile.deserialize(annotated_cif._build_user_ccd_string(atoms, source_chem_comp=source))
+  assert ccd['SEP']['chem_comp']['one_letter_code'].as_item() == letter
+
+
+def test_custom_shadow_does_not_inherit_named_ccd_one_letter_code():
+  from atomworks.io.utils.atom_array_plus import as_atom_array
+  atoms = as_atom_array(residue('SEP'))
+  atoms.chain_id[:] = 'A'
+  reference = atoms.copy()
+  reference.set_annotation('charge', np.zeros(len(reference), dtype=int))
+  reference.charge[reference.atom_name == 'P'] = 1
+  atoms._custom_ccd_registry = {'SEP': reference}
+  ccd = CIFFile.deserialize(annotated_cif._build_user_ccd_string(atoms))
+  assert 'one_letter_code' not in ccd['SEP']['chem_comp']
 
 
 @pytest.mark.parametrize('model', list(model_registry.MODEL_SPECS))
