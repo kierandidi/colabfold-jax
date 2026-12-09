@@ -60,18 +60,23 @@ def post_process_inference_result(
   """Returns cif, confidence_1d_json, confidence_2d_json, mean_confidence_1d, and ranking confidence."""
 
   # Add mmCIF metadata fields.
+  has_confidence = inference_result.metadata.get('has_confidence', True)
   timestamp = datetime.datetime.now().isoformat(sep=' ', timespec='seconds')
   cif_with_metadata = mmcif_metadata.add_metadata_to_mmcif(
       old_cif=inference_result.predicted_structure.to_mmcif_dict(),
       version=f'{version.__version__} @ {timestamp}',
       model_id=inference_result.model_id,
+      has_confidence=has_confidence,
   )
   cif = mmcif_metadata.add_legal_comment(cif_with_metadata.to_string())
   cif = cif.encode('utf-8')
-  confidence_1d = confidence_types.AtomConfidence.from_inference_result(
-      inference_result
-  )
-  mean_confidence_1d = np.mean(confidence_1d.confidence)
+  if has_confidence:
+    confidence_1d = confidence_types.AtomConfidence.from_inference_result(
+        inference_result
+    )
+    mean_confidence_1d = np.mean(confidence_1d.confidence)
+  else:
+    mean_confidence_1d = float('nan')
   structure_confidence_summary_json = (
       confidence_types.StructureConfidenceSummary.from_inference_result(
           inference_result
