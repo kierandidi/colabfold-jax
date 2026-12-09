@@ -68,3 +68,19 @@ MG REF O
   result = dict(cif_dict.from_string(finalize_prediction_cif(cif_dict.CifDict(source).to_string(), inp)))
   assert result['_chem_comp_atom.atom_id'] == ['MG', 'REF']
   assert result['_atom_site.label_atom_id'] == source['_atom_site.label_atom_id']
+
+
+def test_native_dense_labels_resolve_authored_bond_metadata():
+  source = _output()
+  source['_atom_site.label_seq_id'] = ['1', '.']
+  source['_struct_conn.ptnr1_label_seq_id'] = ['1']
+  source['_struct_conn.ptnr1_auth_seq_id'] = ['3']
+  source['_struct_conn.ptnr2_label_seq_id'] = ['.']
+  source['_struct_conn.ptnr2_auth_seq_id'] = ['1']
+  inp = SimpleNamespace(bonded_atom_pairs=((('A', 3, 'N'), ('B', 1, 'MG')),),
+                        bonded_atom_types=('covale',), bonded_atom_orders=('doub',), user_ccd=None)
+  result = dict(cif_dict.from_string(finalize_prediction_cif(cif_dict.CifDict(source).to_string(), inp)))
+  assert result['_struct_conn.pdbx_value_order'] == ['doub']
+  for key in source:
+    if key.startswith('_atom_site.'):
+      assert result[key] == source[key]

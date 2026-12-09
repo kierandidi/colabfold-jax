@@ -1326,6 +1326,8 @@ def predict_structure(
       fix_standalone_glycans=fix_standalone_glycans,
   )
   featurised_examples = featurise(verbose=True)
+  for example in featurised_examples:
+    model_features.check_template_features_supported(fold_input, example)
   # Some families need the INPUT built their way as well as the forward graph;
   # spec.featurise says which, and this is where those conventions land. Stock
   # AlphaFold 3, OpenFold3 and IntelliFold-2 declare none, so for them this runs

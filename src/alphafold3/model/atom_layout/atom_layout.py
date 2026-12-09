@@ -715,7 +715,7 @@ def get_link_drop_atoms(
         *chemical_component_sets.GLYCAN_LINKING_LIGANDS,
     }:
       if fix_standalone_glycans:
-        if 'C1' in bonded_atoms and 'O1' not in bonded_atoms:
+        if bonded_atoms and 'O1' not in bonded_atoms:
           drop_atoms.update({'O1'})
       else:
         if 'O1' not in bonded_atoms:
@@ -894,11 +894,10 @@ def make_flat_atom_layout(
         keep_modified_nucleotide_op3=keep_modified_nucleotide_op3,
     )
 
-    entry = ccd.get(residues.res_name[idx]) or {}
-    flags = dict(zip(entry.get('_chem_comp_atom.atom_id', ()), entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ())))
-    # A sidechain-linked peptide can retain its main-chain carboxyl.
-    drop_atoms -= {n for n in ('OXT', 'HXT') if flags.get(n, 'Y') != 'Y'}
     if ccd_leaving is not None:
+      entry = ccd.get(residues.res_name[idx]) or {}
+      flags = dict(zip(entry.get('_chem_comp_atom.atom_id', ()), entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ())))
+      drop_atoms -= {n for n in ('OXT', 'HXT') if flags.get(n, 'Y') != 'Y'}
       if residues.chain_type[idx] in mmcif_names.LIGAND_CHAIN_TYPES:
         # protenix keeps a glycan's unbonded O1, which AF3 drops (fix_standalone_glycans off)
         drop_atoms = set()

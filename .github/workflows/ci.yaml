@@ -38,7 +38,7 @@ jobs:
       run: sudo apt-get install -y hmmer
 
     - name: Install Python dependencies
-      run: uv sync --frozen --group dev --group runtime
+      run: uv sync --frozen --group dev --group runtime --extra annotated-cif
 
     - name: Fetch components.cif
       run: |
@@ -52,3 +52,11 @@ jobs:
 
     - name: Run CPU-only tests
       run: uv run python run_alphafold_data_test.py
+
+    - name: Run annotated API and JSON compatibility regressions
+      run: |
+        uv run --no-sync python -m pytest -q src/alphafold3/common \
+          src/alphafold3/model/pipeline/json_compatibility_test.py \
+          src/alphafold3/model/pipeline/model_features_test.py \
+          src/alphafold3/model/network/chai1_template_coverage_test.py \
+          src/alphafold3/model/esm_cache_test.py src/alphafold3/inference_test.py

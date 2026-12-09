@@ -427,7 +427,7 @@ def test_reject_collapsed_residue_pair_links(tmp_path, model, backbone, disulfid
 
 @pytest.mark.parametrize('model', [name for name in (*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS)
                                   if model_registry.get(name).supports_templates])
-def test_short_coordinate_templates_reach_features(tmp_path, model):
+def test_short_coordinate_templates_keep_upstream_skip_and_refuse_prediction(tmp_path, model):
   residues = []
   for number in range(1, 4):
     atoms = residue('ALA')
@@ -447,9 +447,9 @@ def test_short_coordinate_templates_reach_features(tmp_path, model):
   inp = model_features.prepare_input(annotated_cif_to_input(path, model=model), spec)
   batch = featurise_input(inp, decoded_ccd.get_ccd(user_ccd=inp.user_ccd), buckets=(64,),
                          **model_registry.featurise_kwargs(spec))[0]
-  np.testing.assert_array_equal(batch['template_atom_mask'][0, :3, :5], np.ones((3, 5)))
-  np.testing.assert_allclose(batch['template_atom_positions'][0, :3, 1],
-                             targets[atoms.atom_name == 'CA'], atol=.001)
+  assert not batch['template_atom_mask'].any()
+  with pytest.raises(ValueError, match='supplied templates have no encoded coordinates'):
+    model_features.check_template_features_supported(inp, batch)
 
 
 def test_rf3_retinal_atomization_preserves_peptide_edges():

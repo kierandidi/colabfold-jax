@@ -134,3 +134,32 @@ the default. Summary JSON includes unique `chain_ids`, `chain_plddt`,
 use the 0–1 scale; PAE uses Angstroms. Missing confidence is `null`, including
 BioEmu2. `alphafold3.model.confidence_types.aggregate_confidences(full_json,
 has_confidence=...)` provides the same aggregation for native engine outputs.
+
+## Runtime compatibility and recycle defaults
+
+The runtime and annotated-CIF extra both retain upstream's RDKit **2025.9.4**.
+Changing RDKit can change reference conformers and stereochemistry perception;
+2026.3.3 is not required by this API. Stereo validation rejects references that
+the installed production reader cannot represent instead of upgrading ordinary
+JSON inference implicitly.
+
+When `num_recycles` is omitted, the runner uses `spec.default_num_recycles`:
+Boltz2 and OpenFold3 use 3, Chai1 uses 2, and ESMFold2 variants and Mol1 use 19.
+An explicit value overrides the model default. Recycle counts can change both
+runtime and predictions, so record the effective count in comparisons.
+
+Ordinary JSON keeps the upstream tokenization and bond policies: MSE is not
+unconditionally atomized, AF3 excludes all polymer–polymer bonds from its bond
+features, and glycans use the model's existing leaving-atom policy. Unsupported
+JSON RNA MSAs (and other unsupported MSA/template conditioning) are warned about
+and dropped. Annotated inputs still reject unsupported conditioning, so a
+preserved annotation cannot be mistaken for a consumed model feature.
+
+The upstream template skip for protein chains with four or fewer tokens remains
+in place. The prediction entrypoint rejects annotated requests whose supplied
+templates produce no encoded coordinates, rather than implying they were used.
+
+Custom metal coordination references that cannot survive CCD serialization and
+RDKit 2025.9.4's production reader are refused (including the custom HEM control
+with dative bonds). A valid square-planar metal is never assigned a tetrahedral
+R/S declaration merely from an incidental RDKit `_CIPCode` property.

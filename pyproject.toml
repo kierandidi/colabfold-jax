@@ -29,7 +29,7 @@ dependencies = [
 annotated-cif = [
     "atomworks>=3.1",
     "biotite",
-    "rdkit==2026.3.3",
+    "rdkit==2025.9.4",
     # The shared registry and template readers import runtime configuration.
     "alphafold3-colabfold[runtime]",
 ]
@@ -39,7 +39,7 @@ runtime = [
     # JAX's bounded persistent cache uses a group-writable, stable lock inode.
     "filelock>=4.2.9",
     "jax==0.10.2",
-    "rdkit==2026.3.3",
+    "rdkit==2025.9.4",
     "tokamax==0.0.12",
 ]
 gcsfs = [

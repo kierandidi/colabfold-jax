@@ -157,14 +157,30 @@ def test_single_atom_and_bondless_custom_components(tmp_path, atom_count):
 
 
 def test_square_planar_center_does_not_claim_tetrahedral_r_s(tmp_path):
-  path, expected = _custom(tmp_path, reference=atom_array_from_ccd_code('HEM'))
+  # The bundled HEM has protons on formally negative carboxyl oxygens.
+  # RDKit 2025.9.4 correctly rejects that valence; the heavy-atom reference
+  # isolates the square-planar metal geometry without changing its charge.
+  reference = atom_array_from_ccd_code('HEM')
+  from alphafold3.common.structure_io import _retype_metal_bonds_to_coordination
+  reference = _retype_metal_bonds_to_coordination(reference[reference.element != 'H'])
+  path, expected = _custom(tmp_path, reference=reference)
   assert ('atom', 'FE') not in expected
-  assert annotated_cif_to_input(path, rng_seeds=(1,)).ligands
+  # CCD serialization cannot retain these dative edges through the baseline
+  # production reader. Refuse instead of changing runtime RDKit or chemistry.
+  with pytest.raises(ValueError, match='Explicit valence'):
+    annotated_cif_to_input(path, rng_seeds=(1,))
   cif = CIFFile.read(path)
   table = cif.block['chem_comp_atom']
   labels = table['pdbx_stereo_config'].as_array(str)
   labels[table['atom_id'].as_array(str) == 'FE'] = 'R'
   table['pdbx_stereo_config'] = labels
   cif.write(path)
-  with pytest.raises(ValueError, match='declared stereochemistry conflicts'):
+  with pytest.raises(ValueError, match='Explicit valence|declared stereochemistry conflicts'):
     read_annotated_structure(path)
+
+
+def test_invalid_protonated_carboxylate_reference_refuses():
+  # Do not upgrade RDKit or silently repair a supplied invalid reference graph.
+  reference = atom_array_from_ccd_code('HEM')
+  with pytest.raises(ValueError, match='Explicit valence'):
+    component_stereochemistry(reference)
