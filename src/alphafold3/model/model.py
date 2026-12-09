@@ -430,6 +430,7 @@ def _structure_only_results(result, pred_structure, num_tokens, chain_ids,
             'contact_probs': contact_probs,
         },
         metadata={
+            'has_confidence': False,
             'predicted_distance_error': nan,
             'ranking_score': nan,
             'fraction_disordered': fraction_disordered[idx],
