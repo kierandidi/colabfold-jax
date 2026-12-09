@@ -384,10 +384,11 @@ def create_empty_output_struc_and_layout(
     leaving = (declared_bond_leaving_atoms(pairs, names, ccd)
                if bond_leaving_atoms is None else bond_leaving_atoms)
     keep = np.array([
-        name not in leaving.get((str(chain), int(residue)), ())
-        for chain, residue, name in zip(
+        chain_type not in mmcif_names.POLYMER_CHAIN_TYPES
+        or name not in leaving.get((str(chain), int(residue)), ())
+        for chain, residue, name, chain_type in zip(
             flat_output_layout.chain_id, flat_output_layout.res_id,
-            flat_output_layout.atom_name, strict=True,
+            flat_output_layout.atom_name, flat_output_layout.chain_type, strict=True,
         )
     ])
     flat_output_layout = flat_output_layout[keep]

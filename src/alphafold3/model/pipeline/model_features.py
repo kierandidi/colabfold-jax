@@ -2357,6 +2357,35 @@ def _free_residue_msa(batch, unk=20):
   return batch
 
 
+def _drop_unsupported_json_conditioning(fold_input, spec):
+  """Keep the legacy JSON API permissive; annotated inputs are checked strictly."""
+  if fold_input.bonds_are_topology:
+    check_constraints_supported(fold_input, spec)
+    return fold_input
+  import dataclasses
+  import warnings
+  from alphafold3.common import folding_input as fi
+  chains = []
+  for chain in fold_input.chains:
+    if isinstance(chain, fi.RnaChain) and chain.unpaired_msa and 'rna' not in spec.msa_chain_types:
+      warnings.warn(f'{spec.name} ignores supplied RNA MSAs on JSON inputs', UserWarning, stacklevel=3)
+      chain = fi.RnaChain(id=chain.id, sequence=chain._sequence, modifications=chain.modifications,
+                          description=chain.description, unpaired_msa='')
+    elif isinstance(chain, fi.ProteinChain):
+      drop_msa = 'protein' not in spec.msa_chain_types and (chain.unpaired_msa or chain.paired_msa)
+      drop_templates = not spec.supports_templates and chain.templates
+      if drop_msa or drop_templates:
+        warnings.warn(f'{spec.name} ignores unsupported MSA/template conditioning on JSON inputs',
+                      UserWarning, stacklevel=3)
+        chain = fi.ProteinChain(id=chain.id, sequence=chain._sequence, ptms=chain.ptms,
+                                description=chain.description,
+                                unpaired_msa='' if drop_msa else chain.unpaired_msa,
+                                paired_msa='' if drop_msa else chain.paired_msa,
+                                templates=[] if drop_templates else chain.templates)
+    chains.append(chain)
+  return dataclasses.replace(fold_input, chains=chains)
+
+
 def prepare_input(fold_input, spec):
   """The input-side conventions, applied before featurisation: a copy of `fold_input` as the model's featuriser sees it.
 
@@ -2377,6 +2406,7 @@ def prepare_input(fold_input, spec):
   'chai' -- OXT/OXT' off every non-standard amino acid, OP3 kept on every non-standard nucleotide (chai);
   process-wide like ccd_unk, applied by the pipeline before tokenising.
   """
+  fold_input = _drop_unsupported_json_conditioning(fold_input, spec)
   knobs = spec.featurise
   from alphafold3.model import features as af3_features
   from alphafold3.structure import chemical_components as struc_chem_comps
@@ -3718,17 +3748,35 @@ def _declared_bond_feature(batch, fold_input):
   return batch
 
 
+def check_template_features_supported(fold_input, batch):
+  """Refuse annotated template requests the native featurizer skipped."""
+  if not fold_input.bonds_are_topology:
+    return
+  supplied = [c.id for c in fold_input.protein_chains if c.templates]
+  if not supplied:
+    return
+  layout = batch['token_atoms_layout']
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  coverage = np.asarray(batch['template_atom_mask']).any(axis=(0, 2))
+  for chain in supplied:
+    tokens = np.asarray(layout.chain_id[:, 0]) == chain
+    if not coverage[tokens].any():
+      raise ValueError(f'Chain {chain}: supplied templates have no encoded coordinates; '
+                       'the upstream featurizer skips protein chains with four or fewer tokens')
+
+
 def check_constraints_supported(fold_input, spec):
   """Reject supplied conditioning that the selected model cannot consume."""
   if fold_input is None:
     return
-  if not spec.supports_templates and any(c.templates for c in fold_input.protein_chains):
-    raise ValueError(f'{spec.name} has no encoder for supplied structural templates')
-  if 'protein' not in spec.msa_chain_types and any(
-      c.unpaired_msa or c.paired_msa for c in fold_input.protein_chains):
-    raise ValueError(f'{spec.name} has no encoder for supplied MSAs')
-  if 'rna' not in spec.msa_chain_types and any(c.unpaired_msa for c in fold_input.rna_chains):
-    raise ValueError(f'{spec.name} has no encoder for supplied RNA MSAs')
+  if fold_input.bonds_are_topology:
+    if not spec.supports_templates and any(c.templates for c in fold_input.protein_chains):
+      raise ValueError(f'{spec.name} has no encoder for supplied structural templates')
+    if 'protein' not in spec.msa_chain_types and any(
+        c.unpaired_msa or c.paired_msa for c in fold_input.protein_chains):
+      raise ValueError(f'{spec.name} has no encoder for supplied MSAs')
+    if 'rna' not in spec.msa_chain_types and any(c.unpaired_msa for c in fold_input.rna_chains):
+      raise ValueError(f'{spec.name} has no encoder for supplied RNA MSAs')
   if spec.engine == 'af2':
     from alphafold3.af2.features import protein_chains
     protein_chains(fold_input)

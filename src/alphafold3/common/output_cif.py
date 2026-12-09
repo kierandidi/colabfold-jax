@@ -24,7 +24,7 @@ def finalize_prediction_cif(cif_text: str, fold_input: folding_input.Input) -> s
     residues = cif[prefix + 'label_seq_id']
     authors = cif.get(prefix + 'auth_seq_id', residues)
     atoms = cif[prefix + 'label_atom_id']
-    return [(chain, int(author if residue in ('', '.', '?') else residue), atom)
+    return [(chain, int(residue if author in ('', '.', '?') else author), atom)
             for chain, residue, author, atom in zip(chains, residues, authors, atoms, strict=True)]
 
   ids = cif['_atom_site.id']

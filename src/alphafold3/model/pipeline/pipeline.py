@@ -285,6 +285,7 @@ class WholePdbPipeline:
       bond_leaving_atoms: dict[tuple[str, int], set[str]] | None = None,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
       entity_aliases: Mapping[str, str] | None = None,
+      bonds_are_topology: bool = False,
   ) -> feat_batch.Batch:
     """Computes features for a structure and associated MSAs/templates."""
     if random_seed is None:
@@ -294,26 +295,27 @@ class WholePdbPipeline:
     logging_name = f'{struct.name}, random_seed={random_seed}'
     logging.info('Processing %s', logging_name)
 
-    # Capture explicit polymer crosslinks before coordinate-based cleaning.
-    # FoldInput bonds are user constraints and may intentionally begin open;
-    # unrelated malformed bonds should still receive the standard cleanup.
-    polymer_polymer_bonds = inter_chain_bonds.get_bond_layout(
-        bond_threshold=np.inf,
-        struct=struct,
-        allowed_chain_types1=list(mmcif_names.POLYMER_CHAIN_TYPES),
-        allowed_chain_types2=list(mmcif_names.POLYMER_CHAIN_TYPES),
-        include_bond_types=(
-            mmcif_names.COVALENT_BOND,
-            mmcif_names.DISULFIDE_BRIDGE,
-        ),
-        allow_multiple_bonds_per_atom=True,
-        include_intra_chain_polymer=True,
-    )
-    if INNER_TERMINAL_ATOMS == 'leaving_all':
+    # Only annotated topology can add this projection. Ordinary JSON keeps
+    # the released model's bond policy; AF3 excludes every polymer-polymer bond.
+    polymer_polymer_bonds = None
+    if bonds_are_topology and INNER_TERMINAL_ATOMS:
+      polymer_polymer_bonds = inter_chain_bonds.get_bond_layout(
+          bond_threshold=np.inf,
+          struct=struct,
+          allowed_chain_types1=list(mmcif_names.POLYMER_CHAIN_TYPES),
+          allowed_chain_types2=list(mmcif_names.POLYMER_CHAIN_TYPES),
+          include_bond_types=(
+              mmcif_names.COVALENT_BOND,
+              mmcif_names.DISULFIDE_BRIDGE,
+          ),
+          allow_multiple_bonds_per_atom=True,
+          include_intra_chain_polymer=True,
+      )
+    if polymer_polymer_bonds is not None and INNER_TERMINAL_ATOMS == 'leaving_all':
       polymer_polymer_bonds = polymer_polymer_bonds[
           ~np.isin(polymer_polymer_bonds.res_name, list(features._STANDARD_RESIDUES)).any(axis=1)
       ]
-    else:
+    elif polymer_polymer_bonds is not None:
       polymer_polymer_bonds = _without_linear_polymer_backbone_bonds(
           struct, polymer_polymer_bonds,
           flatten_non_standard_residues=self._config.flatten_non_standard_residues,
@@ -330,7 +332,7 @@ class WholePdbPipeline:
         filter_leaving_atoms=self._config.drop_ligand_leaving_atoms,
         only_glycan_ligands_for_leaving_atoms=True,
         covalent_bonds_only=True,
-        remove_polymer_polymer_bonds=False,
+        remove_polymer_polymer_bonds=not (bonds_are_topology and INNER_TERMINAL_ATOMS),
         remove_bad_bonds=True,
         fix_standalone_glycans=self._config.fix_standalone_glycans,
     )
@@ -363,7 +365,7 @@ class WholePdbPipeline:
             drop_ligand_leaving_atoms=self._config.drop_ligand_leaving_atoms,
             fix_standalone_glycans=self._config.fix_standalone_glycans,
             ccd_leaving=ccd_leaving,
-            polymer_bond_source=struct,
+            polymer_bond_source=struct if bonds_are_topology else None,
             bond_leaving_atoms=bond_leaving_atoms,
             keep_modified_nucleotide_op3=(
                 self._config.keep_modified_nucleotide_op3),
@@ -381,7 +383,7 @@ class WholePdbPipeline:
             max_atoms_per_token=MAX_ATOMS_PER_TOKEN or self._config.max_atoms_per_token,
             flatten_non_standard_residues=self._config.flatten_non_standard_residues,
             logging_name=logging_name,
-            flatten_mse=True,
+            flatten_mse=bonds_are_topology,
         )
     )
     total_tokens = len(all_tokens.atom_name)
@@ -627,7 +629,7 @@ class WholePdbPipeline:
           if leaving:
             ccd_leaving.setdefault((str(chain.id), int(position)), set()).update(leaving)
     if INNER_TERMINAL_ATOMS:
-      ccd_leaving = dict(ccd_leaving or bond_leaving_atoms)
+      ccd_leaving = dict(ccd_leaving or {})
       polymer = ~np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))
       chains, res_ids, res_names = struct.chain_id[polymer], struct.res_id[polymer], struct.res_name[polymer]
       protein = struct.chain_type[polymer] == mmcif_names.PROTEIN_CHAIN
@@ -689,6 +691,7 @@ class WholePdbPipeline:
         query_sequence_by_chain_id={c.id: c._sequence for c in fold_input.protein_chains}
             if fold_input.residue_type_aliases else None,
         entity_aliases=features.equivalent_residue_aliases(fold_input.residue_type_aliases, ccd),
+        bonds_are_topology=fold_input.bonds_are_topology,
     )
     np_example = batch.as_data_dict()
     if fold_input.model_residue_numbering:

@@ -277,4 +277,7 @@ def test_external_template_policy_cannot_silently_drop_every_hit(tmp_path, monke
   prepared = model_features.prepare_input(inp, spec)
   batch, = featurise_input(prepared, ccd=decoded_ccd.get_ccd(user_ccd=inp.user_ccd), buckets=(64,),
                           **model_registry.featurise_kwargs(spec))
-  assert np.any(batch['template_atom_mask'])
+  # The upstream <=4-token skip also applies to supplied short hits.
+  assert not np.any(batch['template_atom_mask'])
+  with pytest.raises(ValueError, match='supplied templates have no encoded coordinates'):
+    model_features.check_template_features_supported(inp, batch)
