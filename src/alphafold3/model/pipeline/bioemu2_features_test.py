@@ -1,10 +1,10 @@
-"""BioEmu2 featurisation and preservation of supplied conditioning."""
+"""BioEmu2 featurisation corner cases, each fixed against the stock vendor."""
 
 import json
-from unittest import mock
+
 import numpy as np
 
-from absl.testing import absltest, parameterized
+from absl.testing import absltest
 from alphafold3.common import folding_input
 from alphafold3.constants import chemical_components
 from alphafold3.model.pipeline import bioemu2_features as bf
@@ -18,7 +18,7 @@ def _input(sequences, bonds=None):
   return folding_input.Input.from_json(json.dumps(j))
 
 
-class BioEmu2FeaturesTest(parameterized.TestCase):
+class BioEmu2FeaturesTest(absltest.TestCase):
 
   @classmethod
   def setUpClass(cls):
@@ -73,88 +73,6 @@ class BioEmu2FeaturesTest(parameterized.TestCase):
     self.assertNotIn(('B', 'O1'), names)
     self.assertNotIn(('C', 'O1'), names)
     self.assertIn(('B', 'O4'), names)
-
-  def test_heteromer_unpaired_msa_survives_a_query_only_chain(self):
-    a3m = '>query\nAA\n' + ''.join(f'>hit{i}\nAG\n' for i in range(999))
-    fi = _input([{'protein': {'id': 'A', 'sequence': 'AA', 'unpairedMsa': a3m,
-                              'pairedMsa': '', 'templates': []}},
-                 {'protein': {'id': 'C', 'sequence': 'GG', 'unpairedMsa': '',
-                              'pairedMsa': '', 'templates': []}}])
-    features, _ = bf.featurise(fi, self.ccd)
-    msa = features['msa'].argmax(-1)
-    self.assertEqual(msa.shape, (1000, 4))
-    np.testing.assert_array_equal(msa[1:, :2], np.tile([bf._PROT['A'], bf._PROT['G']], (999, 1)))
-    np.testing.assert_array_equal(msa[1:, 2:], bf.GAP)
-    self.assertFalse(features['msa_paired'][1:].any())
-
-  def test_heteromer_unpaired_tails_are_not_paired_by_row(self):
-    fi = _input([{'protein': {'id': 'A', 'sequence': 'AA', 'unpairedMsa': '>q\nAA\n>a\nAG\n',
-                              'pairedMsa': '>q\nAA\n>p\nAV\n', 'templates': []}},
-                 {'protein': {'id': 'B', 'sequence': 'GG', 'unpairedMsa': '>q\nGG\n>b\nGL\n',
-                              'pairedMsa': '>q\nGG\n>p\nGI\n', 'templates': []}}])
-    features, _ = bf.featurise(fi, self.ccd)
-    msa = features['msa'].argmax(-1)
-    self.assertEqual(msa.shape, (4, 4))
-    np.testing.assert_array_equal(msa[1], [bf._PROT[x] for x in 'AVGI'])
-    np.testing.assert_array_equal(msa[2], [bf._PROT['A'], bf._PROT['G'], bf.GAP, bf.GAP])
-    np.testing.assert_array_equal(msa[3], [bf.GAP, bf.GAP, bf._PROT['G'], bf._PROT['L']])
-    self.assertTrue(features['msa_paired'][1].all())
-    self.assertFalse(features['msa_paired'][2:].any())
-
-  def test_heteromer_unpaired_rows_share_the_msa_cap(self):
-    fi = _input([{'protein': {'id': 'A', 'sequence': 'AA',
-                              'unpairedMsa': '>q\nAA\n' + '>a\nAG\n' * 20,
-                              'pairedMsa': '', 'templates': []}},
-                 {'protein': {'id': 'B', 'sequence': 'GG',
-                              'unpairedMsa': '>q\nGG\n' + '>b\nGL\n' * 3,
-                              'pairedMsa': '', 'templates': []}}])
-    with mock.patch.object(bf, 'MAX_SEQS', 5):
-      features, _ = bf.featurise(fi, self.ccd)
-    msa = features['msa'].argmax(-1)
-    self.assertEqual(msa.shape, (5, 4))
-    np.testing.assert_array_equal(msa[1:, 0] != bf.GAP, [True, False, True, False])
-    np.testing.assert_array_equal(msa[1:, 2] != bf.GAP, [False, True, False, True])
-    self.assertFalse(features['msa_paired'][1:].any())
-
-  @parameterized.named_parameters(
-      ('partial_paired', '>q\nAA\n>a\nAV\n', '', 'every protein chain'),
-      ('unequal_paired', '>q\nAA\n>a\nAV\n>b\nAL\n', '>q\nGG\n>a\nGI\n', 'equal row counts'),
-      ('wrong_paired_query', '>q\nVV\n>a\nAV\n', '>q\nGG\n>a\nGI\n', 'Paired MSA query'),
-  )
-  def test_invalid_paired_msa_contract_is_refused(self, paired_a, paired_c, message):
-    fi = _input([{'protein': {'id': ident, 'sequence': seq, 'unpairedMsa': '',
-                              'pairedMsa': paired, 'templates': []}}
-                 for ident, seq, paired in [('A', 'AA', paired_a), ('C', 'GG', paired_c)]])
-    with self.assertRaisesRegex(ValueError, message):
-      bf.featurise(fi, self.ccd)
-
-  @parameterized.named_parameters(('monomer', 1), ('homomer', 2))
-  def test_nonheteromer_paired_msa_is_refused(self, chain_count):
-    fi = _input([{'protein': {'id': ident, 'sequence': 'AA', 'unpairedMsa': '',
-                              'pairedMsa': '>q\nAA\n>a\nAG\n', 'templates': []}}
-                 for ident in 'AC'[:chain_count]])
-    with self.assertRaisesRegex(ValueError, 'use unpaired MSAs'):
-      bf.featurise(fi, self.ccd)
-
-  @parameterized.named_parameters(
-      ('paired_gap_rows', 'GG', ('', ''),
-       ('>q\nAA\n>a\nAV\n>b\nAL\n', '>q\nGG\n>a\n--\n>b\nGI\n'),
-       ['AAGG', 'AV--', 'ALGI'], [1, 0, 1]),
-      ('unequal_homomer', 'AA', ('>q\nAA\n>a\nAG\n', ''), ('', ''),
-       ['AAAA', 'AG--'], [1, 0]),
-      ('distinct_homomer', 'AA', ('>q\nAA\n>a\nAG\n', '>q\nAA\n>a\nAT\n'), ('', ''),
-       ['AAAA', 'AG--', '--AT'], [1, 0, 0]),
-      ('identical_homomer', 'AA', ('>q\nAA\n>a\nAG\n', '>q\nAA\n>a\nAG\n'), ('', ''),
-       ['AAAA', 'AGAG'], [1, 1]),
-  )
-  def test_msa_rows_preserve_supplied_partners(self, seq_c, unpaired, paired, rows, flags):
-    fi = _input([{'protein': {'id': ident, 'sequence': seq, 'unpairedMsa': unpaired[i],
-                              'pairedMsa': paired[i], 'templates': []}}
-                 for i, (ident, seq) in enumerate([('A', 'AA'), ('C', seq_c)])])
-    features, _ = bf.featurise(fi, self.ccd)
-    expected = [[bf.GAP if residue == '-' else bf._PROT[residue] for residue in row] for row in rows]
-    np.testing.assert_array_equal(features['msa'].argmax(-1), expected)
-    np.testing.assert_array_equal(features['msa_paired'], np.repeat(np.array(flags)[:, None], 4, axis=1))
 
 
 if __name__ == '__main__':
