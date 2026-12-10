@@ -630,10 +630,79 @@ def _alias_reference_ccd(
     return reference
 
 
+def _preserve_authored_stereo(block: CIFBlock, source: CIFBlock, component: str) -> None:
+    """Retain literal stereo only for a complete, unchanged named reference."""
+    categories = ("chem_comp_atom", "chem_comp_bond")
+    if not any(category in source and "pdbx_stereo_config" in source[category]
+               for category in categories):
+        return
+
+    def rows(table, category):
+        if table is None:
+            return {}
+        atom = category == "chem_comp_atom"
+        identities = ("atom_id",) if atom else ("atom_id_1", "atom_id_2")
+        fields = (("type_symbol", "charge", "pdbx_aromatic_flag", "pdbx_leaving_atom_flag",
+                   "pdbx_model_Cartn_x_ideal", "pdbx_model_Cartn_y_ideal", "pdbx_model_Cartn_z_ideal")
+                  if atom else ("value_order", "pdbx_aromatic_flag"))
+        if any(field not in table for field in ("comp_id", *identities, *fields)):
+            return None
+        columns = {key: column.as_array(str) for key, column in table.items()}
+        result = {}
+        for index, code in enumerate(columns["comp_id"]):
+            if code != component:
+                continue
+            key = tuple(sorted(columns[field][index] for field in identities))
+            if key in result:
+                raise ValueError(f"Duplicate {category} identity for {component}:{key}")
+            values = [columns[field][index] for field in fields]
+            if any(value in ("", "?", ".") for value in (*key, *values)):
+                return None
+            if atom:
+                try:
+                    values[1] = int(values[1])
+                    values[4:] = [float(value) for value in values[4:]]
+                except ValueError:
+                    return None
+                if not np.isfinite(values[4:]).all():
+                    return None
+            result[key] = (tuple(values), index)
+        return result
+
+    pending = []
+    atom_count = 0
+    for category in categories:
+        original, generated = source.get(category), block.get(category)
+        before, after = rows(original, category), rows(generated, category)
+        if before is None or after is None or before.keys() != after.keys():
+            return
+        if category == "chem_comp_atom" and not before:
+            return
+        if category == "chem_comp_atom":
+            atom_count = len(before)
+        elif atom_count > 1 and not before:
+            return
+        if any(before[key][0] != after[key][0] for key in before):
+            return
+        if original is not None and "pdbx_stereo_config" in original:
+            values = original["pdbx_stereo_config"].as_array(str)
+            # Generated blocks contain just this component; do not fill other rows.
+            if generated is None or len(after) != generated.row_count:
+                return
+            labels = [values[before[key][1]] for key in after]
+            if "pdbx_stereo_config" in generated and list(
+                    generated["pdbx_stereo_config"].as_array(str)) != labels:
+                return
+            pending.append((generated, labels))
+    for table, labels in pending:
+        table["pdbx_stereo_config"] = labels
+
+
 def _build_user_ccd_string(
     atom_array: AtomArray, alias_parents: Mapping[str, str] | None = None,
     source_chem_comp: CIFCategory | None = None,
     *, authored_charges: Mapping[tuple[str, int, str, str], int | None] | None = None,
+    source_ccd: CIFBlock | None = None,
 ) -> str | None:
     """Build explicit CCD entries for nonstandard residues and model aliases.
 
@@ -664,11 +733,15 @@ def _build_user_ccd_string(
             references.setdefault(name, name)
     external_bonds: dict[tuple[str, int, str], int] = {}
     reacted_aliases: set[str] = set()
-    if references and atom_array.bonds is not None:
+    stereo_excluded = set(references)
+    if (references or source_ccd is not None) and atom_array.bonds is not None:
         positions = get_all_residue_positions(atom_array)
         for left, right, order in atom_array.bonds.as_array():
             if positions[left] == positions[right]:
                 continue
+            # External bonds change a component's chemical context, including
+            # coordination. Never attach an isolated reference's declarations.
+            stereo_excluded.update(map(str, atom_array.res_name[[left, right]]))
             if order != struc.BondType.COORDINATION:
                 reacted_aliases.update(map(str, atom_array.res_name[[left, right]]))
             if order not in (1, 2, 3):
@@ -788,6 +861,8 @@ def _build_user_ccd_string(
                                 f"Cannot preserve authored CCD stereochemistry for {parent}:{key[1:]} "
                                 "in the generated reference; supply a complete representable CCD definition"
                             )
+        if source_ccd is not None and name not in stereo_excluded:
+            _preserve_authored_stereo(block, source_ccd, name)
         if "chem_comp_bond" not in block:
             continue
         bonds = block["chem_comp_bond"]
@@ -1127,7 +1202,8 @@ def annotated_cif_to_input(
         if code != original
     }
     user_ccd = _build_user_ccd_string(
-        atoms, parents, block.get("chem_comp"), authored_charges=authored_charges)
+        atoms, parents, block.get("chem_comp"), authored_charges=authored_charges,
+        source_ccd=block)
     if of3_polymer_policy:
         _validate_openbind_polymer_atoms(atoms, user_ccd)
     atoms.set_annotation("occupancy", np.ones(len(atoms)))

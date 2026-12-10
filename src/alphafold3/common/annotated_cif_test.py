@@ -24,6 +24,51 @@ from alphafold3.model.components import utils
 from alphafold3.model.pipeline import model_features
 
 
+@pytest.mark.parametrize('code', ['BTN', 'FUM'])
+@pytest.mark.parametrize('case', ['literal', 'absent', 'unknown', 'duplicate_atom',
+                                  'duplicate_bond', 'conflict'])
+def test_authored_stereo_survives_full_adapter_and_prepared_cif(tmp_path, code, case):
+  from alphafold3.common.stereo_boundary_test import _custom
+
+  path, _ = _custom(tmp_path, code=code, declare=case != 'absent', contradict=case == 'conflict')
+  cif = CIFFile.read(path)
+  if case == 'unknown':
+    for category in ('chem_comp_atom', 'chem_comp_bond'):
+      table = cif.block[category]
+      labels = table['pdbx_stereo_config'].as_array(str)
+      indices = np.flatnonzero(labels == 'N')[:2]
+      assert len(indices) == 2
+      labels[indices] = ['?', '.']
+      table['pdbx_stereo_config'] = labels
+  if case.startswith('duplicate_'):
+    category = 'chem_comp_' + case.removeprefix('duplicate_')
+    cif.block[category] = CIFCategory({
+        key: np.append(column.as_array(str), column.as_array(str)[0])
+        for key, column in cif.block[category].items()})
+  cif.write(path)
+  original = path.read_bytes()
+  prepared = tmp_path / 'prepared.cif'
+  if case in ('duplicate_atom', 'duplicate_bond', 'conflict'):
+    message = 'Duplicate' if case.startswith('duplicate_') else 'declared stereochemistry conflicts'
+    with pytest.raises(ValueError, match=message):
+      annotated_cif_to_input(path, rng_seeds=(1,), prepared_path=prepared)
+    assert not prepared.exists()
+  else:
+    result = annotated_cif_to_input(path, rng_seeds=(1,), prepared_path=prepared)
+    outputs = (CIFFile.deserialize(result.user_ccd)['ZSTQ'], CIFFile.read(prepared).block)
+    for category in ('chem_comp_atom', 'chem_comp_bond'):
+      def rows(block):
+        table = block[category]
+        fields = ('atom_id',) if category == 'chem_comp_atom' else ('atom_id_1', 'atom_id_2')
+        return {tuple(sorted(table[field].as_array(str)[i] for field in fields)):
+                {key: str(column.as_array(str)[i]) for key, column in table.items()}
+                for i in range(table.row_count)}
+      for output in outputs:
+        assert rows(output) == rows(cif.block)
+        assert ('pdbx_stereo_config' in output[category]) == (case != 'absent')
+  assert path.read_bytes() == original
+
+
 @pytest.mark.parametrize('cutoff', [None, '2020-01-01', '2020-01-02', '2020-01-03'])
 def test_supplied_template_release_cutoff(tmp_path, monkeypatch, cutoff):
   for code, filename, extra in [
