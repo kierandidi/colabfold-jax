@@ -2156,6 +2156,64 @@ def _hf3_chain_order(fold_input):
   return dataclasses.replace(fold_input, chains=grouped(protein + rna) + dna + rest)
 
 
+_AF3_PIPELINE_MAX_SEQUENCES = 50000    # AF3's data/pipeline.py: its UniProt search's max_sequences
+
+
+def _pair_raw_hits_by_species(fold_input):
+  """An AlphaFold 3 pipeline job's raw pairedMsa hits, paired by species and written back row-aligned.
+
+  AF3's pipeline writes each protein chain's UniProt hits as its pairedMsa, still to be paired by species
+  (msa_pairing.create_paired_features); the models that read a pairedMsa BY ROW (Boltz-2, IntelliFold-2, RF3,
+  Chai-1) laid row k of each chain side by side, so different organisms shared a row. When some row names two
+  different species across chains, and the chains' depths differ or reach the pipeline's 50,000 cap, the rows are
+  paired here exactly as AF3 pairs them (600 hits a species, 8,192 rows) and each chain's pairedMsa becomes that
+  block -- an all-gap row where a chain has no hit for the species -- with its unused hits appended to its unpaired
+  rows. A row-aligned block (ColabFold's, whose rows name no UniProt species, or equal depths below the cap) stays
+  as given. colabfold-cpp fc7437d (rowAlignBySpecies).
+  """
+  import dataclasses
+  from alphafold3.common import folding_input as fi
+  from alphafold3.data import msa_features, parsers
+  from alphafold3.model import msa_pairing
+  chains = [c for c in fold_input.chains if isinstance(c, fi.ProteinChain) and c.paired_msa]
+  if len(chains) < 2:
+    return fold_input
+  parsed = []
+  for c in chains:
+    seqs, descs = parsers.parse_fasta(c.paired_msa)
+    parsed.append((seqs, descs, np.array(msa_features.extract_species_ids(descs), dtype=object)))
+  species_at, mixed = {}, False
+  for _, _, species in parsed:
+    for r in range(1, len(species)):
+      if species[r] and species_at.setdefault(r, species[r]) != species[r]:
+        mixed = True
+  depths = {len(seqs) for seqs, _, _ in parsed if len(seqs) > 1}
+  if not mixed or not depths or (len(depths) == 1 and min(depths) < _AF3_PIPELINE_MAX_SEQUENCES):
+    return fold_input
+  # the row indices AF3's pairing picks, through its own function: msa_all_seq carries each row's index (+ an offset
+  # that keeps it clear of the gap index a missing hit is padded with)
+  offset = 1000
+  feats = [{'chain_id': str(c.id), 'msa_species_identifiers_all_seq': species,
+            'msa_all_seq': (np.arange(len(seqs), dtype=np.int32) + offset)[:, None],
+            'deletion_matrix_all_seq': np.zeros((len(seqs), 1), np.float32)}
+           for c, (seqs, _, species) in zip(chains, parsed)]
+  paired = msa_pairing.create_paired_features(
+      feats, max_paired_sequences=8192, nonempty_chain_ids={str(c.id) for c in chains}, max_hits_per_species=600)
+  picked = [np.where(p['msa_all_seq'][:, 0] >= offset, p['msa_all_seq'][:, 0] - offset, -1) for p in paired]
+  print(f'pairedMsa: raw hits not row-aligned; {len(picked[0]) - 1} rows paired by species')
+  new = {}
+  for c, (seqs, descs, _), rows in zip(chains, parsed, picked):
+    width = len(seqs[0])
+    block = ''.join(f'>-\n{"-" * width}\n' if r < 0 else f'>{descs[r]}\n{seqs[r]}\n' for r in rows)
+    used = set(int(r) for r in rows)
+    unpaired = c.unpaired_msa or f'>{descs[0]}\n{seqs[0]}\n'
+    left = ''.join(f'>{descs[r]}\n{seqs[r]}\n' for r in range(1, len(seqs)) if r not in used)
+    new[c.id] = fi.ProteinChain(id=c.id, sequence=getattr(c, '_sequence', c.sequence), ptms=c.ptms,
+                                description=c.description, templates=c.templates, paired_msa=block,
+                                unpaired_msa=unpaired.rstrip('\n') + '\n' + left if left else unpaired)
+  return dataclasses.replace(fold_input, chains=tuple(new.get(c.id, c) for c in fold_input.chains))
+
+
 def prepare_input(fold_input, spec):
   """The input-side conventions, applied before featurisation: a copy of `fold_input` as the model's featuriser sees it.
 
@@ -2205,6 +2263,8 @@ def prepare_input(fold_input, spec):
     # how this model reads its templates (altloc, modified residues, alignment, prefilter): template_policy
     from alphafold3.model.pipeline import template_policy
     fold_input = template_policy.apply(fold_input, knobs['templates'])
+  if knobs.get('species_pair_raw_hits'):
+    fold_input = _pair_raw_hits_by_species(fold_input)
   cap = knobs.get('of3_main_msa')
   if not (knobs.get('dedupe_unpaired_msa') or cap or knobs.get('pair_as_unpair')):
     return fold_input

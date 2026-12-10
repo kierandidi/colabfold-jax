@@ -1042,6 +1042,11 @@ for _m in ('boltz2', 'openfold3', 'openbind0'):
   _FEATURISE.setdefault(_m, {})['normal_shift_conformers'] = True
 _FEATURISE.setdefault('intellifold2', {})['intellifold2_conformers'] = True
 
+# an AlphaFold 3 pipeline job's raw pairedMsa hits are paired by species before the models that read a pairedMsa by row
+# see them (model_features._pair_raw_hits_by_species; colabfold-cpp fc7437d)
+for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
+  _FEATURISE.setdefault(_m, {})['species_pair_raw_hits'] = True
+
 
 # TERMINAL ATOMS. of3 removes them explicitly and says why:
 # `remove_std_residue_terminal_atoms` -- "Models like AF3 and AF2 expect all
