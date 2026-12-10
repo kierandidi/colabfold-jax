@@ -538,7 +538,7 @@ class Evoformer(hk.Module):
     mask = token_features.mask
     pair_mask = (mask[:, None] * mask[None, :]).astype(dtype)
     assert pair_mask.shape == (num_residues, num_residues)
-    return pair_activations, pair_mask  # pytype: disable=bad-return-type  # jax-ndarray
+    return pair_activations, pair_mask
 
   @hk.transparent
   def _embed_bonds(

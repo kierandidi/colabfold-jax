@@ -21,6 +21,8 @@ dependencies = [
     "ml_collections",
     "etils[epath]",
     "numpy",
+    # Read by alphafold3.constants (the CCD is MessagePack since upstream 0419a9e), so it is a base dependency.
+    "msgpack",
     "tqdm",
     "zstandard",
 ]
@@ -42,7 +44,11 @@ runtime = [
     "absl-py>=2.3.1",
     "dm-haiku==0.0.17",
     "jax==0.10.2",
-    "rdkit==2025.9.4",
+    # Upstream pins jax-mps 0.10.11 for its fix to MSA corruption on the Apple GPU (f985cf6).
+    "jax-mps==0.10.11; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    # Upstream's pin (6714ae4). Reference conformers are ETKDG embeddings, so the oracle venvs
+    # must carry the same version (dev/oracles/af3_native_parity.py check_env).
+    "rdkit==2026.3.3",
     "tokamax==0.0.12",
 ]
 
@@ -91,4 +97,5 @@ manylinux-aarch64-image = "manylinux_2_28"
 build_data = "alphafold3.build_data:build_data"
 
 [tool.pytest.ini_options]
-addopts = "--import-mode=importlib"
+pythonpath = ["."]
+addopts = ["--import-mode=importlib"]

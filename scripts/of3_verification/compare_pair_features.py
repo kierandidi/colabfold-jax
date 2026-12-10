@@ -24,7 +24,7 @@ import numpy as np
 import torch
 from alphafold3.constants import mmcif_names
 from alphafold3.constants import residue_names
-from alphafold3.data import msa_features
+from alphafold3.cpp import msa_features
 from alphafold3.model import of3_weight_converter as conv
 
 CKPT = sys.argv[1] if len(sys.argv) > 1 else _paths.checkpoint()

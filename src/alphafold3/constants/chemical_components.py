@@ -31,18 +31,18 @@ import weakref
 import zlib
 
 from alphafold3.common import resources
-from alphafold3.common import safe_pickle
+from alphafold3.common import thread_safe
 from alphafold3.cpp import cif_dict
+import msgpack
 
-
-_CCD_PICKLE_FILE = resources.filename(
-    resources.ROOT / 'constants/converters/ccd.pickle'
+_CCD_MSGPACK_FILE = resources.filename(
+    resources.ROOT / 'constants/converters/ccd.msgpack'
 )
 
 
-# An index beside the pickle, `<pickle>.index`: each component stored as zlib-compressed marshal, then the marshalled
-# offsets and their position in the last 8 bytes, read on first use. A fold touches a few dozen of the ~50k components,
-# which the whole pickle takes seconds and gigabytes to load.
+# An index beside the CCD MessagePack file, `<ccd.msgpack>.index`: each component stored as zlib-compressed marshal,
+# then the marshalled offsets and their position in the last 8 bytes, read on first use. A fold touches a few dozen of
+# the ~50k components, which the whole file takes seconds and gigabytes to load.
 _INDEX_VERSION = (2, sys.version_info[:2])
 
 
@@ -64,7 +64,7 @@ def write_atomic(path: os.PathLike[str], write) -> None:
   """Publishes a complete file, with private staging for each thread/process.
 
   mkstemp creates its file 0600; the published file gets the mode an ordinary
-  open() would have given it (0666 less the umask), or a CCD pickle or index
+  open() would have given it (0666 less the umask), or a CCD file or index
   written by one user of a shared install is unreadable to every other.
   """
   fd, tmp = tempfile.mkstemp(
@@ -81,8 +81,8 @@ def write_atomic(path: os.PathLike[str], write) -> None:
 
 
 def write_ccd_index(ccd: Mapping[str, Mapping[str, Sequence[str]]],
-                    pickle_path: os.PathLike[str]) -> None:
-  """Writes the index next to `pickle_path` for `ccd`, as that pickle holds it."""
+                    ccd_path: os.PathLike[str]) -> None:
+  """Writes the index next to `ccd_path` for `ccd`, as that file holds it."""
 
   def write(f):
     offsets, offset = {}, 0
@@ -94,11 +94,11 @@ def write_ccd_index(ccd: Mapping[str, Mapping[str, Sequence[str]]],
     f.write(marshal.dumps((_INDEX_VERSION, offsets)))
     f.write(offset.to_bytes(8, 'little'))
 
-  write_atomic(f'{pickle_path}.index', write)
+  write_atomic(f'{ccd_path}.index', write)
 
 
 class _IndexedCcd(Mapping[str, Mapping[str, Sequence[str]]]):
-  """The CCD pickle's contents, each component read from the index when asked for."""
+  """The CCD file's contents, each component read from the index when asked for."""
 
   def __init__(self, offsets, index_file):
     self._offsets = offsets
@@ -127,7 +127,7 @@ class _IndexedCcd(Mapping[str, Mapping[str, Sequence[str]]]):
 
 
 def _read_index(path):
-  """The index for the pickle at `path`, or None when it is absent, stale or foreign."""
+  """The index for the CCD file at `path`, or None when it is absent, stale or foreign."""
   index = f'{path}.index'
   try:
     with open(index, 'rb') as f:
@@ -147,21 +147,35 @@ def _read_index(path):
     return None
 
 
+_load_lock = thread_safe.PicklableLock()
+
+
 @functools.cache
-def _load_ccd_pickle_cached(
+def _load_ccd_cached_unlocked(
     path: os.PathLike[str],
 ) -> Mapping[str, Mapping[str, Sequence[str]]]:
-  """Loads the CCD once: from its index when there is one, else the whole pickle."""
+  """Loads the CCD once: from its index when there is one, else the whole file."""
   indexed = _read_index(path)
   if indexed is not None:
     return indexed
   with open(path, 'rb') as f:
-    ccd = safe_pickle.load(f)
+    ccd = msgpack.unpack(f)
   try:  # an index from an older layout, or none: build it once for the next process
     write_ccd_index(ccd, path)
   except OSError:
     pass
   return ccd
+
+
+def _load_ccd_msgpack_cached(
+    path: os.PathLike[str] = _CCD_MSGPACK_FILE,
+) -> Mapping[str, Mapping[str, Sequence[str]]]:
+  """The cached CCD at `path`, loaded by one thread (upstream's cache_once, per path)."""
+  with _load_lock:
+    return _load_ccd_cached_unlocked(path)
+
+
+_load_ccd_msgpack_cached.cache_clear = _load_ccd_cached_unlocked.cache_clear
 
 
 class Ccd(Mapping[str, Mapping[str, Sequence[str]]]):
@@ -173,25 +187,25 @@ class Ccd(Mapping[str, Mapping[str, Sequence[str]]]):
   Wraps the dict to prevent accidental mutation.
   """
 
-  __slots__ = ('_dict', '_ccd_pickle_path')
+  __slots__ = ('_dict', '_ccd_msgpack_path')
 
   def __init__(
       self,
-      ccd_pickle_path: os.PathLike[str] | None = None,
+      ccd_msgpack_path: os.PathLike[str] | None = None,
       user_ccd: str | None = None,
   ):
     """Initialises the chemical components dictionary.
 
     Args:
-      ccd_pickle_path: Path to the CCD pickle file. If None, uses the default
-        CCD pickle file included in the source code.
+      ccd_msgpack_path: Path to the CCD MessagePack file. If None, uses the
+        default CCD MessagePack file included in the source code.
       user_ccd: A string containing the user-provided CCD. This has to conform
         to the same format as the CCD, see https://www.wwpdb.org/data/ccd. If
         provided, takes precedence over the CCD for the the same key. This can
         be used to override specific entries in the CCD if desired.
     """
-    self._ccd_pickle_path = ccd_pickle_path or _CCD_PICKLE_FILE
-    self._dict = _load_ccd_pickle_cached(self._ccd_pickle_path)
+    self._ccd_msgpack_path = ccd_msgpack_path or _CCD_MSGPACK_FILE
+    self._dict = _load_ccd_msgpack_cached(self._ccd_msgpack_path)
 
     if user_ccd is not None:
       if not user_ccd:
@@ -301,7 +315,7 @@ def mmcif_to_info(mmcif: Mapping[str, Sequence[str]]) -> ComponentInfo:
   )
 
 
-@functools.lru_cache(maxsize=128)
+@thread_safe.thread_local_lru_cache(maxsize=128)
 def component_name_to_info(ccd: Ccd, res_name: str) -> ComponentInfo | None:
   component = ccd.get(res_name)
   if component is None:

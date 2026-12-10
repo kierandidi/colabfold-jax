@@ -24,13 +24,12 @@ import os
 import pathlib
 import site
 
-import pickle
+import msgpack
 
 import alphafold3.constants.converters
 from alphafold3.constants import chemical_components
-from alphafold3.constants.converters import ccd_pickle_gen
+from alphafold3.constants.converters import ccd_msgpack_gen
 from alphafold3.constants.converters import chemical_component_sets_gen
-from alphafold3.common import safe_pickle
 
 
 def build_data():
@@ -52,16 +51,16 @@ def build_data():
       )
 
   out_root = resources.files(alphafold3.constants.converters)
-  ccd_pickle_path = out_root.joinpath('ccd.pickle')
-  chemical_component_sets_pickle_path = out_root.joinpath(
-      'chemical_component_sets.pickle'
+  ccd_msgpack_path = out_root.joinpath('ccd.msgpack')
+  chemical_component_sets_msgpack_path = out_root.joinpath(
+      'chemical_component_sets.msgpack'
   )
   ccd_codes_path = out_root.joinpath('ccd_codes.txt')
 
   # REFUSE A PARTIAL DICTIONARY. cif_path is resolved through
   # LIBCIFPP_DATA_DIR, so it is whatever the caller pointed at -- and pointing
   # it at a handful of components (as `constants.ccd_fetch` writes for one
-  # input) would write a matching ccd.pickle, after which every component
+  # input) would write a matching ccd.msgpack, after which every component
   # outside that set fails far from the cause. The count is the test because
   # the path cannot be: a full dictionary may live anywhere.
   n_components = sum(
@@ -72,17 +71,19 @@ def build_data():
         f'{cif_path} holds only {n_components} components -- this is the '
         'MINIMAL dictionary bundled for importing, not the CCD. Point '
         'LIBCIFPP_DATA_DIR at a full components.cif (wwPDB, ~518 MB), or use '
-        'alphafold3.constants.ccd_fetch to build pickles for the components an '
+        'alphafold3.constants.ccd_fetch to build a CCD for the components an '
         'input actually names.')
-  ccd_pickle_gen.main(['', str(cif_path), str(ccd_pickle_path)])
+  ccd_msgpack_gen.main(['', str(cif_path), str(ccd_msgpack_path)])
 
-  print(f'Loading {ccd_pickle_path}', flush=True)
-  with open(str(ccd_pickle_path), 'rb') as f:
-    ccd = safe_pickle.load(f)
+  # Loaded once here for both products below, where chemical_component_sets_gen.main would load it again.
+  print(f'Loading {ccd_msgpack_path}', flush=True)
+  with open(str(ccd_msgpack_path), 'rb') as f:
+    ccd = msgpack.unpack(f)
 
   result = chemical_component_sets_gen.find_ions_and_glycans_in_ccd(ccd)
-  chemical_components.write_atomic(str(chemical_component_sets_pickle_path), lambda f: pickle.dump(result, f))
-  print(f'Written {chemical_component_sets_pickle_path}', flush=True)
+  chemical_components.write_atomic(
+      str(chemical_component_sets_msgpack_path), lambda f: msgpack.pack(result, f))
+  print(f'Written {chemical_component_sets_msgpack_path}', flush=True)
 
   codes = sorted(ccd.keys())
   chemical_components.write_atomic(str(ccd_codes_path), lambda f: f.write('\n'.join(codes).encode()))
