@@ -33,6 +33,7 @@ from alphafold3.model import model_registry
 from atomworks.constants import METAL_ELEMENTS, STANDARD_AA, STANDARD_DNA, STANDARD_RNA
 from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file
+from atomworks.io._pipeline import _retype_metal_bonds_to_coordination
 from atomworks.io.tools.rdkit import atom_array_to_rdkit
 from atomworks.io.transforms.atom_array import add_pn_unit_id_annotation
 from atomworks.io.transforms.atomize import compute_standard_atomize_mask
@@ -720,10 +721,14 @@ def _build_user_ccd_string(
             residue = user_ccd_arrays[alias]
             authored = registry.get(parent)
             if (authored is not None and alias not in reacted_aliases
-                    and np.isfinite(authored.coord).all() and graph(residue) == graph(authored)):
+                    and np.isfinite(authored.coord).all()
+                    and (graph(residue) == graph(authored)
+                         or graph(residue) == graph(_retype_metal_bonds_to_coordination(authored.copy())))):
                 # An unchanged alias retains the authored reference, independent
                 # of unconditioned atom-site geometry. Check every alias instance
                 # for reaction bonds before taking this shortcut.
+                # Parsing retypes metal bonds; retain the authored reference's
+                # valence/aromaticity rather than rebuilding it from dative edges.
                 reference = CIFFile.deserialize(atom_array_to_file(
                     residue, config=dataclasses.replace(config, ccd_entries={alias: authored}),
                 )).block

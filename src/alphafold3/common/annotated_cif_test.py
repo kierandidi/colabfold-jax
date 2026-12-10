@@ -681,3 +681,95 @@ def test_rf3_json_mode_disulfide_is_unchanged(tmp_path):
   annotated_cif.write_fold_input_cif(inp, path)
   result = annotated_cif_to_input(path, model='rosettafold3')
   assert result.to_json() == inp.to_json()
+
+
+@pytest.mark.parametrize('code,change', [
+    (code, change) for code in ('HEM', 'HEA', 'CLA')
+    for change in ('none', 'charge', 'element', 'bond_order', 'aromatic', 'topology',
+                   'missing_atom', 'donor', 'custom_reference', 'linked_second', 'encoded_stereo')
+    if change != 'encoded_stereo' or code != 'HEM'
+])
+def test_coordination_alias_reference_authority(monkeypatch, code, change):
+  from atomworks.enums import ChainType
+  from atomworks.io._pipeline import _retype_metal_bonds_to_coordination
+  from atomworks.io.utils.atom_array_plus import as_atom_array
+  from atomworks.io.utils.ccd import build_ccd_entries_from_cif_block
+  entry = annotated_cif.chemical_components.Ccd()[code]
+  block = CIFFile.deserialize(annotated_cif.cif_dict.CifDict(entry).to_string()).block
+  template = build_ccd_entries_from_cif_block(block, on_mismatch='ignore')[code]
+  observed = template[~np.isin(template.element, ('H', 'D', 'T'))].copy()
+  observed.res_name[:] = 'ZAL'
+  observed.chain_id[:] = 'A'
+  observed.set_annotation('chain_type', np.full(len(observed), int(ChainType.NON_POLYMER)))
+  _retype_metal_bonds_to_coordination(observed)
+  metal = int(np.flatnonzero(np.isin(observed.element, ('FE', 'MG')))[0])
+  nitrogen = int(np.flatnonzero(observed.atom_name == 'NA')[0])
+  if change == 'charge':
+    observed.charge[nitrogen] += 1
+  elif change == 'element':
+    observed.element[nitrogen] = 'O'
+  elif change in ('bond_order', 'topology'):
+    left, right, _ = next(b for b in observed.bonds.as_array()
+                         if metal not in b[:2] and b[2] == struc.BondType.SINGLE)
+    if change == 'topology':
+      observed.bonds.remove_bond(int(left), int(right))
+    else:
+      observed.bonds.add_bond(int(left), int(right), struc.BondType.DOUBLE)
+  elif change == 'aromatic':
+    left, right, _ = next(b for b in observed.bonds.as_array()
+                         if b[2] in (struc.BondType.AROMATIC_SINGLE, struc.BondType.AROMATIC_DOUBLE))
+    observed.bonds.add_bond(int(left), int(right), struc.BondType.SINGLE)
+  elif change == 'missing_atom':
+    missing = int(np.flatnonzero(observed.element == 'O')[0])
+    observed = observed[np.arange(len(observed)) != missing]
+  elif change == 'donor':
+    carbon = int(np.flatnonzero(observed.atom_name == 'CHA')[0])
+    observed.bonds.remove_bond(nitrogen, metal)
+    observed.bonds.add_bond(carbon, metal, struc.BondType.COORDINATION)
+  elif change == 'custom_reference':
+    template.charge[template.atom_name == 'NA'] += 1
+  copies = [observed.copy(), observed.copy()]
+  for number, atoms in enumerate(copies, 1):
+    atoms.res_id[:] = number
+  if change == 'linked_second':
+    spectator = observed[:1].copy()
+    spectator.res_name[:] = 'ZEXT'
+    spectator.res_id[:] = 3
+    copies.append(spectator)
+  atoms = as_atom_array(concatenate(copies))
+  if change == 'linked_second':
+    atoms.bonds.add_bond(len(observed), len(atoms) - 1, struc.BondType.SINGLE)
+  atoms._custom_ccd_registry = {code: template}
+  original = atoms.copy()
+  reference_original = template.copy()
+  def fallback(*args, **kwargs):
+    raise RuntimeError('reference reconstruction selected')
+  monkeypatch.setattr(annotated_cif, '_alias_reference_ccd', fallback)
+  if change == 'encoded_stereo':
+    original_reader = annotated_cif.rdkit_utils.mol_from_ccd_cif
+    def conflicting_stereo(*args, **kwargs):
+      mol = original_reader(*args, **kwargs)
+      atom = next(a for a in mol.GetAtoms() if a.HasProp('_CIPCode')
+                  and a.GetProp('_CIPCode') in ('R', 'S'))
+      atom.SetProp('_CIPCode', 'S' if atom.GetProp('_CIPCode') == 'R' else 'R')
+      return mol
+    monkeypatch.setattr(annotated_cif.rdkit_utils, 'mol_from_ccd_cif', conflicting_stereo)
+    with pytest.raises(ValueError, match='Cannot preserve authored CCD stereochemistry'):
+      annotated_cif._build_user_ccd_string(atoms, {'ZAL': code})
+    return
+  if change != 'none':
+    with pytest.raises(RuntimeError, match='reference reconstruction selected'):
+      annotated_cif._build_user_ccd_string(atoms, {'ZAL': code})
+    return
+  block = CIFFile.deserialize(annotated_cif._build_user_ccd_string(atoms, {'ZAL': code}))['ZAL']
+  encoded = build_ccd_entries_from_cif_block(block, on_mismatch='ignore')['ZAL']
+  # All authored atoms, including Hs and stereo context, survive intact.
+  expected = template[np.argsort(template.atom_name)]
+  actual = encoded[np.argsort(encoded.atom_name)]
+  for field in ('atom_name', 'element', 'charge'):
+    np.testing.assert_array_equal(actual.get_annotation(field), expected.get_annotation(field))
+  np.testing.assert_allclose(actual.coord, expected.coord)
+  assert actual.bonds.as_set() == expected.bonds.as_set()
+  assert annotated_cif.component_stereochemistry(actual) == annotated_cif.component_stereochemistry(expected)
+  np.testing.assert_array_equal(atoms.bonds.as_array(), original.bonds.as_array())
+  np.testing.assert_array_equal(template.bonds.as_array(), reference_original.bonds.as_array())
