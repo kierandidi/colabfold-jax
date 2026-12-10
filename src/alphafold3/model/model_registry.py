@@ -1069,6 +1069,9 @@ for _m in ('openfold3', 'openbind0'):
   # (PXZ typed as G reads G; ours read UNK there and the parent elsewhere, which flipped actinomycin's chromophore)
   if not os.environ.get('AF3_NO_OF3_ATOMIZED_RESTYPE'):
     _FEATURISE.setdefault(_m, {}).update(atomized_unknown_restype='aatype', query_letter_msa=True)
+  # ...but a CCD ligand that IS a standard residue (a free GLU, TRP, AMP 'A', DA) reads its own type, since of3 types
+  # every token by its residue name (model_features._ligand_residue_restype)
+  _FEATURISE.setdefault(_m, {})['ligand_residue_restype'] = True
   # of3 MSA has no DNA query rows (gap everywhere, zero profile), and its token_bonds link two consecutive atomised
   # residues (SAR4-MVA5) but never an atomised residue to a standard neighbour
   if not os.environ.get('AF3_NO_OF3_DNA_GAP'):

@@ -631,6 +631,40 @@ def _chain_asym_ids(batch, fold_input):
   return ids
 
 
+def _ligand_residue_restype(batch, fold_input):
+  """OpenFold3's restype for a CCD ligand that is a standard residue: its own, not UNK.
+
+  OpenFold3 types every token by its residue name (openfold3 0.5.0 core/data/pipelines/featurization/structure.py:86-91,
+  get_with_unknown_3_to_idx(res_name)), so a free GLU, TRP, A (AMP) or DA ligand reads its amino acid or nucleotide
+  where AlphaFold 3's featuriser gives a ligand token UNK. Any other ligand (ATP, GDP, a SMILES ligand) stays UNK.
+  aatype only: the channel the rest of the OpenFold3 path reads it from."""
+  from alphafold3.common import folding_input as fi
+  from alphafold3.constants import residue_names
+  layout = batch.get('token_atoms_layout')
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  if layout is None:
+    return batch
+  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  own = {name: vocab.index(name) for name in list(residue_names.PROTEIN_TYPES)
+         + ['A', 'G', 'C', 'U', 'DA', 'DG', 'DC', 'DT']}
+  asym = np.asarray(batch['asym_id']).reshape(-1)
+  amask = np.asarray(batch['ref_mask']).astype(bool)
+  asym_of = _chain_asym_ids(batch, fold_input)
+  aatype = np.array(batch['aatype'], copy=True)
+  for chain in fold_input.chains:
+    if not isinstance(chain, fi.Ligand) or not chain.ccd_ids:
+      continue
+    grp = asym_of.get(str(chain.id))
+    if grp is None:
+      continue                  # the cleaning dropped this chain
+    for t in np.flatnonzero(asym == grp):
+      live = np.flatnonzero(amask[t])
+      if live.size and str(layout.res_name[t, live[0]]) in own:
+        aatype[t] = own[str(layout.res_name[t, live[0]])]
+  batch['aatype'] = aatype
+  return batch
+
+
 def _chai_msa(batch, fold_input):
   """chai-1's MSA inputs where AF3's differ, once any chain has an alignment.
 
@@ -2396,6 +2430,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     chiral_features.apply_unknown_restype_on_atomized(
         batch, nucleic=mode in ('nucleic', 'esm', 'aatype'), nucleic_unknown=30 if mode == 'chai' else None,
         channels=('aatype',) if mode == 'aatype' else ('aatype', 'profile', 'msa'), msa_nucleic_only=mode == 'esm')
+  if knobs.get('ligand_residue_restype') and fold_input is not None:
+    _ligand_residue_restype(batch, fold_input)
   if knobs.get('query_letter_msa'):
     from alphafold3.model.pipeline import chiral_features
     chiral_features.apply_query_letter_on_atomized(batch, fold_input)
