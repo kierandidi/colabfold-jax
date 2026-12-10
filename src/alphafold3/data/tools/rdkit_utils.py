@@ -544,7 +544,7 @@ def assign_atom_names_from_graph(
   return mol
 
 
-# conformers embedded ahead by prefetch_conformers, by (name, seed, max_iterations)
+# Include molecular geometry, stereochemistry and atom order; CCD names can be reused.
 _PREFETCHED = {}
 
 
@@ -554,7 +554,7 @@ def prefetch_conformers(jobs, max_workers: int) -> None:
 
   def embed(job):
     mol, seed, max_iterations, name = job
-    return (name, seed, max_iterations), _embed(mol, seed, max_iterations, name)
+    return (mol.ToBinary(), seed, max_iterations), _embed(mol, seed, max_iterations, name)
 
   with concurrent.futures.ThreadPoolExecutor(max_workers) as pool:
     _PREFETCHED.update(pool.map(embed, jobs))
@@ -571,7 +571,7 @@ def get_random_conformer(
     logging_name: str,
 ) -> rd_chem.Conformer | None:
   """Stochastic conformer search method using V3 ETK."""
-  key = (logging_name, random_seed, max_iterations)
+  key = (mol.ToBinary(), random_seed, max_iterations)
   if key in _PREFETCHED:
     conformer = _PREFETCHED[key]
     if conformer is None:
