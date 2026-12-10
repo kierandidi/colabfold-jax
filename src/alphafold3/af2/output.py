@@ -97,6 +97,9 @@ def predicted_structure(af2_outputs, batch, *, model_residue_index=None):
   from ..model import model as af3_model
 
   atom37 = np.asarray(af2_outputs['structure_module']['final_atom_positions'])
+  atom_mask = np.asarray(af2_outputs['structure_module']['final_atom_mask'])
+  if atom_mask.shape != atom37.shape[:-1]:
+    raise ValueError('AlphaFold 2 final_atom_mask must match final_atom_positions')
   plddt = af2_outputs.get('plddt')
   if plddt is None and 'predicted_lddt' in af2_outputs:
     logits = np.asarray(af2_outputs['predicted_lddt']['logits'])
@@ -131,4 +134,17 @@ def predicted_structure(af2_outputs, batch, *, model_residue_index=None):
       pairs.append(pair)
   if pairs:
     predicted = predicted.add_bonds(pairs, bond_type='covale')
-  return predicted
+  # An atom37 slot does not imply a prediction: AF2 masks unsupported atoms
+  # (including terminal OXT) to zero. Do not publish those slots as observed
+  # coordinates with occupancy 1 and the residue's confidence.
+  supported = {
+      (str(chain), int(residues[token]), str(atom))
+      for token in real
+      for atom, chain in zip(layout.atom_name[token], layout.chain_id[token], strict=True)
+      if atom in rc.atom_order and atom_mask[token, rc.atom_order[atom]]
+  }
+  return predicted.filter(mask=np.array([
+      (str(chain), int(residue), str(atom)) in supported
+      for chain, residue, atom in zip(
+          predicted.chain_id, predicted.res_id, predicted.atom_name, strict=True)
+  ], dtype=bool))
