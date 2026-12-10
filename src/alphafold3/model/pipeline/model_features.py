@@ -2150,7 +2150,9 @@ def _mse_residues(fold_input):
   knows only the 20 standard amino acids (helixfold3: pipeline_aa_utils atomises everything outside STANDARD_LIST)
   gives it one token per atom."""
   from alphafold3.common import folding_input as fi
-  return frozenset((str(c.id), int(pos)) for c in fold_input.chains if isinstance(c, fi.ProteinChain)
+  numbering = fold_input.residue_numbering or {}
+  return frozenset((str(c.id), int(numbering[c.id][pos - 1]) if c.id in numbering else int(pos))
+                   for c in fold_input.chains if isinstance(c, fi.ProteinChain)
                    for name, pos in c.ptms if name == 'MSE')
 
 

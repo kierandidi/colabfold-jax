@@ -61,6 +61,7 @@ def _without_linear_polymer_backbone_bonds(
     bond_layout: atom_layout.AtomLayout,
     *,
     flatten_non_standard_residues: bool,
+    flatten_mse: bool = False,
     of3_weights: bool = False,
 ) -> atom_layout.AtomLayout:
   """Remove sequence-adjacent backbone links from explicit crosslink features.
@@ -112,7 +113,7 @@ def _without_linear_polymer_backbone_bonds(
         or not flatten_non_standard_residues
         or all(
             res_name in residue_names.PROTEIN_TYPES_WITH_UNKNOWN
-            or res_name == residue_names.MSE
+            or (res_name == residue_names.MSE and not flatten_mse)
             for res_name in (res_name_a, res_name_b)
         )
     )
@@ -319,6 +320,7 @@ class WholePdbPipeline:
       polymer_polymer_bonds = _without_linear_polymer_backbone_bonds(
           struct, polymer_polymer_bonds,
           flatten_non_standard_residues=self._config.flatten_non_standard_residues,
+          flatten_mse=bonds_are_topology,
       )
 
     # Clean structure.

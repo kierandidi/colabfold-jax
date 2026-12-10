@@ -104,3 +104,28 @@ def test_chai_only_covalent_links_mask_ligand_leaving_atoms(kind, topology):
   assert leaving.sum() == 1
   assert batch['ref_mask'][leaving].all()
   assert bool(batch['pred_dense_atom_mask'][leaving].all()) == (kind == 'metalc')
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'intellifold2', 'helixfold3', 'openfold3'])
+@pytest.mark.parametrize('topology', [False, True])
+@pytest.mark.parametrize('ids', [(1, 2, 3), (2, 19, 20)])
+def test_mse_tokens_and_backbone_follow_authored_numbering(model, topology, ids):
+  pairs = ((('A', ids[0], 'C'), ('A', ids[1], 'N')),
+           (('A', ids[1], 'C'), ('A', ids[2], 'N')))
+  inp = fi.Input(name='mse_numbering', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='GMA', ptms=(('MSE', 2),),
+                      unpaired_msa='', paired_msa='', templates=()),),
+      bonded_atom_pairs=pairs, bonded_atom_orders=('sing', 'sing'),
+      bonds_are_topology=topology,
+      residue_numbering={'A': ids}, model_residue_numbering={'A': (1, 2, 3)})
+  original = inp.to_json()
+  _, _, tokens, matrix = _features(inp, model)
+  gly_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[0]}
+  mse_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[1]}
+  assert len(gly_tokens) == 1
+  assert (len(mse_tokens) > 1) == (topology or model == 'helixfold3')
+  if topology:
+    for left, right in pairs:
+      a, b = tokens[left], tokens[right]
+      assert bool(matrix[a, b] or matrix[b, a]) == (model != 'openfold3')
+  assert inp.to_json() == original
