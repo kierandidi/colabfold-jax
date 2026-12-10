@@ -6,6 +6,7 @@ The parsed value keeps the raw categories needed to validate or republish a file
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
@@ -234,6 +235,34 @@ def _catalogue_references(code: str) -> tuple[AtomArray, ...]:
   return tuple(ref[np.argsort(ref.atom_name)] for ref in references)
 
 
+def _partial_stereo_centers(
+  mol: Chem.Mol, coords: np.ndarray, potential: Sequence[Chem.StereoInfo],
+) -> set[int]:
+  """Validate explicit tetrahedral frames without completing remote geometry."""
+  error = "Cannot validate authored component stereochemistry from incomplete or degenerate tetrahedral reference frames"
+  if np.isinf(coords).any() or any(info.type != Chem.StereoType.Atom_Tetrahedral for info in potential):
+    raise ValueError(error)
+  centers = set()
+  for info in potential:
+    center = int(info.centeredOn)
+    neighbors = [atom.GetIdx() for atom in mol.GetAtomWithIdx(center).GetNeighbors()]
+    frame = np.asarray(coords[[center, *neighbors]], dtype=np.float64)
+    if (len(neighbors) not in (3, 4) or not np.isfinite(frame).all()
+        or np.any(np.linalg.norm(frame[1:] - frame[0], axis=1) == 0)):
+      raise ValueError(error)
+    vectors = frame[1:] - frame[0]
+    # RDKit tests the first three center-relative vectors, then 0,1,3 if needed.
+    # These are scalar triple products (A^3), not tetrahedron volumes divided by 6.
+    volume = np.linalg.det(vectors[:3])
+    if abs(volume) <= 0.1 and len(neighbors) == 4:
+      volume = -np.linalg.det(vectors[[0, 1, 3]])
+    if (abs(volume) <= 0.1 or (len(neighbors) == 4
+        and abs(np.linalg.det(frame[1:4] - frame[4])) <= 0.1)):
+      raise ValueError(error)
+    centers.add(center)
+  return centers
+
+
 def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | None:
   """Read named-atom reference stereochemistry, or None when no coordinates were supplied."""
   if array.bonds is None or not len(array.bonds.as_array()):
@@ -253,14 +282,12 @@ def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | 
       mol.RemoveBond(int(left), int(right))
       mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
   Chem.SanitizeMol(mol)
-  if not Chem.FindPotentialStereo(mol):
+  potential = Chem.FindPotentialStereo(mol)
+  if not potential:
     return {}
-  if not np.isfinite(array.coord).any():
+  if np.isnan(array.coord).all():
     return None
-  if not np.isfinite(array.coord).all():
-    raise ValueError(
-      "Cannot validate authored component stereochemistry without finite reference coordinates"
-    )
+  centers = None if np.isfinite(array.coord).all() else _partial_stereo_centers(mol, array.coord, potential)
   conformer = Chem.Conformer(len(array))
   conformer.Set3D(True)
   conformer.SetPositions(np.asarray(array.coord, dtype=np.float64))
@@ -284,6 +311,11 @@ def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | 
       if bond.GetStereo() != Chem.BondStereo.STEREONONE
     }
   )
+  if centers is not None:
+    expected = {("atom", str(array.atom_name[index])) for index in centers}
+    assigned = {atom.GetIdx() for atom in mol.GetAtoms() if atom.HasProp("_CIPCode")}
+    if assigned != centers or set(result) != expected or any(value not in ("R", "S", "r", "s") for value in result.values()):
+      raise ValueError("Cannot validate authored component stereochemistry: partial reference has unverified stereo assignments")
   return result
 
 

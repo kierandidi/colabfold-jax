@@ -184,3 +184,53 @@ def test_invalid_protonated_carboxylate_reference_refuses():
   reference = atom_array_from_ccd_code('HEM')
   with pytest.raises(ValueError, match='Explicit valence'):
     component_stereochemistry(reference)
+
+
+@pytest.mark.parametrize('case', [
+    'complete', 'partial', 'partial_implicit', 'all_missing', 'missing_center',
+    'missing_H1', 'missing_O1', 'planar', 'coincident_center', 'coincident_neighbors',
+    'infinite_center', 'infinite_remote', 'all_infinite', 'remote_stereo', 'double_bond',
+])
+def test_partial_reference_requires_complete_tetrahedral_frames(case):
+  reference = get_ccd_component_from_biotite('A1H7V').copy()
+  expected = {('atom', name): value for name, value in
+              {'C1': 'R', 'C2': 'R', 'C3': 'S', 'C4': 'S', 'C5': 'R'}.items()}
+  if case == 'partial_implicit':
+    reference = reference[reference.element != 'H']
+  if case != 'complete':
+    reference.coord[np.isin(reference.atom_name, ['CA' + letter for letter in 'CDEFGHIJKL'])] = np.nan
+  def index(name):
+    return int(np.flatnonzero(reference.atom_name == name)[0])
+  if case == 'all_missing':
+    reference.coord[:] = np.nan
+  elif case == 'all_infinite':
+    reference.coord[:] = np.inf
+  elif case.startswith('missing_'):
+    reference.coord[index('C1' if case == 'missing_center' else case.removeprefix('missing_'))] = np.nan
+  elif case == 'planar':
+    neighbors, _ = reference.bonds.get_bonds(index('C1'))
+    reference.coord[[index('C1'), *neighbors], 2] = 0
+  elif case.startswith('coincident_'):
+    reference.coord[index('H1')] = reference.coord[index('C1' if case == 'coincident_center' else 'O1')]
+  elif case.startswith('infinite_'):
+    reference.coord[index('C1' if case == 'infinite_center' else 'CAC')] = np.inf
+  elif case == 'remote_stereo':
+    remote = get_ccd_component_from_biotite('BTN').copy()
+    remote.atom_name = np.asarray(['remote_' + str(name) for name in remote.atom_name])
+    remote.coord[:] = np.nan
+    reference = struc.concatenate([reference, remote])
+  elif case == 'double_bond':
+    reference = get_ccd_component_from_biotite('FUM').copy()
+    reference.coord[0] = np.nan
+  original = reference.copy()
+  for order in (np.arange(len(reference)), np.random.default_rng(7).permutation(len(reference))):
+    if case == 'all_missing':
+      assert component_stereochemistry(reference[order]) is None
+    elif case in ('complete', 'partial', 'partial_implicit'):
+      assert component_stereochemistry(reference[order]) == expected
+    else:
+      with pytest.raises(ValueError, match='Cannot validate authored component stereochemistry'):
+        component_stereochemistry(reference[order])
+  np.testing.assert_array_equal(reference.coord, original.coord)
+  np.testing.assert_array_equal(reference.charge, original.charge)
+  np.testing.assert_array_equal(reference.bonds.as_array(), original.bonds.as_array())
