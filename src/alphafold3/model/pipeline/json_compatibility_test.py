@@ -48,17 +48,25 @@ def test_json_mse_is_one_token(model):
 
 
 @pytest.mark.parametrize('modified', [False, True])
-def test_af3_excludes_polymer_polymer_bond_features(modified):
+@pytest.mark.parametrize('topology', [False, True])
+def test_af3_polymer_bond_features_require_explicit_topology(modified, topology):
   mods = [{'ptmType': 'SEP', 'ptmPosition': pos} for pos in (1, 2)] if modified else []
   inp = _input([_protein('SSAA', mods)], [[['A', 1, 'P' if modified else 'OG'],
                                          ['A', 2, 'P' if modified else 'OG']]])
-  for topology in (False, True):
-    batch = _batch(dataclasses.replace(inp, bonds_are_topology=topology), 'alphafold3')
-    for prefix in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
-      mask = batch[f'{prefix}:gather_mask'].all(axis=1)
-      edges = batch[f'{prefix}:gather_idxs'][mask]
-      residue_ids = batch['token_atoms_layout'].item().res_id[:, 0]
-      assert np.all(residue_ids[edges[:, 0]] == residue_ids[edges[:, 1]])
+  batch = _batch(dataclasses.replace(inp, bonds_are_topology=topology), 'alphafold3')
+  layout = batch['token_atoms_layout'].item()
+  residue_ids = layout.res_id[:, 0]
+  inter_residue_edges = []
+  for prefix in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
+    mask = batch[f'{prefix}:gather_mask'].all(axis=1)
+    for left, right in batch[f'{prefix}:gather_idxs'][mask]:
+      if residue_ids[left] != residue_ids[right]:
+        inter_residue_edges.append((residue_ids[left], residue_ids[right]))
+        if modified:
+          assert layout.atom_name[left, 0] == layout.atom_name[right, 0] == 'P'
+  # Ordinary JSON excludes polymer links; annotated topology retains precisely
+  # the authored directed crosslink, including its atomized SEP endpoints.
+  assert inter_residue_edges == ([(1, 2)] if topology else [])
 
 
 @pytest.mark.parametrize('model', ['alphafold3', 'boltz2', 'intellifold2'])
