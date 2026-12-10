@@ -57,4 +57,5 @@ jobs:
       run: |
         uv run --no-sync python -m pytest -q \
           src/alphafold3/model/model_stages_test.py \
-          src/alphafold3/model/esm_cache_test.py
+          src/alphafold3/model/esm_cache_test.py \
+          src/alphafold3/af2/features_test.py
