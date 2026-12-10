@@ -61,6 +61,7 @@ jobs:
           src/alphafold3/model/pipeline/ccd_coordination_boundary_test.py \
           src/alphafold3/model/pipeline/json_compatibility_test.py \
           src/alphafold3/model/pipeline/model_features_test.py \
+          src/alphafold3/model/model_stages_test.py \
           src/alphafold3/model/pipeline/template_policy_test.py \
           src/alphafold3/model/network/chai1_template_coverage_test.py \
           src/alphafold3/model/esm_cache_test.py src/alphafold3/inference_test.py \
