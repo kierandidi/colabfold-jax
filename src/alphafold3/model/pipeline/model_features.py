@@ -634,10 +634,20 @@ def _chain_asym_ids(batch, fold_input):
     return {str(chain.id): i + 1 for i, chain in enumerate(fold_input.chains)}
   asym = np.asarray(batch['asym_id']).reshape(-1)
   chain = np.asarray(lay.chain_id)[:, 0].astype(str)   # a token's chain id fills its row; padding rows are ''
-  ids = {}
+  # a residue atomised for a bond to a ligand takes the ligand's asym_id (_ligand_bonded_units, atomworks' pn_unit
+  # move) and keeps its chain id, so a chain's first token can carry another chain's asym_id: take the first one no
+  # other chain's tokens carry, which is the chain's own (atomworks still finds it by chain_id, msa.py:644-651)
+  carried = {}
   for t in np.flatnonzero(chain):
     if asym[t]:
+      carried.setdefault(int(asym[t]), set()).add(chain[t])
+  ids = {}
+  for t in np.flatnonzero(chain):
+    if asym[t] and len(carried[int(asym[t])]) == 1:
       ids.setdefault(chain[t], int(asym[t]))
+  for t in np.flatnonzero(chain):
+    if asym[t]:
+      ids.setdefault(chain[t], int(asym[t]))      # a chain whose every token moved: the first one, as before
   return ids
 
 
@@ -788,7 +798,9 @@ def _chai_msa(batch, fold_input):
           residue_names.GAP)).all()
       if n_paired + live > n_rows or not pad:
         continue                      # not chai's rows (a quota or dedupe edge): leave the a3m order
-      src_rows = n_paired + np.asarray(order)
+      # a chain whose every unpaired row repeats a paired one has none left (order empty): chai pads its whole
+      # unpaired block, as it does any chain shorter than the deepest (pair_and_merge_msas -> merge_main_msas_by_chain)
+      src_rows = n_paired + np.asarray(order, dtype=np.int64)
       dst_rows = n_paired + np.arange(live)
       for arr in (msa, mask, dele):
         block = arr[src_rows][:, sel].copy()
@@ -1402,6 +1414,8 @@ def _rf3_msa(batch, fold_input):
     if grp is None:
       continue                  # the cleaning dropped this chain
     sel = np.flatnonzero(real & (asym == grp) & ~atomised)
+    if not sel.size:
+      continue                  # every residue atomised: a ligand to atomworks, no MSA columns (msa.py:671-674)
     col = resi[sel] - 1
     for r, (tok, d, pad, pair) in enumerate(entity_rows[key], start=1):
       if tok.size > col.max():
