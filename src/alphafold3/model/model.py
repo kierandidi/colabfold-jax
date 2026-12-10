@@ -1561,6 +1561,13 @@ class Model(hk.Module):
           np.asarray(result['tmscore_adjusted_pae_global'])[:, :num_tokens, :num_tokens],
           np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
           np.asarray(asym_ids))
+    if model_name == 'chai1' and 'tmscore_adjusted_pae_others' in result and len(np.unique(asym_ids)) > 1:
+      # chai-lab's ipTM (ranking/ptm.py interface_ptm): d0 from the tokens outside the anchor's chain; the chain-level
+      # scores below keep AF3's definition
+      iptm = confidences.chai_iptm(
+          np.asarray(result['tmscore_adjusted_pae_others'])[:, :num_tokens, :num_tokens],
+          np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
+          np.asarray(asym_ids))
     ptm_iptm_average = 0.8 * iptm + 0.2 * ptm
 
     if len(np.unique(asym_ids[:num_tokens])) > 1:

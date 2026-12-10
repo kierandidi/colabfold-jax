@@ -756,3 +756,22 @@ def protenix_ptm_iptm(tm_global: np.ndarray, has_frame: np.ndarray,
   ptm = tm.mean(-1)[..., has_frame].max(-1)
   iptm = ((tm * diff).sum(-1) / (1e-8 + diff.sum(-1)))[..., has_frame].max(-1)
   return ptm, iptm
+
+
+def chai_iptm(tm_others: np.ndarray, has_frame: np.ndarray, asym_id: np.ndarray) -> np.ndarray:
+  """Chai-1's ipTM (chai_lab 0.6.1 ranking/ptm.py interface_ptm).
+
+  `tm_others` is the per-pair TM term, [samples, N, N] over the real tokens, with
+  row i's d0 taken from the number of tokens NOT on i's chain. Each framed row is
+  averaged over the tokens on other chains (divided by that count, at least 1),
+  and ipTM is the best row: chai-lab's max over chains of the max over the
+  chain's framed rows.
+  """
+  tm = np.asarray(tm_others, np.float32)
+  has_frame = np.asarray(has_frame).astype(bool)
+  asym = np.asarray(asym_id)
+  other = (asym[:, None] != asym[None, :]).astype(np.float32)
+  rows = (tm * other).sum(-1) / np.maximum(other.sum(-1), 1)
+  if not has_frame.any():
+    return np.zeros(tm.shape[:-2], np.float32)
+  return rows[..., has_frame].max(-1)
