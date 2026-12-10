@@ -765,6 +765,9 @@ _FEATURISE = {
                    # SMILES atoms named element + canonical rank, as boltz
                    # names them (_boltz_smiles_atom_names).
                    smiles_atom_names='boltz',
+                   # a CCD component's bond types as RDKit perceives aromaticity, not the CCD's aromatic flag
+                   # (model_features._rdkit_bond_orders; boltz 2.2.1 data/parse/schema.py:766)
+                   rdkit_bond_orders=True,
                    # deletion_mean: boltz averages its deletion VALUE, (pi / 2) * arctan(d / 3), as ESMFold2 does
                    esm_deletion_mean=not os.environ.get('AF3_NO_BOLTZ2_DELETION'),
                    # boltz_msa: rows, pairing and caps as boltz predict builds them (model_features._boltz_msa)

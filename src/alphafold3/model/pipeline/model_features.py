@@ -2472,6 +2472,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _dedupe_self_msa(batch, query_once=knobs['dedupe_self_msa'] == 'query_once')
   if knobs.get('ligand_msa_unk'):
     _ligand_query_unk(batch)
+  if knobs.get('rdkit_bond_orders'):
+    _rdkit_bond_orders(batch, fold_input)
   if knobs.get('smiles_atom_names') == 'boltz' and fold_input is not None:
     _boltz_smiles_atom_names(batch, fold_input)
   if knobs.get('modified_restype') == 'protein_letter' and fold_input is not None:
@@ -2813,6 +2815,51 @@ def _boltz_smiles_atom_names(batch, fold_input):
       chars[t, slot] = code
     _smiles_bond_orders(batch, tokens, Chem.MolFromSmiles(smiles))
   batch['ref_atom_name_chars'] = chars
+  return batch
+
+
+def _rdkit_bond_orders(batch, fold_input):
+  """A CCD component's ligand-ligand bond ORDERS as RDKit types them (features.rdkit_ccd_bond_orders).
+
+  features._ccd_bond_orders reads the CCD's pdbx_aromatic_flag, which is N on rings RDKit perceives as aromatic
+  (uracil, guanine's six-membered ring, a pyridone); boltz reads RDKit's bond types (boltz 2.2.1
+  data/parse/schema.py:766). Only a bond inside one CCD residue is retyped; a link between residues stays COVALENT,
+  and a component from the job's userCCD, a metal complex or one RDKit cannot sanitise keeps the CCD's flags. A SMILES
+  ligand is typed from its own mol afterwards (_boltz_smiles_atom_names)."""
+  from alphafold3.constants import chemical_components
+  from alphafold3.cpp import cif_dict
+  from alphafold3.model import features
+  key = 'tokens_to_ligand_ligand_bonds:gather_idxs'
+  layout = batch.get('token_atoms_layout')
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  if key not in batch or 'ligand_ligand_bond_order' not in batch or layout is None:
+    return batch
+  user_text = getattr(fold_input, 'user_ccd', None) if fold_input is not None else None
+  user = set(cif_dict.parse_multi_data_cif(user_text)) if user_text else set()
+  ccd = chemical_components.Ccd()
+  pairs = np.asarray(batch[key])
+  gmask = np.asarray(batch.get('tokens_to_ligand_ligand_bonds:gather_mask',
+                               np.ones_like(pairs))).astype(bool).all(-1)
+  asym = np.asarray(batch['asym_id']).reshape(-1)
+  resi = np.asarray(batch['residue_index']).reshape(-1)
+  amask = np.asarray(batch['ref_mask']).astype(bool)
+  orders = np.array(batch['ligand_ligand_bond_order'])
+
+  def atom(t):
+    live = np.flatnonzero(amask[t])
+    return (str(layout.res_name[t, live[0]]), str(layout.atom_name[t, live[0]])) if live.size else (None, None)
+
+  for k, (a, b) in enumerate(pairs):
+    a, b = int(a), int(b)
+    if not gmask[k] or (asym[a], resi[a]) != (asym[b], resi[b]):
+      continue
+    (res, name_a), (res_b, name_b) = atom(a), atom(b)
+    if res is None or res != res_b or res in user:
+      continue
+    table = features.rdkit_ccd_bond_orders(ccd, res)
+    if table is not None:
+      orders[k] = table.get(tuple(sorted((name_a, name_b))), orders[k])
+  batch['ligand_ligand_bond_order'] = orders
   return batch
 
 

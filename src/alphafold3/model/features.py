@@ -1402,6 +1402,64 @@ def _ccd_bond_orders(
   return orders
 
 
+# the elements RDKit types without a metal: a component holding any other is left to its CCD flags
+_RDKIT_ORGANIC = frozenset(('H', 'D', 'B', 'C', 'N', 'O', 'F', 'SI', 'P', 'S', 'CL', 'AS', 'SE', 'BR', 'TE', 'I'))
+
+
+@functools.lru_cache(maxsize=1024)
+def rdkit_ccd_bond_orders(
+    ccd: chemical_components.Ccd, res_name: str
+) -> Mapping[tuple[str, str], int] | None:
+  """{(atom_a, atom_b) sorted: bond-order code} for one CCD component, as RDKit types it.
+
+  Boltz-2 reads its bond types off an RDKit mol of the component (boltz 2.2.1
+  data/parse/schema.py:766, `bond.GetBondType()` on its mols/), so a bond is
+  AROMATIC where RDKit's aromaticity model says so -- not where the CCD's
+  pdbx_aromatic_flag does, which is N on uracil, guanine's six-membered ring and
+  a pyridone. The mol is built from the CCD's atoms (hydrogens included, as the
+  dictionary lists them), charges and value orders alone and sanitised. None for
+  a component without a CCD entry, with an element outside RDKit's organic set
+  (a metal complex), or that RDKit cannot sanitise: the caller keeps the CCD's
+  flags for those.
+  """
+  from rdkit import Chem
+  ccd_cif = ccd.get(res_name)
+  if not ccd_cif:
+    return None
+  names = ccd_cif.get('_chem_comp_atom.atom_id', ())
+  elements = ccd_cif.get('_chem_comp_atom.type_symbol', ())
+  charges = ccd_cif.get('_chem_comp_atom.charge', ('0',) * len(names))
+  if not names or any(e.upper() not in _RDKIT_ORGANIC for e in elements):
+    return None
+  mol = Chem.RWMol()
+  index = {}
+  for name, element, charge in zip(names, elements, charges, strict=False):
+    symbol = 'H' if element.upper() == 'D' else element.capitalize()
+    atom = Chem.Atom(symbol)
+    try:
+      atom.SetFormalCharge(int(charge))
+    except ValueError:
+      pass
+    atom.SetNoImplicit(True)
+    index[name] = mol.AddAtom(atom)
+  rdkit_order = {'SING': Chem.BondType.SINGLE, 'DOUB': Chem.BondType.DOUBLE,
+                 'TRIP': Chem.BondType.TRIPLE}
+  atom_1 = ccd_cif.get('_chem_comp_bond.atom_id_1', ())
+  atom_2 = ccd_cif.get('_chem_comp_bond.atom_id_2', ())
+  value_order = ccd_cif.get('_chem_comp_bond.value_order', ())
+  for a, b, order in zip(atom_1, atom_2, value_order, strict=False):
+    if a in index and b in index:
+      mol.AddBond(index[a], index[b], rdkit_order.get(order, Chem.BondType.SINGLE))
+  try:
+    Chem.SanitizeMol(mol)
+  except Exception:  # pylint: disable=broad-except
+    return None
+  code = {Chem.BondType.SINGLE: BOND_ORDER_SINGLE, Chem.BondType.DOUBLE: BOND_ORDER_DOUBLE,
+          Chem.BondType.TRIPLE: BOND_ORDER_TRIPLE, Chem.BondType.AROMATIC: BOND_ORDER_AROMATIC}
+  return {tuple(sorted((names[bond.GetBeginAtomIdx()], names[bond.GetEndAtomIdx()]))):
+          code.get(bond.GetBondType(), BOND_ORDER_OTHER) for bond in mol.GetBonds()}
+
+
 def _bond_orders_for_layout(
     bond_layout: atom_layout.AtomLayout,
     all_tokens: atom_layout.AtomLayout,
