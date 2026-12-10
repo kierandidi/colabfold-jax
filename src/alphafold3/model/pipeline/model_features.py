@@ -982,14 +982,19 @@ def _dna_gap_msa(batch):
   return batch
 
 
-def _a3m_row_parser():
-  """parse(line): an a3m row's class per aligned column and the insertions (lower case) before each."""
+def _a3m_row_parser(rna=False):
+  """parse(line): an a3m row's class per aligned column and the insertions (lower case) before each. rna: an RNA
+  chain's letters, T read as U and any other letter the unknown nucleotide (atomworks'
+  RNA_NUCLEOTIDE_ONE_LETTER_ASCII_TO_INT_LOOKUP_TABLE)."""
   import string
   from alphafold3.constants import residue_names
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
   lut = np.full(256, vocab.index(residue_names.UNK), np.int32)
   for c in string.ascii_uppercase:
-    lut[ord(c)] = vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(c, residue_names.UNK))
+    if rna:
+      lut[ord(c)] = vocab.index({'T': 'U'}.get(c, c) if c in 'ACGUT' else residue_names.UNK_NUCLEIC_ONE_LETTER)
+    else:
+      lut[ord(c)] = vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(c, residue_names.UNK))
   lut[ord('-')] = vocab.index(residue_names.GAP)
 
   def parse(line):
@@ -1263,7 +1268,7 @@ def _rf3_join_by_tax_id(msas, gap):
 
 
 def _rf3_msa(batch, fold_input):
-  """RoseTTAFold3's MSA as atomworks builds it from one a3m per protein entity (query, paired rows, unpaired rows):
+  """RoseTTAFold3's MSA as atomworks builds it from one a3m per protein or RNA entity (query, paired rows, unpaired rows):
   parse_a3m keeps the first 10000 sequences, no deduplication. One entity with an MSA is used as read. Several are
   joined by TaxID as atomworks' join_multiple_msas_by_tax_id(dense=True) does (_rf3_join_by_tax_id): the queries and
   the rows whose TaxIDs are shared pair, the rest of each entity's rows lose those all gap in its own columns and are
@@ -1278,6 +1283,7 @@ def _rf3_msa(batch, fold_input):
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
   gap, unk = vocab.index(residue_names.GAP), vocab.index(residue_names.UNK)
   parse = _a3m_row_parser()
+  rna_parse = _a3m_row_parser(rna=True)
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
   real = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
@@ -1286,13 +1292,14 @@ def _rf3_msa(batch, fold_input):
   # entities with an MSA, in chain order: (sequence, paired, unpaired) -> (classes, insertions, TaxIDs), query first
   entity_msa, chain_entity = {}, {}
   for i, c in enumerate(fold_input.chains):
-    if not isinstance(c, fi.ProteinChain):
-      continue
-    p_seq, p_desc = parsers.parse_fasta(c.paired_msa or '')
+    rna = isinstance(c, fi.RnaChain)
+    if not (rna or isinstance(c, fi.ProteinChain)):
+      continue                  # atomworks loads an alignment for a protein or an RNA chain (msa.py:270-287)
+    p_seq, p_desc = parsers.parse_fasta(getattr(c, 'paired_msa', None) or '')
     u_seq, u_desc = parsers.parse_fasta(c.unpaired_msa or '')
     if len(p_seq) < 2 and len(u_seq) < 2:
       continue
-    key = (c.sequence, c.paired_msa, c.unpaired_msa)
+    key = (c.sequence, getattr(c, 'paired_msa', None), c.unpaired_msa)
     if key not in entity_msa:
       # a paired row with no aligned residue is ColabFold's placeholder for an organism this chain lacks: atomworks
       # has no such row (a missing species, msa.py:1164), so it is neither counted nor paired
@@ -1301,7 +1308,7 @@ def _rf3_msa(batch, fold_input):
       rows += [(s.strip(), '') for s, d in list(zip(u_seq, u_desc))[1 if rows else 0:]]
       rows = [(s, t) for s, t in rows if s] or [(c.sequence, '')]
       rows = rows[:_RF3_MAX_MSA_SEQS]
-      parsed = [parse(s) for s, _ in rows]
+      parsed = [(rna_parse if rna else parse)(s) for s, _ in rows]
       width = max(len(t) for t, _ in parsed)
       msa_e = np.full((len(rows), width), gap, np.int32)
       ins_e = np.zeros((len(rows), width), np.float32)
