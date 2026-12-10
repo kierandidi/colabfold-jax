@@ -133,6 +133,8 @@ def _maybe_mol_from_ccd(res_name: str) -> rd_chem.Mol | None:
     return None
   try:
     mol = rdkit_utils.mol_from_ccd_cif(ccd_cif, force_parse=False)
+  except rdkit_utils.ExplicitCcdChemistryError:
+    raise
   except rdkit_utils.MolFromMmcifError as e:
     logging.warning('Failed to create mol from ccd for %s: %s', res_name, e)
     return None

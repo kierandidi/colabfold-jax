@@ -85,6 +85,8 @@ def _cif_centres(ccd_cif):
       mol = rdkit_utils.sanitize_mol(mol, sort_alphabetically=False,
                                      remove_hydrogens=True)
       break
+    except rdkit_utils.ExplicitCcdChemistryError:
+      raise
     except Exception:
       mol = None
   if mol is None:

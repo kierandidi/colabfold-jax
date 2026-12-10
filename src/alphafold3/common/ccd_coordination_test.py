@@ -8,6 +8,8 @@ from alphafold3.common import structure_io
 from alphafold3.cpp import cif_dict
 from alphafold3.data.tools import rdkit_utils
 from alphafold3.model import features
+from alphafold3.model.pipeline import chiral_features
+from alphafold3.model.scoring import chirality
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 import pytest
 from rdkit import Chem
@@ -107,7 +109,8 @@ def test_changed_declared_coordination_cannot_silently_serialize_as_covalent():
 
 
 @pytest.mark.parametrize('case', ['charge', 'pi', 'sanitize'])
-def test_explicit_chemistry_does_not_enter_reference_fallback(case):
+@pytest.mark.parametrize('consumer', ['reader', 'reference', 'scoring', 'chiral'])
+def test_explicit_chemistry_does_not_enter_reference_fallback(case, consumer, monkeypatch):
   entry = _entry()
   if case == 'charge':
     entry['_chem_comp_atom.charge'] = ['0', '?']
@@ -130,17 +133,28 @@ def test_explicit_chemistry_does_not_enter_reference_fallback(case):
         'pdbx_metal_coordination_flag': ['N'] * 4, 'pdbx_metal_pi_flag': ['N'] * 4,
     }.items():
       entry['_chem_comp_bond.' + field].extend(values)
-  with pytest.raises(ValueError):
-    features._reference_mol('TST', None, {'TST': entry})
+  monkeypatch.setattr(chirality.chemical_components, 'Ccd', lambda: {'TST': entry})
+  calls = {
+      'reader': lambda: rdkit_utils.mol_from_ccd_cif(entry, force_parse=True),
+      'reference': lambda: features._reference_mol('TST', None, {'TST': entry}),
+      'scoring': lambda: chirality._maybe_mol_from_ccd('TST'),
+      'chiral': lambda: chiral_features._cif_centres(entry),
+  }
+  with pytest.raises(rdkit_utils.MolFromMmcifError) as error:
+    calls[consumer]()
+  assert isinstance(error.value, ValueError)
 
 
-def test_unflagged_reference_fallback_unchanged():
+def test_unflagged_reference_fallback_unchanged(monkeypatch):
   entry = _entry()
   del entry['_chem_comp_bond.pdbx_metal_coordination_flag']
   del entry['_chem_comp_bond.pdbx_metal_pi_flag']
   entry['_chem_comp_atom.charge'] = ['0', '?']
   mol, source = features._reference_mol('TST', None, {'TST': entry})
   assert mol is None and source is entry
+  monkeypatch.setattr(chirality.chemical_components, 'Ccd', lambda: {'TST': entry})
+  assert chirality._maybe_mol_from_ccd('TST') is None
+  assert chiral_features._cif_centres(entry) == ()
 
 
 @pytest.mark.parametrize('case', ['known', 'unknown', 'pi'])

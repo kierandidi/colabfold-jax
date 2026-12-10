@@ -1944,6 +1944,8 @@ def _reference_mol(res_name, chemical_components_data, ccd, quiet=False):
   if ccd_cif:
     try:
       mol = rdkit_utils.mol_from_ccd_cif(ccd_cif, remove_hydrogens=False)
+    except rdkit_utils.ExplicitCcdChemistryError:
+      raise
     except rdkit_utils.MolFromMmcifError:
       warn('Failed to construct mol from ccd_cif for: %s', res_name)
   else:  # No CCD entry, use SMILES from chemical components data.

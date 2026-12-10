@@ -53,6 +53,10 @@ class MolFromMmcifError(Exception):
   """Raised when conversion from mmCIF to RDKit Mol fails."""
 
 
+class ExplicitCcdChemistryError(MolFromMmcifError, ValueError):
+  """An explicit chemistry error that coordinate or stereo fallback cannot repair."""
+
+
 class UnsupportedMolBondError(Exception):
   """Raised when we try to handle unsupported RDKit bonds."""
 
@@ -186,7 +190,8 @@ def mol_from_ccd_cif(
      mol_cif: An mmcif object representing a molecule.
      force_parse: If True, assumes missing aromatic flags are false, substitutes
        deuterium for hydrogen, assumes missing charges are 0 and ignores missing
-       conformer / stereochemistry information.
+       conformer / stereochemistry information. Explicit coordination still
+       requires known charges and supported bond declarations.
      sort_alphabetically: True: sort atom alphabetically; False: keep CCD order
      remove_hydrogens: if True, remove non-important hydrogens
      implicit_hydrogens: Sets a marker on the atom that allows implicit Hs.
@@ -195,11 +200,14 @@ def mol_from_ccd_cif(
      An rdkit molecule, with the atoms sorted by name.
 
   Raises:
-    MolToMmcifError: If conversion from mmcif to rdkit Mol fails. More detailed
+    MolFromMmcifError: If conversion from mmcif to rdkit Mol fails. More detailed
       error is available as this error's cause.
   """
   # Explicit unsupported chemistry must not enter the legacy conformer fallback.
-  declared_coordination = ccd_coordination.declared_bonds(mol_cif)
+  try:
+    declared_coordination = ccd_coordination.declared_bonds(mol_cif)
+  except ValueError as e:
+    raise ExplicitCcdChemistryError(str(e)) from e
   # Read data fields.
   try:
     atom_names, atom_types, atom_charges, atom_leaving_flags = parse_atom_data(
@@ -211,7 +219,9 @@ def mol_from_ccd_cif(
     lig_name = mol_cif['_chem_comp.id'][0].rjust(3)
   except (KeyError, ValueError) as e:
     if declared_coordination:
-      raise ValueError('Cannot parse explicitly coordinated CCD component') from e
+      raise ExplicitCcdChemistryError(
+          'Cannot parse explicitly coordinated CCD component'
+      ) from e
     raise MolFromMmcifError from e
 
   # Build Rdkit molecule.
@@ -230,7 +240,9 @@ def mol_from_ccd_cif(
     )
   except (ValueError, RuntimeError) as e:
     if declared_coordination:
-      raise ValueError('Cannot parse explicitly coordinated CCD component') from e
+      raise ExplicitCcdChemistryError(
+          'Cannot parse explicitly coordinated CCD component'
+      ) from e
     raise MolFromMmcifError from e
 
   _populate_bonds_in_mol(
@@ -248,7 +260,9 @@ def mol_from_ccd_cif(
     logging.warning('Failed to parse ideal conformer: %s', e)
     if not force_parse:
       if declared_coordination:
-        raise ValueError('Cannot parse explicitly coordinated CCD component') from e
+        raise ExplicitCcdChemistryError(
+            'Cannot parse explicitly coordinated CCD component'
+        ) from e
       raise MolFromMmcifError from e
     conformer = None
 
@@ -276,7 +290,9 @@ def mol_from_ccd_cif(
       rd_chem.AtomValenceException,
   ) as e:
     if declared_coordination:
-      raise ValueError('Cannot sanitize explicitly coordinated CCD component') from e
+      raise ExplicitCcdChemistryError(
+          'Cannot sanitize explicitly coordinated CCD component'
+      ) from e
     raise MolFromMmcifError from e
 
   return mol
