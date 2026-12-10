@@ -42,6 +42,40 @@ def _heme():
     return dict(cif_dict.parse_multi_data_cif(handle.read())['HEM'])
 
 
+@pytest.mark.parametrize('smiles', ['C=C', 'N[C@H](C)C(=O)O', 'CCO'])
+@pytest.mark.parametrize('seed', [7, 19])
+def test_prefetched_conformer_matches_requested_chemistry(smiles, seed):
+  requested = Chem.AddHs(Chem.MolFromSmiles(smiles))
+  previous = Chem.AddHs(Chem.MolFromSmiles(
+      'N[C@@H](C)C(=O)O' if smiles.startswith('N') else 'CC'))
+  if smiles == 'CCO':
+    previous = Chem.RenumberAtoms(requested, list(reversed(range(requested.GetNumAtoms()))))
+  params = AllChem.ETKDGv3()
+  params.randomSeed = seed
+  reference = Chem.Mol(requested)
+  assert AllChem.EmbedMolecule(reference, params) == 0
+  rdkit_utils.clear_prefetched_conformers()
+  try:
+    rdkit_utils.prefetch_conformers([(previous, seed, None, 'X000')], max_workers=1)
+    actual = rdkit_utils.get_random_conformer(requested, seed, None, 'X000')
+    np.testing.assert_array_equal(actual.GetPositions(), reference.GetConformer().GetPositions())
+  finally:
+    rdkit_utils.clear_prefetched_conformers()
+
+
+def test_prefetched_copy_reuses_conformer(monkeypatch):
+  mol = Chem.AddHs(Chem.MolFromSmiles('CCO'))
+  rdkit_utils.clear_prefetched_conformers()
+  try:
+    rdkit_utils.prefetch_conformers([(mol, 7, None, 'X000')], max_workers=1)
+    def unexpected_embed(*args, **kwargs):
+      raise AssertionError('Matching molecule should use its prefetched conformer')
+    monkeypatch.setattr(rdkit_utils, '_embed', unexpected_embed)
+    assert rdkit_utils.get_random_conformer(Chem.Mol(mol), 7, None, 'X000') is not None
+  finally:
+    rdkit_utils.clear_prefetched_conformers()
+
+
 @pytest.mark.parametrize('smiles,label', [('F/C=C/F', 'E'), ('F/C=C\\F', 'Z')])
 @pytest.mark.parametrize('hydrogens', [False, True])
 @pytest.mark.parametrize('declared', [False, True])
