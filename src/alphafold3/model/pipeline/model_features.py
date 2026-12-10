@@ -360,7 +360,7 @@ def _remove_dropped_atoms_from_layouts(batch, drop):
 
 
 
-def _override_ref_conformers(batch, conformers, tokens=None):
+def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=False):
   """Replace ref_pos with another model's reference conformers, by atom name.
 
   AF3 (and so featurise_spec) takes reference coordinates from the CCD ideal
@@ -380,8 +380,15 @@ def _override_ref_conformers(batch, conformers, tokens=None):
   `conformers` maps a residue code to (atom_names, positions). Atoms whose names
   are absent (AF3's terminal OXT, which chai's conformers do not carry) keep the
   coordinates they already had.
+
+  own_residue_only: a token whose residue is not the restype's own code keeps its conformer -- boltz2's one-token
+  modified residue reads UNK but is its own component (boltz 2.2.1 data/parse/schema.py:645-795), and UNK's table
+  would rewrite the six atoms it shares by name.
   """
   from alphafold3.constants import residue_names
+  layout = batch.get('token_atoms_layout') if own_residue_only else None
+  if layout is not None:
+    layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
 
   pos = np.array(batch['ref_pos'])
   mask = np.asarray(batch['ref_mask'])
@@ -421,6 +428,8 @@ def _override_ref_conformers(batch, conformers, tokens=None):
     entry = conformers.get(code)
     if entry is None:
       continue
+    if layout is not None and str(layout.res_name[t, int(np.argmax(mask[t]))]) != code:
+      continue
     ref_names, ref_pos = entry
     lookup = {n: i for i, n in enumerate(ref_names)}
     for a in range(pos.shape[1]):
@@ -443,7 +452,8 @@ def _raw_last_conformer(batch):
     return 0
   last = int(uid[mask].max())
   tokens = np.nonzero(((uid == last) & mask).any(-1))[0].tolist()
-  return _override_ref_conformers(batch, boltz2_conformers.as_conformers(), tokens=tokens)
+  return _override_ref_conformers(batch, boltz2_conformers.as_conformers(), tokens=tokens,
+                                 own_residue_only=True)
 
 
 def _zero_msa(batch):
