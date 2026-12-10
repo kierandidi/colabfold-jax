@@ -2248,6 +2248,82 @@ def _pair_raw_hits_by_species(fold_input):
   return dataclasses.replace(fold_input, chains=tuple(new.get(c.id, c) for c in fold_input.chains))
 
 
+# chain ids of the free standard residues prepare_input turned into one-residue polymer chains (free_residue_one_token);
+# process-wide, set on every prepare_input call
+FREE_RESIDUE_CHAINS = frozenset()
+
+_FREE_AMINO_ACIDS = {'ALA': 'A', 'ARG': 'R', 'ASN': 'N', 'ASP': 'D', 'CYS': 'C', 'GLN': 'Q', 'GLU': 'E', 'GLY': 'G',
+                     'HIS': 'H', 'ILE': 'I', 'LEU': 'L', 'LYS': 'K', 'MET': 'M', 'PHE': 'F', 'PRO': 'P', 'SER': 'S',
+                     'THR': 'T', 'TRP': 'W', 'TYR': 'Y', 'VAL': 'V'}
+
+
+def _free_residues_as_polymers(fold_input):
+  """The Protenix family's free standard residue: one token, as a residue of its kind.
+
+  A ligand that is one standard amino acid or nucleotide (CCD GLU, TRP, A, DA, ...) gets its polymer type from its
+  CCD entry in Protenix's parser and is tokenised like a residue: one token, its own restype, is_protein / is_rna /
+  is_dna, every heavy atom kept (OXT, OP3) -- measured with genuine Protenix-v2's SampleDictToFeatures and
+  OpenDDE 1.1.0 / 2.0.0's (GLU 10 atoms, TRP 15, A 23, DA 22, one token each; GDP stays one token an atom). AF3
+  atomises every ligand. Here such a chain becomes a one-residue protein, RNA or DNA chain with no alignment; its MSA
+  column is put back to what the vendors give a ligand (_free_residue_msa). A free residue named in a declared bond
+  stays a ligand, as colabfold-cpp b671ae4 keeps it (its bonds came apart on one token).
+  """
+  global FREE_RESIDUE_CHAINS
+  from alphafold3.common import folding_input as fi
+  bonded = {str(e[0]) for pair in (getattr(fold_input, 'bonded_atom_pairs', None) or ()) for e in pair}
+  chains, free = [], set()
+  for c in fold_input.chains:
+    code = c.ccd_ids[0] if isinstance(c, fi.Ligand) and c.ccd_ids and len(c.ccd_ids) == 1 else None
+    if code is None or str(c.id) in bonded:
+      chains.append(c)
+    elif code in _FREE_AMINO_ACIDS:
+      chains.append(fi.ProteinChain(id=c.id, sequence=_FREE_AMINO_ACIDS[code], ptms=[], description=c.description,
+                                    unpaired_msa='', paired_msa='', templates=[]))
+    elif code in ('A', 'G', 'C', 'U'):
+      chains.append(fi.RnaChain(id=c.id, sequence=code, modifications=[], description=c.description, unpaired_msa=''))
+    elif code in ('DA', 'DG', 'DC', 'DT'):
+      chains.append(fi.DnaChain(id=c.id, sequence=code[1], modifications=[], description=c.description))
+    else:
+      chains.append(c)
+      continue
+    if chains[-1] is not c:
+      free.add(str(c.id))
+  FREE_RESIDUE_CHAINS = frozenset(free)
+  if not free:
+    return fold_input
+  import dataclasses
+  return dataclasses.replace(fold_input, chains=tuple(chains))
+
+
+def _free_residue_msa(batch, unk=20):
+  """A free residue kept on one token (_free_residues_as_polymers) is still a ligand to the vendors' MSA featuriser:
+  UNK in every row and in the profile, no deletions (genuine Protenix-v2 InferenceMSAFeaturizer.make_msa_feature)."""
+  layout = batch.get('token_atoms_layout')
+  if not FREE_RESIDUE_CHAINS or layout is None or 'msa' not in batch:
+    return batch
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  cols = np.flatnonzero(np.isin(layout.chain_id[:, 0].astype(str), list(FREE_RESIDUE_CHAINS)))
+  if not cols.size:
+    return batch
+  msa = np.array(batch['msa'], copy=True)
+  mask = np.array(batch['msa_mask'], copy=True)
+  live = np.flatnonzero(mask.any(-1))
+  msa[np.ix_(live, cols)] = unk
+  mask[np.ix_(live, cols)] = True
+  batch['msa'], batch['msa_mask'] = msa, mask
+  for key in ('deletion_matrix', 'deletion_mean'):
+    if key in batch:
+      v = np.array(batch[key], copy=True)
+      v[..., cols] = 0
+      batch[key] = v
+  if 'profile' in batch:
+    profile = np.array(batch['profile'], copy=True)
+    profile[cols] = 0.0
+    profile[cols, unk] = 1.0
+    batch['profile'] = profile
+  return batch
+
+
 def prepare_input(fold_input, spec):
   """The input-side conventions, applied before featurisation: a copy of `fold_input` as the model's featuriser sees it.
 
@@ -2298,6 +2374,10 @@ def prepare_input(fold_input, spec):
     # how this model reads its templates (altloc, modified residues, alignment, prefilter): template_policy
     from alphafold3.model.pipeline import template_policy
     fold_input = template_policy.apply(fold_input, knobs['templates'])
+  global FREE_RESIDUE_CHAINS
+  FREE_RESIDUE_CHAINS = frozenset()
+  if knobs.get('free_residue_one_token'):
+    fold_input = _free_residues_as_polymers(fold_input)
   if knobs.get('species_pair_raw_hits'):
     fold_input = _pair_raw_hits_by_species(fold_input)
   cap = knobs.get('of3_main_msa')
@@ -2656,6 +2736,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _of3_msa_rows(batch, fold_input)
   if knobs.get('native_nonprotein_msa'):
     _native_nonprotein_msa(batch)
+  if knobs.get('free_residue_one_token'):
+    _free_residue_msa(batch)
   if knobs.get('complex_msa_profile'):
     _complex_msa_profile(batch)
   if knobs.get('esm_deletion_mean'):

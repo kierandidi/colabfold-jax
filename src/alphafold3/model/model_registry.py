@@ -1052,6 +1052,10 @@ for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
 # boltz-2 and intellifold-2 group chains by (entity type, sequence): modifications do not split an entity
 for _m in ('boltz2', 'intellifold2'):
   _FEATURISE.setdefault(_m, {})['entity_key'] = 'kind'
+# the protenix family's parser gives a free standard amino acid or nucleotide its polymer type and one token
+# (model_features._free_residues_as_polymers)
+for _m in ('protenix2', 'mol1', 'opendde', 'opendde_v2'):
+  _FEATURISE.setdefault(_m, {})['free_residue_one_token'] = True
 
 
 # TERMINAL ATOMS. of3 removes them explicitly and says why:
