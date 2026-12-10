@@ -2022,13 +2022,48 @@ def _native_rng(batch, seed, pair_channel, fold_input, mc_apply_rate=None):
   batch['px_grid'] = np.asarray(protenix_rng.grid_size(n_tok * n_tok * pair_channel, sms, tps), np.int32)
 
 
-def _ligand_bonded_residues(fold_input):
-  """(chain_id, res_id) of every polymer residue a declared bond ties to a ligand."""
+# the elements OpenFold3 keeps a bond to: any other ligand atom is a metal, whose bonds it drops before tokenising
+_OF3_NONMETALS = frozenset(('B', 'C', 'N', 'O', 'F', 'SI', 'P', 'S', 'CL', 'AS', 'SE', 'BR', 'I'))
+
+
+def _ligand_atom_element(fold_input, ccd, end):
+  """The element of a declared bond's ligand end, from its component's CCD entry; None when it cannot be told."""
+  from alphafold3.common import folding_input as fi
+  chain = next((c for c in fold_input.chains if c.id == end[0]), None)
+  if not isinstance(chain, fi.Ligand):
+    return None
+  if chain.ccd_ids:
+    if not 0 < int(end[1]) <= len(chain.ccd_ids):
+      return None
+    entry = ccd.get(chain.ccd_ids[int(end[1]) - 1]) or {}
+    for name, sym in zip(entry.get('_chem_comp_atom.atom_id', ()), entry.get('_chem_comp_atom.type_symbol', ())):
+      if name == end[2]:
+        return str(sym).upper()
+    return None
+  # a SMILES ligand's atoms are named element + counter
+  import re
+  m = re.match(r'[A-Za-z]+', str(end[2]))
+  return m.group(0).upper() if m else None
+
+
+def _ligand_bonded_residues(fold_input, rule=True):
+  """(chain_id, res_id) of every polymer residue a declared bond ties to a ligand.
+
+  rule 'of3': OpenFold3's tokeniser (openfold3 0.5.0 core/data/primitives/structure/tokenization.py:90-136,182-209)
+  atomises a canonical residue joined to another residue by a non-peptide, non-phosphodiester bond, after its query
+  parser has dropped a bond to a metal -- so a bond to a metal atom atomises nothing.
+  """
   polymers = {c.id for c in fold_input.chains if type(c).__name__ in ('ProteinChain', 'RnaChain', 'DnaChain')}
+  ccd = None
+  if rule == 'of3':
+    from alphafold3.constants import chemical_components
+    ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   out = set()
   for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
     if (a[0] in polymers) != (b[0] in polymers):
-      poly = a if a[0] in polymers else b
+      poly, lig = (a, b) if a[0] in polymers else (b, a)
+      if rule == 'of3' and _ligand_atom_element(fold_input, ccd, lig) not in _OF3_NONMETALS:
+        continue
       out.add((str(poly[0]), int(poly[1])))
   return frozenset(out)
 
@@ -2146,7 +2181,8 @@ def prepare_input(fold_input, spec):
   from alphafold3.structure import chemical_components as struc_chem_comps
   struc_chem_comps.UNK_AS_GLY = 'ALA' if knobs.get('ccd_unk') == 'cb' else not knobs.get('ccd_unk')
   af3_features.ATOMIZED_RESIDUES = (
-      (_ligand_bonded_residues(fold_input) if knobs.get('atomize_ligand_bonded') else frozenset())
+      (_ligand_bonded_residues(fold_input, knobs['atomize_ligand_bonded']) if knobs.get('atomize_ligand_bonded')
+       else frozenset())
       | (_unknown_residues(fold_input) if knobs.get('atomize_unknown') else frozenset())
       | (_mse_residues(fold_input) if knobs.get('atomize_mse') else frozenset()))
   from alphafold3.model.pipeline import pipeline as af3_pipeline
@@ -2411,8 +2447,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _mark_modified_residues(batch, fold_input, unknown_restype=True)
     _modified_self_bonds(batch, fold_input)
 
-  if knobs.get('atomize_ligand_bonded'):
-    _ligand_bonded_units(batch, fold_input)
+  if knobs.get('atomize_ligand_bonded') and knobs['atomize_ligand_bonded'] != 'of3':
+    _ligand_bonded_units(batch, fold_input)        # atomworks' pn_unit move; OpenFold3 keeps the residue in its chain
   if knobs.get('atomized_backbone_bonds'):
     _atomized_backbone_bonds(batch, fold_input, mode=knobs['atomized_backbone_bonds'])
   if knobs.get('declared_polymer_bonds'):
@@ -3167,10 +3203,10 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
         break
   # a backbone link is a single bond
   _add_token_bonds(batch, wanted, 1)
-  if not atomized or mode in ('esm', 'both_atomized', 'protenix'):
+  if not atomized or mode in ('esm', 'protenix'):
     return batch
   # a standard residue atomised for its ligand bond (features.ATOMIZED_RESIDUES) has no bonds of its own in AF3's table:
-  # its CCD bonds, by order
+  # its CCD bonds, by order (of3's token_bonds keep them too: both ends are atomised)
   from alphafold3.constants import chemical_components
   ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   order_code = {'SING': 1, 'DOUB': 2, 'TRIP': 3, 'AROM': 4}

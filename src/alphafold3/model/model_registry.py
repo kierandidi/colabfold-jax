@@ -1072,6 +1072,9 @@ for _m in ('openfold3', 'openbind0'):
   # ...but a CCD ligand that IS a standard residue (a free GLU, TRP, AMP 'A', DA) reads its own type, since of3 types
   # every token by its residue name (model_features._ligand_residue_restype)
   _FEATURISE.setdefault(_m, {})['ligand_residue_restype'] = True
+  # of3's tokeniser atomises a canonical residue bonded to a glycan, ligand or crosslinker (not to a metal), and keeps
+  # it in its own chain (model_features._ligand_bonded_residues 'of3')
+  _FEATURISE.setdefault(_m, {})['atomize_ligand_bonded'] = 'of3'
   # of3 MSA has no DNA query rows (gap everywhere, zero profile), and its token_bonds link two consecutive atomised
   # residues (SAR4-MVA5) but never an atomised residue to a standard neighbour
   if not os.environ.get('AF3_NO_OF3_DNA_GAP'):
