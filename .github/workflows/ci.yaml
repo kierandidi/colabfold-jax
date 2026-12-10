@@ -56,6 +56,7 @@ jobs:
     - name: Run annotated API and JSON compatibility regressions
       run: |
         uv run --no-sync python -m pytest -q src/alphafold3/common \
+          src/alphafold3/data/pipeline_test.py \
           src/alphafold3/model/pipeline/json_compatibility_test.py \
           src/alphafold3/model/pipeline/model_features_test.py \
           src/alphafold3/model/pipeline/template_policy_test.py \
