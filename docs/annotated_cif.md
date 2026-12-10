@@ -275,3 +275,9 @@ requires both endpoints to be atomized, annotated nucleic links that are neither
 ordinary backbone adjacency nor bonds between two atomized residues are refused
 with their named endpoints. They are not silently omitted or used to force a
 different tokenization from the native model.
+
+An annotated RNA or DNA chain whose component sequence is entirely `N` or
+entirely `DN` is refused with its chain ID. Native structure cleanup removes
+such wholly unknown chains; allowing one through would silently omit its atoms
+or fail later with an empty structure. Mixed known/unknown sequences and chains
+with identified modified nucleotide components retain their existing behavior.

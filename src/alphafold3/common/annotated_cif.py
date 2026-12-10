@@ -1123,6 +1123,13 @@ def annotated_cif_to_input(
         cif.serialize(), ccd=chemical_components.Ccd(user_ccd=user_ccd),
         strict_polymer_types=True, fix_mse_residues=False,
     )
+    unknown_nucleic = [chain.id for chain in (*fold_input.rna_chains, *fold_input.dna_chains)
+                       if set(chain.to_ccd_sequence()) in ({"N"}, {"DN"})]
+    if unknown_nucleic:
+        raise ValueError(
+            f"Entirely unknown nucleic sequence in chains {sorted(unknown_nucleic)}: "
+            "native structure cleanup would remove these chains; supply identified nucleotide components"
+        )
     fold_input = dataclasses.replace(
         fold_input, name=name or path.stem, user_ccd=user_ccd,
         rng_seeds=tuple(int(seed) for seed in rng_seeds) if rng_seeds is not None else fold_input.rng_seeds,
