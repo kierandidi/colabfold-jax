@@ -735,6 +735,96 @@ def mol1_rebuild_cterminal_oxygens(struc: structure.Structure) -> structure.Stru
   return struc.copy_and_update_coords(coords) if changed else struc
 
 
+def _carbonyl_frame(carbon, alpha_carbon, oxygen):
+  """OpenDDE's _local_coordinate_frame: an orthonormal frame on C->CA and the part of C->O normal to it."""
+  ca = alpha_carbon - carbon
+  n = np.linalg.norm(ca)
+  if not np.isfinite(n) or n < 1e-6:
+    return None
+  ca = ca / n
+  ox = oxygen - carbon
+  ox = ox - np.dot(ox, ca) * ca
+  n = np.linalg.norm(ox)
+  if not np.isfinite(n) or n < 1e-6:
+    return None
+  ox = ox / n
+  return np.column_stack((ca, ox, np.cross(ca, ox)))
+
+
+def opendde_repair_terminal_oxt(struc: structure.Structure, ref_positions: np.ndarray, ref_mask: np.ndarray,
+                                ref_names: np.ndarray, asym_id: np.ndarray, residue_index: np.ndarray
+                                ) -> structure.Structure:
+  """OpenDDE's written C-termini (opendde 1.1.1 / 2.0.0 data/utils.py _repair_terminal_oxt_coordinates).
+
+  OpenDDE can place a chain's OXT far from its carbon, and rebuilds it before writing: for each PROTEIN chain's last
+  residue with exactly one CA, C, O and OXT, none of C/O/OXT bonded outside the residue, all four reference atoms
+  present and finite, the OXT is left alone when C-OXT is 1.0-1.7 A and O-OXT at least 1.8 A; otherwise, if C-CA is
+  1.3-1.7 A and C-O 1.0-1.5 A, it is placed at C + R (refOXT - refC) with R = pred_frame @ ref_frame.T over the C/CA/O
+  frames (_carbonyl_frame), when the reference's own C-OXT and O-OXT pass the same bounds. O is never moved. A ligand
+  (a free amino acid included) is not a protein chain there, so it is not repaired.
+
+  ref_positions/ref_mask/ref_names: the batch's reference conformer, [tokens, slots, ...]; asym_id/residue_index: the
+  tokens', so a chain's terminal residue finds its reference atoms by name.
+  """
+  names = np.asarray(struc.atom_name)
+  chains = np.asarray(struc.chain_id)
+  res = np.asarray(struc.res_id)
+  coords = np.array(struc.coords, dtype=np.float32)
+  # atoms bonded to an atom outside their own residue
+  external = set()
+  bonds = struc.bonds
+  if len(bonds.from_atom_key):
+    index = {int(k): i for i, k in enumerate(np.asarray(struc.atom_key))}
+    for a, b in zip(bonds.from_atom_key, bonds.dest_atom_key):
+      i, j = index.get(int(a)), index.get(int(b))
+      if i is None or j is None or (chains[i], res[i]) == (chains[j], res[j]):
+        continue
+      external.update((i, j))
+  changed = False
+  ctypes = np.asarray(struc.chain_type)
+  for c, chain in enumerate(struc.chains):
+    in_chain = np.flatnonzero(chains == chain)
+    if not in_chain.size or ctypes[in_chain[0]] not in mmcif_names.PEPTIDE_CHAIN_TYPES:
+      continue
+    last_res = res[in_chain].max()
+    terminal = in_chain[res[in_chain] == last_res]
+    pos = {}
+    for n in ('CA', 'C', 'O', 'OXT'):
+      hits = terminal[names[terminal] == n]
+      if hits.size != 1:
+        break
+      pos[n] = int(hits[0])
+    if len(pos) != 4 or external & {pos['C'], pos['O'], pos['OXT']}:
+      continue
+    tokens = np.flatnonzero((asym_id == c + 1) & (residue_index == last_res))
+    ref = {}
+    for t in tokens:
+      for slot in np.flatnonzero(ref_mask[t]):
+        ref.setdefault(str(ref_names[t, slot]), ref_positions[t, slot])
+    if not {'C', 'CA', 'O', 'OXT'} <= set(ref):
+      continue
+    r_c, r_ca, r_o, r_oxt = (np.asarray(ref[n], np.float64) for n in ('C', 'CA', 'O', 'OXT'))
+    if not np.all(np.isfinite([r_c, r_ca, r_o, r_oxt])):
+      continue
+    p_c, p_ca, p_o, p_oxt = (coords[pos[n]].astype(np.float64) for n in ('C', 'CA', 'O', 'OXT'))
+    if not np.all(np.isfinite([p_c, p_ca, p_o])):
+      continue
+    c_oxt, o_oxt = np.linalg.norm(p_oxt - p_c), np.linalg.norm(p_oxt - p_o)
+    if np.isfinite(c_oxt) and 1.0 <= c_oxt <= 1.7 and np.isfinite(o_oxt) and o_oxt >= 1.8:
+      continue
+    if not (1.3 <= np.linalg.norm(p_ca - p_c) <= 1.7 and 1.0 <= np.linalg.norm(p_o - p_c) <= 1.5):
+      continue
+    pred_frame, ref_frame = _carbonyl_frame(p_c, p_ca, p_o), _carbonyl_frame(r_c, r_ca, r_o)
+    if pred_frame is None or ref_frame is None:
+      continue
+    ref_c_oxt = r_oxt - r_c
+    if not (1.0 <= np.linalg.norm(ref_c_oxt) <= 1.7 and np.linalg.norm(r_oxt - r_o) >= 1.8):
+      continue
+    coords[pos['OXT']] = p_c + (pred_frame @ ref_frame.T) @ ref_c_oxt
+    changed = True
+  return struc.copy_and_update_coords(coords) if changed else struc
+
+
 def protenix_ptm_iptm(tm_global: np.ndarray, has_frame: np.ndarray,
                       asym_id: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   """The Protenix family's pTM and ipTM (protenix/model/sample_confidence.py).

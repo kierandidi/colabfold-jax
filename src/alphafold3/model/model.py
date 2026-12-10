@@ -1654,6 +1654,14 @@ class Model(hk.Module):
           executor.map(confidences.fraction_disordered, pred_structures)
       )
 
+    if model_name in ('opendde', 'opendde_v2'):
+      # the reference conformer OpenDDE rebuilds a stray terminal OXT from (opendde_repair_terminal_oxt)
+      ref = batch.ref_structure  # pyrefly: ignore[missing-attribute]
+      chars = np.asarray(ref.atom_name_chars)[:num_tokens]
+      opendde_reference = (
+          np.asarray(ref.positions)[:num_tokens], np.asarray(ref.mask).astype(bool)[:num_tokens],
+          np.vectorize(lambda *cs: ''.join(chr(int(c) + 32) for c in cs if c).strip(), otypes=[str])(
+              *np.moveaxis(chars, -1, 0)))
     for idx, pred_structure in enumerate(pred_structures):
       ranking_score = (
           # helixfold3's ranking_confidence (helixfold/model/utils.py)
@@ -1670,6 +1678,9 @@ class Model(hk.Module):
         pred_structure = confidences.helixfold3_written_atoms(pred_structure)
       if model_name == 'mol1':
         pred_structure = confidences.mol1_rebuild_cterminal_oxygens(pred_structure)
+      if model_name in ('opendde', 'opendde_v2'):
+        pred_structure = confidences.opendde_repair_terminal_oxt(
+            pred_structure, *opendde_reference, asym_ids, res_ids)
       yield InferenceResult(
           predicted_structure=pred_structure,
           numerical_data={
