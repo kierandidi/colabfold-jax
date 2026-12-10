@@ -1243,7 +1243,9 @@ class Model(hk.Module):
     # second compile of the trunk -- before reaching the confidence head. That
     # is why scoring appeared to take 31.8 s on a cold T4 while the confidence
     # head itself is 81 ms warm: almost none of it was the head.
-    if stage in ('heads', 'score'):
+    # Conditioning also reuses a supplied trunk; without one, compute it below.
+    if (stage in ('heads', 'score')
+        or (stage == 'diff_cond' and recycle_carry is not None)):
       if recycle_carry is None:
         raise ValueError(f"stage={stage!r} needs the trunk's embeddings")
       embeddings = {**embeddings, **recycle_carry}

@@ -52,3 +52,9 @@ jobs:
 
     - name: Run CPU-only tests
       run: uv run python run_alphafold_data_test.py
+
+    - name: Run staged model and cache regressions
+      run: |
+        uv run --no-sync python -m pytest -q \
+          src/alphafold3/model/model_stages_test.py \
+          src/alphafold3/model/esm_cache_test.py
