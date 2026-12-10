@@ -403,6 +403,50 @@ def _is_amide_product_nitrogen(array: AtomArray, nitrogen: int) -> bool:
   return False
 
 
+def _hydrogens_match_reference(array: AtomArray, reference: AtomArray, indices: Sequence[int]) -> bool:
+  """Validate non-leaving H with complete named heavy-parent neighborhoods."""
+  if not indices:
+    return True
+  if array.bonds is None or reference.bonds is None:
+    return False
+  if ('is_leaving_atom' not in reference.get_annotation_categories()
+      or reference.is_leaving_atom.dtype != np.bool_):
+    return False
+  positions = get_all_residue_positions(array)
+  names = {str(name): i for i, name in enumerate(reference.atom_name)}
+  bond_order = {
+    BondType.SINGLE: 1, BondType.DOUBLE: 2, BondType.TRIPLE: 3, BondType.QUADRUPLE: 4,
+    BondType.AROMATIC_SINGLE: 1, BondType.AROMATIC_DOUBLE: 2, BondType.AROMATIC_TRIPLE: 3,
+    BondType.AROMATIC: 1.5, BondType.COORDINATION: 0,
+  }
+  def valence(atoms, index):
+    return sum(bond_order.get(order, np.nan) for order in atoms.bonds.get_bonds(index)[1])
+  for index in indices:
+    ref_index = names[str(array.atom_name[index])]
+    # Missing reaction endpoints cannot establish a new terminus. Conditional
+    # leaving H requires an authored CCD definition, not a catalogue fallback.
+    if reference.is_leaving_atom[ref_index]:
+      return False
+    parent, order = array.bonds.get_bonds(index)
+    ref_parent, ref_order = reference.bonds.get_bonds(ref_index)
+    if (len(parent) != 1 or len(ref_parent) != 1
+        or order[0] != BondType.SINGLE or ref_order[0] != BondType.SINGLE):
+      return False
+    parent, ref_parent = int(parent[0]), int(ref_parent[0])
+    required = {(str(reference.atom_name[j]), int(order))
+                for j, order in zip(*reference.bonds.get_bonds(ref_parent), strict=True)
+                if reference.element[j] not in ('H', 'D', 'T')}
+    observed = {(str(array.atom_name[j]), int(order))
+                for j, order in zip(*array.bonds.get_bonds(parent), strict=True)
+                if positions[j] == positions[index] and array.element[j] not in ('H', 'D', 'T')}
+    if (positions[parent] != positions[index]
+        or array.atom_name[parent] != reference.atom_name[ref_parent]
+        or not required.issubset(observed)
+        or not valence(array, parent) <= valence(reference, ref_parent)):
+      return False
+  return True
+
+
 def _validate_structure_chemistry(array, block, charges):
   """Refuse authored chemistry the model's canonical CCD would replace."""
   ccd_entries = build_ccd_entries_from_cif_block(block, on_mismatch='ignore') if block is not None else {}
@@ -468,10 +512,11 @@ def _validate_structure_chemistry(array, block, charges):
       )
 
   for code, fields in atom_site_chemistry.items():
-    references = (ccd_entries[code],) if code in ccd_entries else _catalogue_references(code)
+    references = (ccd_entries[code],) if code in ccd_entries else _catalogue_references(code, include_hydrogens=True)
     if not references:
       # An unknown custom component is constructed from its observed atoms.
       continue
+    hydrogen_context_unverified = False
     for reference in references:
       atoms = {str(name): i for i, name in enumerate(reference.atom_name)}
       if all(
@@ -488,8 +533,20 @@ def _validate_structure_chemistry(array, block, charges):
         )
         for index, name, element, charge in fields
       ):
+        # The field predicate fixes charge authority; H admission also requires
+        # a supported local attachment in the actual inter-residue graph.
+        if code not in ccd_entries and not _hydrogens_match_reference(
+          array, reference, [index for index, _, element, _ in fields if element.upper() in ('H', 'D', 'T')]
+        ):
+          hydrogen_context_unverified = True
+          continue
         break
     else:
+      if hydrogen_context_unverified:
+        raise ValueError(
+          f'Cannot validate catalogue hydrogen context for {code}; '
+          'supply a complete supported CCD definition for terminal, altered or incomplete chemistry'
+        )
       raise ValueError(
         f"atom_site chemistry for {code} conflicts with its component definition; "
         "supply a complete supported CCD definition for altered chemistry"

@@ -16,6 +16,108 @@ from biotite.structure.io.pdb import PDBFile
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 
 
+@pytest.mark.parametrize('case', [
+    'non_leaving_reference', 'authored_terminal', 'coordinate_only_terminal',
+    'internal', 'internal_extra_h', 'swapped_h', 'cross_residue_h',
+    'double_h_bond', 'missing_h_parent', 'missing_heavy_neighbor', 'missing_remote_heavy', 'unknown_parent_bond',
+    'missing_previous_c', 'extra_h_missing_previous_c', 'extra_h_missing_ca',
+    'unknown_h_name', 'h_element', 'h_isotope', 'h_charge', 'parent_charge',
+    'lys_implicit_charge', 'lys_explicit_charge', 'lys_zero_charge', 'lys_changed_charge',
+    'arg_explicit_charge', 'nh4_explicit_charge', 'nh4_zero_charge', 'phe_aromatic',
+])
+def test_catalogue_hydrogens_require_parent_attachment_and_valence(case):
+  from alphafold3.common import structure_io
+  from atomworks.io.utils.ccd import get_ccd_component_from_biotite
+  from biotite.structure import BondType
+  code = {'lys': 'LYS', 'arg': 'ARG', 'nh4': 'NH4', 'phe': 'PHE'}.get(case.split('_')[0], 'ALA')
+  reference = get_ccd_component_from_biotite(code).copy()
+  atoms = reference.copy()
+  if case not in ('authored_terminal', 'coordinate_only_terminal'):
+    atoms = atoms[~((atoms.element == 'H') & atoms.is_leaving_atom)]
+  atoms.chain_id[:] = 'A'
+  atoms.res_id[:] = 1
+  if case in ('internal', 'internal_extra_h', 'cross_residue_h', 'missing_previous_c',
+              'extra_h_missing_previous_c', 'extra_h_missing_ca'):
+    first = atoms[~np.isin(atoms.atom_name, ('OXT', 'HXT'))]
+    second = reference[reference.atom_name != 'HXT'] if case in (
+        'internal_extra_h', 'extra_h_missing_previous_c', 'extra_h_missing_ca') else atoms
+    second = second.copy()
+    second.chain_id[:] = 'A'
+    second.res_id[:] = 2
+    atoms = concatenate([first, second])
+    carbon = int(np.flatnonzero((atoms.res_id == 1) & (atoms.atom_name == 'C'))[0])
+    nitrogen = int(np.flatnonzero((atoms.res_id == 2) & (atoms.atom_name == 'N'))[0])
+    atoms.bonds.add_bond(carbon, nitrogen, BondType.SINGLE)
+    if case in ('missing_previous_c', 'extra_h_missing_previous_c'):
+      atoms = atoms[~((atoms.res_id == 1) & (atoms.atom_name == 'C'))]
+    elif case == 'extra_h_missing_ca':
+      atoms = atoms[~((atoms.res_id == 2) & np.isin(atoms.atom_name, ('CA', 'HA')))]
+  def index(name, residue=1):
+    return int(np.flatnonzero((atoms.atom_name == name) & (atoms.res_id == residue))[0])
+  if case == 'swapped_h':
+    atoms.bonds.remove_bond(index('N'), index('H'))
+    atoms.bonds.remove_bond(index('CB'), index('HB1'))
+    atoms.bonds.add_bond(index('CB'), index('H'), BondType.SINGLE)
+    atoms.bonds.add_bond(index('N'), index('HB1'), BondType.SINGLE)
+  elif case == 'cross_residue_h':
+    for residue in (1, 2):
+      atoms.bonds.remove_bond(index('N', residue), index('H', residue))
+      atoms.bonds.add_bond(index('N', 3 - residue), index('H', residue), BondType.SINGLE)
+  elif case == 'double_h_bond':
+    atoms.bonds.add_bond(index('N'), index('H'), BondType.DOUBLE)
+  elif case == 'unknown_parent_bond':
+    atoms.bonds.add_bond(index('N'), index('CA'), BondType.ANY)
+  elif case == 'missing_h_parent':
+    atoms = atoms[atoms.atom_name != 'N']
+  elif case == 'missing_heavy_neighbor':
+    atoms = atoms[~np.isin(atoms.atom_name, ('CA', 'HA'))]
+  elif case == 'missing_remote_heavy':
+    atoms = atoms[atoms.atom_name != 'O']
+  elif case == 'unknown_h_name':
+    atoms.atom_name[index('H')] = 'HXEX'
+  elif case in ('h_element', 'h_isotope'):
+    atoms.element[index('H')] = 'C' if case == 'h_element' else 'D'
+  charges = [None] * len(atoms)
+  if case.endswith('explicit_charge'):
+    charges = list(map(int, atoms.charge))
+  elif case == 'h_charge':
+    charges[index('H')] = 1
+  elif case == 'parent_charge':
+    charges[index('N')] = 1
+  elif case in ('lys_zero_charge', 'lys_changed_charge'):
+    charges[index('NZ')] = 0 if case == 'lys_zero_charge' else 2
+  elif case == 'nh4_zero_charge':
+    charges[index('N')] = 0
+  accepted = case in ('non_leaving_reference', 'authored_terminal', 'internal', 'missing_remote_heavy', 'lys_implicit_charge',
+                      'lys_explicit_charge', 'arg_explicit_charge', 'nh4_explicit_charge', 'phe_aromatic')
+  block = None
+  if case == 'authored_terminal':
+    block = CIFFile.deserialize(atom_array_to_file(atoms, config=CIFWriteConfig(
+        include_entity_categories=True, ccd_entries={code: reference}))).block
+  original = atoms.copy()
+  if accepted:
+    structure_io._validate_structure_chemistry(atoms, block, charges)
+  else:
+    with pytest.raises(ValueError, match='atom_site chemistry|Cannot validate catalogue hydrogen context'):
+      structure_io._validate_structure_chemistry(atoms, block, charges)
+  for field in ('coord', 'charge', 'atom_name', 'element'):
+    np.testing.assert_array_equal(getattr(atoms, field), getattr(original, field))
+  np.testing.assert_array_equal(atoms.bonds.as_array(), original.bonds.as_array())
+
+
+@pytest.mark.parametrize('flags', ['absent', 'unknown'])
+def test_catalogue_hydrogen_requires_supported_leaving_flags(flags):
+  from alphafold3.common import structure_io
+  reference = structure_io._catalogue_references('ALA', include_hydrogens=True)[0].copy()
+  atoms = reference[~((reference.element == 'H') & reference.is_leaving_atom)]
+  indices = list(map(int, np.flatnonzero(atoms.element == 'H')))
+  if flags == 'absent':
+    reference.del_annotation('is_leaving_atom')
+  else:
+    reference.set_annotation('is_leaving_atom', np.full(len(reference), '?'))
+  assert not structure_io._hydrogens_match_reference(atoms, reference, indices)
+
+
 def _source(tmp_path, suffix='.cif'):
   atoms = residue('ALA')
   atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
