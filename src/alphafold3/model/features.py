@@ -128,6 +128,11 @@ jax.tree_util.register_dataclass(
 )
 
 
+# chain_id -> what decides that chain's entity, for the models whose lab does not use AF3's rule (the residue names,
+# so the kind and the modifications both count); process-wide, set per model by model_features.prepare_input
+ENTITY_KEYS = {}
+
+
 def _compute_asym_entity_and_sym_id(
     all_tokens: atom_layout.AtomLayout,
 ) -> Chains:
@@ -151,7 +156,8 @@ def _compute_asym_entity_and_sym_id(
     if chain_id not in seen_chain_ids:
       asym_id = len(seen_chain_ids) + 1
       seen_chain_ids.add(chain_id)
-      seq = ','.join(all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
+      seq = ENTITY_KEYS.get(chain_id) or ','.join(
+          all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
       if seq not in seq_to_entity_id_sym_id:
         entity_id = len(seq_to_entity_id_sym_id) + 1
         sym_id = 1
@@ -547,19 +553,29 @@ class MSA:
           paired_a3m = paired_msa_by_chain_id[b_chain_id]
         # If we generated the MSA ourselves, it is already deduplicated. If it
         # is user-provided, keep it as is to prevent destroying desired pairing.
-        unpaired_msa = msa_module.Msa.from_a3m(
-            query_sequence=sequence,
-            chain_poly_type=chain_type,
-            a3m=unpaired_a3m,
-            deduplicate=False,
-        )
+        # An alignment whose first row is not the chain or whose rows differ in
+        # aligned width is refused (Msa's own checks), naming the chain.
+        try:
+          unpaired_msa = msa_module.Msa.from_a3m(
+              query_sequence=sequence,
+              chain_poly_type=chain_type,
+              a3m=unpaired_a3m,
+              deduplicate=False,
+          )
+          msa_features = unpaired_msa.featurize()
+        except (ValueError, msa_module.Error) as e:
+          raise ValueError(f'chain {b_chain_id}: unpairedMsa: {e}') from e
 
-        paired_msa = msa_module.Msa.from_a3m(
-            query_sequence=sequence,
-            chain_poly_type=chain_type,
-            a3m=paired_a3m,
-            deduplicate=False,
-        )
+        try:
+          paired_msa = msa_module.Msa.from_a3m(
+              query_sequence=sequence,
+              chain_poly_type=chain_type,
+              a3m=paired_a3m,
+              deduplicate=False,
+          )
+          all_seqs_msa_features = paired_msa.featurize()
+        except (ValueError, msa_module.Error) as e:
+          raise ValueError(f'chain {b_chain_id}: pairedMsa: {e}') from e
       else:
         unpaired_msa = msa_module.Msa.from_empty(
             query_sequence='-' * len(sequence),
@@ -569,9 +585,9 @@ class MSA:
             query_sequence='-' * len(sequence),
             chain_poly_type=mmcif_names.PROTEIN_CHAIN,
         )
+        msa_features = unpaired_msa.featurize()
+        all_seqs_msa_features = paired_msa.featurize()
 
-      msa_features = unpaired_msa.featurize()
-      all_seqs_msa_features = paired_msa.featurize()
       _species_by_row_if_unnamed(all_seqs_msa_features)
 
       msa_features = msa_features | {  # pyrefly: ignore[unsupported-operation]
@@ -1400,6 +1416,64 @@ def _ccd_bond_orders(
       code = _MMCIF_VALUE_ORDER_TO_BOND_ORDER.get(order, BOND_ORDER_OTHER)
     orders[tuple(sorted((a, b)))] = code
   return orders
+
+
+# the elements RDKit types without a metal: a component holding any other is left to its CCD flags
+_RDKIT_ORGANIC = frozenset(('H', 'D', 'B', 'C', 'N', 'O', 'F', 'SI', 'P', 'S', 'CL', 'AS', 'SE', 'BR', 'TE', 'I'))
+
+
+@functools.lru_cache(maxsize=1024)
+def rdkit_ccd_bond_orders(
+    ccd: chemical_components.Ccd, res_name: str
+) -> Mapping[tuple[str, str], int] | None:
+  """{(atom_a, atom_b) sorted: bond-order code} for one CCD component, as RDKit types it.
+
+  Boltz-2 reads its bond types off an RDKit mol of the component (boltz 2.2.1
+  data/parse/schema.py:766, `bond.GetBondType()` on its mols/), so a bond is
+  AROMATIC where RDKit's aromaticity model says so -- not where the CCD's
+  pdbx_aromatic_flag does, which is N on uracil, guanine's six-membered ring and
+  a pyridone. The mol is built from the CCD's atoms (hydrogens included, as the
+  dictionary lists them), charges and value orders alone and sanitised. None for
+  a component without a CCD entry, with an element outside RDKit's organic set
+  (a metal complex), or that RDKit cannot sanitise: the caller keeps the CCD's
+  flags for those.
+  """
+  from rdkit import Chem
+  ccd_cif = ccd.get(res_name)
+  if not ccd_cif:
+    return None
+  names = ccd_cif.get('_chem_comp_atom.atom_id', ())
+  elements = ccd_cif.get('_chem_comp_atom.type_symbol', ())
+  charges = ccd_cif.get('_chem_comp_atom.charge', ('0',) * len(names))
+  if not names or any(e.upper() not in _RDKIT_ORGANIC for e in elements):
+    return None
+  mol = Chem.RWMol()
+  index = {}
+  for name, element, charge in zip(names, elements, charges, strict=False):
+    symbol = 'H' if element.upper() == 'D' else element.capitalize()
+    atom = Chem.Atom(symbol)
+    try:
+      atom.SetFormalCharge(int(charge))
+    except ValueError:
+      pass
+    atom.SetNoImplicit(True)
+    index[name] = mol.AddAtom(atom)
+  rdkit_order = {'SING': Chem.BondType.SINGLE, 'DOUB': Chem.BondType.DOUBLE,
+                 'TRIP': Chem.BondType.TRIPLE}
+  atom_1 = ccd_cif.get('_chem_comp_bond.atom_id_1', ())
+  atom_2 = ccd_cif.get('_chem_comp_bond.atom_id_2', ())
+  value_order = ccd_cif.get('_chem_comp_bond.value_order', ())
+  for a, b, order in zip(atom_1, atom_2, value_order, strict=False):
+    if a in index and b in index:
+      mol.AddBond(index[a], index[b], rdkit_order.get(order, Chem.BondType.SINGLE))
+  try:
+    Chem.SanitizeMol(mol)
+  except Exception:  # pylint: disable=broad-except
+    return None
+  code = {Chem.BondType.SINGLE: BOND_ORDER_SINGLE, Chem.BondType.DOUBLE: BOND_ORDER_DOUBLE,
+          Chem.BondType.TRIPLE: BOND_ORDER_TRIPLE, Chem.BondType.AROMATIC: BOND_ORDER_AROMATIC}
+  return {tuple(sorted((names[bond.GetBeginAtomIdx()], names[bond.GetEndAtomIdx()]))):
+          code.get(bond.GetBondType(), BOND_ORDER_OTHER) for bond in mol.GetBonds()}
 
 
 def _bond_orders_for_layout(

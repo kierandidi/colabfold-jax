@@ -692,6 +692,15 @@ class ConfidenceHead(hk.Module):
         'tmscore_adjusted_pae_global': tmscore_adjusted_pae_global,
         'tmscore_adjusted_pae_interface': tmscore_adjusted_pae_interface,
     })
+    if self.global_config.model == 'chai1':
+      # chai-lab's ipTM takes d0 from the tokens OUTSIDE the anchor row's chain (chai_lab 0.6.1 ranking/ptm.py:
+      # interface_ptm -> _compute_ptm, key_res_mask = ~query chain), where AF3's global term takes it from all
+      # tokens: the TM term of row i at d0(number of real tokens not on i's chain)
+      other_chain = (asym_id[:, None] != asym_id[None, :]) & pair_mask_bool
+      num_other = jnp.maximum(jnp.sum(other_chain, axis=-1), 19).astype(jnp.float32)
+      d0 = 1.24 * (num_other - 15) ** (1.0 / 3) - 1.8
+      pae_outputs['tmscore_adjusted_pae_others'] = jnp.sum(
+          pae_probs / (1 + jnp.square(bin_centers[None, None, :]) / jnp.square(d0[:, None, None])), axis=-1)
     single_act = single_act.astype('float32')
 
     # pLDDT

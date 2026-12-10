@@ -107,6 +107,10 @@ OPENDDE_SETTINGS = (
     ('evoformer.template.template_stack.pair_attention.num_head', 2),  # template tri-att, 64/32
     ('heads.confidence.pairformer.pair_attention.num_head', 12),  # confidence pairformer (c_z=384)
     ('heads.distogram.num_bins', 96),                             # OpenDDE no_bins=96 (vs AF3 64)
+    # ...over 2.25-25.75 A, 0.25 A apart (confidence.distogram, config/model_base.py), so the 8 A contact cut is
+    # bin top 23 as OpenDDE's compute_contact_prob reads it; AF3's 2.3125-21.6875 put it near 9.2 A
+    ('heads.distogram.first_break', 2.25),
+    ('heads.distogram.last_break', 25.75),
     # OpenDDE's MSA module subsamples to `msa_depth` (config/data.py: 1280),
     # not AF3's num_msa=1024 -- `MSAModule.forward` passes num_msa=self.msa_depth
     # to subsample_msa_feature_dict_valid_first (model/modules/pairformer.py).
@@ -132,6 +136,8 @@ OPENDDE_V2_SETTINGS = (
     ('evoformer.template.template_stack.pair_attention.num_head', 2),
     ('heads.confidence.pairformer.pair_attention.num_head', 16),
     ('heads.distogram.num_bins', 96),
+    ('heads.distogram.first_break', 2.25),                        # as opendde's (OpenDDE 2.0.0 the same edges)
+    ('heads.distogram.last_break', 25.75),
     ('heads.diffusion.conditioning.pair_channel', 256),
     ('heads.diffusion.conditioning.seq_channel', 512),
     ('evoformer.num_msa', int(__import__('os').environ.get('AF3_DDE_NUM_MSA', 1280))),
@@ -702,6 +708,9 @@ _FEATURISE = {
                query_letter_msa=True,
                # compute_token_bonds links an atomised protein residue to its neighbours (prev C - N, C - next N)
                atomized_backbone_bonds=not os.environ.get('AF3_NO_ESM_BACKBONE_BONDS') and 'esm',
+               # ...and adds every declared bond, two polymer residues' too (disulfides, head-to-tail): esm 3.4.3
+               # prepare_input.py compute_token_bonds, input.covalent_bonds
+               declared_polymer_bonds=True,
                # esm prepare_input atomises a modified residue or nucleotide from its CCD minus the CCD leaving atoms
                # unless it ends the chain (FGA: OE2 off, OXT kept), and drops nothing from an unbonded glycan (O1 kept)
                ccd_leaving_atoms=not os.environ.get('AF3_NO_ESM_LEAVING'),
@@ -765,6 +774,9 @@ _FEATURISE = {
                    # SMILES atoms named element + canonical rank, as boltz
                    # names them (_boltz_smiles_atom_names).
                    smiles_atom_names='boltz',
+                   # a CCD component's bond types as RDKit perceives aromaticity, not the CCD's aromatic flag
+                   # (model_features._rdkit_bond_orders; boltz 2.2.1 data/parse/schema.py:766)
+                   rdkit_bond_orders=True,
                    # deletion_mean: boltz averages its deletion VALUE, (pi / 2) * arctan(d / 3), as ESMFold2 does
                    esm_deletion_mean=not os.environ.get('AF3_NO_BOLTZ2_DELETION'),
                    # boltz_msa: rows, pairing and caps as boltz predict builds them (model_features._boltz_msa)
@@ -1039,6 +1051,18 @@ for _m in ('boltz2', 'openfold3', 'openbind0'):
   _FEATURISE.setdefault(_m, {})['normal_shift_conformers'] = True
 _FEATURISE.setdefault('intellifold2', {})['intellifold2_conformers'] = True
 
+# an AlphaFold 3 pipeline job's raw pairedMsa hits are paired by species before the models that read a pairedMsa by row
+# see them (model_features._pair_raw_hits_by_species; colabfold-cpp fc7437d)
+for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
+  _FEATURISE.setdefault(_m, {})['species_pair_raw_hits'] = True
+# boltz-2 and intellifold-2 group chains by (entity type, sequence): modifications do not split an entity
+for _m in ('boltz2', 'intellifold2'):
+  _FEATURISE.setdefault(_m, {})['entity_key'] = 'kind'
+# the protenix family's parser gives a free standard amino acid or nucleotide its polymer type and one token
+# (model_features._free_residues_as_polymers)
+for _m in ('protenix2', 'mol1', 'opendde', 'opendde_v2'):
+  _FEATURISE.setdefault(_m, {})['free_residue_one_token'] = True
+
 
 # TERMINAL ATOMS. of3 removes them explicitly and says why:
 # `remove_std_residue_terminal_atoms` -- "Models like AF3 and AF2 expect all
@@ -1066,6 +1090,14 @@ for _m in ('openfold3', 'openbind0'):
   # (PXZ typed as G reads G; ours read UNK there and the parent elsewhere, which flipped actinomycin's chromophore)
   if not os.environ.get('AF3_NO_OF3_ATOMIZED_RESTYPE'):
     _FEATURISE.setdefault(_m, {}).update(atomized_unknown_restype='aatype', query_letter_msa=True)
+  # ...but a CCD ligand that IS a standard residue (a free GLU, TRP, AMP 'A', DA) reads its own type, since of3 types
+  # every token by its residue name (model_features._ligand_residue_restype)
+  _FEATURISE.setdefault(_m, {})['ligand_residue_restype'] = True
+  # of3's tokeniser atomises a canonical residue bonded to a glycan, ligand or crosslinker (not to a metal), and keeps
+  # it in its own chain (model_features._ligand_bonded_residues 'of3')
+  _FEATURISE.setdefault(_m, {})['atomize_ligand_bonded'] = 'of3'
+  # of3 keys an entity on a polymer's sequence string alone (model_features._entity_keys)
+  _FEATURISE.setdefault(_m, {})['entity_key'] = 'letters'
   # of3 MSA has no DNA query rows (gap everywhere, zero profile), and its token_bonds link two consecutive atomised
   # residues (SAR4-MVA5) but never an atomised residue to a standard neighbour
   if not os.environ.get('AF3_NO_OF3_DNA_GAP'):

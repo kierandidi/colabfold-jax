@@ -1178,12 +1178,20 @@ def _resolve_esm(use_esm, fold_input, model_runner):
     print('Running the ESM2 tower for chai-1...')
     # Rows follow input-chain order; model_features maps them to cleaned batch
     # tokens by chain ID and residue index.
-    # chai-lab hands ESM2 its entity sequence 'with modified residues encoded as
-    # X' (all_atom_entity_data.py), so a modified position reads X here too.
-    sequences = [
-        ''.join('X' if i + 1 in {p for _, p in (c.ptms or ())} else a
-                for i, a in enumerate(c.sequence))
-        for c in fold_input.chains if isinstance(c, folding_input.ProteinChain)]
+    # chai-lab hands ESM2 its entity sequence, each residue as gemmi's tabulated
+    # one-letter code when that is one of the twenty (chai_lab 0.6.1
+    # data/parsing/structure/sequence.py:55-72): a modified residue reads its
+    # parent's letter where gemmi lists one (SEP -> S, PCA -> E) and X otherwise
+    # (HY3, a cap) -- constants/chai1_esm_letters.py.
+    from alphafold3.constants import chai1_esm_letters
+    sequences = []
+    for c in fold_input.chains:
+      if not isinstance(c, folding_input.ProteinChain):
+        continue
+      mods = {p: code for code, p in (c.ptms or ())}
+      sequences.append(''.join(
+          chai1_esm_letters.esm_letter(mods[i + 1]) if i + 1 in mods else a
+          for i, a in enumerate(c.sequence)))
     rows = esm.embed(sequences, weights_lib.default_dir('esm2'), 'esm2')
     print(f'ESM2 embeddings {rows.shape}')
     return rows, None
@@ -1271,6 +1279,8 @@ def predict_structure(
             # when it is given one, and no caller passed it -- the replay was
             # dead code in every shipped fold.
             seed=seed,
+            # protenix/mol1's sample_cutoff: an explicit --num_msa caps the rows each pass draws
+            num_msa=_NUM_MSA.value,
         )
         for example, seed in zip(featurised_examples, fold_input.rng_seeds,
                                  strict=True)
@@ -1745,6 +1755,7 @@ def main(_):
   # before any weights load: a model that cannot honour pocket/contact constraints refuses them up front
   for fold_input in fold_inputs:
     model_features.check_constraints_supported(fold_input, model_registry.get(_MODEL.value))
+    model_features.check_templates_supported(fold_input, model_registry.get(_MODEL.value))
 
   if _OUTPUT_DIR.value is None:
     raise ValueError('Output directory must be specified with --output_dir.')
