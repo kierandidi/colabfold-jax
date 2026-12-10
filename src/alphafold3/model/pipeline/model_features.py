@@ -788,7 +788,9 @@ def _chai_msa(batch, fold_input):
           residue_names.GAP)).all()
       if n_paired + live > n_rows or not pad:
         continue                      # not chai's rows (a quota or dedupe edge): leave the a3m order
-      src_rows = n_paired + np.asarray(order)
+      # a chain whose every unpaired row repeats a paired one has none left (order empty): chai pads its whole
+      # unpaired block, as it does any chain shorter than the deepest (pair_and_merge_msas -> merge_main_msas_by_chain)
+      src_rows = n_paired + np.asarray(order, dtype=np.int64)
       dst_rows = n_paired + np.arange(live)
       for arr in (msa, mask, dele):
         block = arr[src_rows][:, sel].copy()
