@@ -203,7 +203,7 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
     targets: set[tuple[str, int]] = set()
     positions = get_all_residue_positions(atom_array)
     for i, j, bond_type in atom_array.bonds.as_array():
-        if positions[i] == positions[j]:
+        if positions[i] == positions[j] or bond_type == struc.BondType.COORDINATION:
             continue
         if bond_type == 1 and (
             _amide_leaving_atom(atom_array, int(i), int(j)) or _amide_leaving_atom(atom_array, int(j), int(i))
