@@ -47,6 +47,9 @@ class AnnotatedStructure:
   atom_array: AtomArray
   cif_block: CIFBlock | BinaryCIFBlock | None
   references: dict[str, dict[str, Path]]
+  # Aligned with atom_array: an entry of None is unspecified, unlike charge 0.
+  # A missing tuple carries no source authority for manually constructed values.
+  authored_charges: tuple[int | None, ...] | None = None
 
 
 def _validate_chemistry_declarations(block: CIFBlock | BinaryCIFBlock) -> None:
@@ -218,7 +221,7 @@ def read_annotated_structure(path: str | Path) -> AnnotatedStructure:
   else:
     charges = [None] * len(atoms)
   _validate_structure_chemistry(atoms, block, charges)
-  return AnnotatedStructure(atoms, block, references)
+  return AnnotatedStructure(atoms, block, references, tuple(charges))
 
 
 @cache

@@ -38,6 +38,7 @@ from atomworks.io.tools.rdkit import atom_array_to_rdkit
 from atomworks.io.transforms.atom_array import add_pn_unit_id_annotation
 from atomworks.io.transforms.atomize import compute_standard_atomize_mask
 from atomworks.io.utils.annotator import ensure_annotations
+from atomworks.io.utils.atom_array import chain_identifier
 from atomworks.io.utils.atom_array_plus import as_atom_array
 from atomworks.io.utils.bonds import hash_atom_array
 from atomworks.io.utils.ccd import (
@@ -497,6 +498,7 @@ def _alias_reference_ccd(
     external_bonds: Mapping[tuple[str, int, str], int],
     *,
     authored_reference: bool = False,
+    authored_charges: Mapping[tuple[str, int, str, str], int | None] | None = None,
 ) -> CIFBlock:
     """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
     names = {str(name): i for i, name in enumerate(template.atom_name)}
@@ -571,6 +573,12 @@ def _alias_reference_ccd(
             raise ValueError(f"Cannot cap cut aromatic reference bonds at {name}")
         hydrogens = int(orders[caps].sum())
         key = (str(residue.chain_id[0]), int(residue.res_id[0]), name)
+        source_key = (str(chain_identifier(residue)[0]), int(residue.res_id[0]), str(residue.ins_code[0]), name)
+        if (authored_charges is not None and source_key in authored_charges
+                and authored_charges[source_key] is None and not external_bonds.get(key)):
+            # An unspecified atom-site charge is not an authored neutral atom.
+            # Only unreacted atoms inherit the already validated named reference.
+            atom.SetFormalCharge(int(template.charge[int(matches[0])]))
         if (atom.GetSymbol() == "N" and atom.GetFormalCharge() == 0 and external_bonds.get(key)
                 and all(bond.GetBondType() == Chem.BondType.SINGLE for bond in atom.GetBonds())):
             # A reacted neutral amine cannot inherit the protonated parent's valence.
@@ -625,6 +633,7 @@ def _alias_reference_ccd(
 def _build_user_ccd_string(
     atom_array: AtomArray, alias_parents: Mapping[str, str] | None = None,
     source_chem_comp: CIFCategory | None = None,
+    *, authored_charges: Mapping[tuple[str, int, str, str], int | None] | None = None,
 ) -> str | None:
     """Build explicit CCD entries for nonstandard residues and model aliases.
 
@@ -738,6 +747,7 @@ def _build_user_ccd_string(
                     continue
                 reference = _alias_reference_ccd(
                     residue, template, external_bonds, authored_reference=parent in registry,
+                    authored_charges=authored_charges,
                 )
             original_atoms = user_ccd_cif_blocks[alias]["chem_comp_atom"]
             reference_atoms = reference["chem_comp_atom"]
@@ -1057,6 +1067,13 @@ def annotated_cif_to_input(
         raise ValueError('A sequence-only CIF requires folding_input mode=json')
     parsed = read_annotated_structure(path)
     atoms = parsed.atom_array
+    authored_charges = None if parsed.authored_charges is None else {
+        (str(chain), int(res_id), str(ins_code), str(atom)): charge
+        for chain, res_id, ins_code, atom, charge in zip(
+            chain_identifier(atoms), atoms.res_id, atoms.ins_code, atoms.atom_name,
+            parsed.authored_charges, strict=True,
+        )
+    }
     block = parsed.cif_block
     if block is None:
         raise ValueError('annotated_cif_to_input requires CIF; use write_annotated_cif for a parsed PDB')
@@ -1109,7 +1126,8 @@ def annotated_cif_to_input(
         for code, original in zip(atoms.res_name, original_names, strict=True)
         if code != original
     }
-    user_ccd = _build_user_ccd_string(atoms, parents, block.get("chem_comp"))
+    user_ccd = _build_user_ccd_string(
+        atoms, parents, block.get("chem_comp"), authored_charges=authored_charges)
     if of3_polymer_policy:
         _validate_openbind_polymer_atoms(atoms, user_ccd)
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
