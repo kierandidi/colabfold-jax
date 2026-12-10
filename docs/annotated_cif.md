@@ -219,11 +219,11 @@ has_confidence=...)` provides the same aggregation for native engine outputs.
 
 ## Runtime compatibility and recycle defaults
 
-The runtime and annotated-CIF extra both retain upstream's RDKit **2025.9.4**.
-Changing RDKit can change reference conformers and stereochemistry perception;
-2026.3.3 is not required by this API. Stereo validation rejects references that
-the installed production reader cannot represent instead of upgrading ordinary
-JSON inference implicitly.
+The runtime extra follows upstream's RDKit **2026.3.3**; the annotated-CIF
+extra inherits that same runtime requirement. Changing RDKit can change reference
+conformers and stereochemistry perception. Stereo validation rejects references
+that the installed production reader cannot represent. Historical validation
+with RDKit 2025.9.4 does not qualify the updated runtime.
 
 When `num_recycles` is omitted, the runner uses `spec.default_num_recycles`:
 Boltz2 and OpenFold3 use 3, Chai1 uses 2, and ESMFold2 variants and Mol1 use 19.
@@ -242,9 +242,10 @@ in place. The prediction entrypoint rejects annotated requests whose supplied
 templates produce no encoded coordinates, rather than implying they were used.
 
 Custom metal coordination references that cannot survive CCD serialization and
-RDKit 2025.9.4's production reader are refused (including the custom HEM control
-with dative bonds). A valid square-planar metal is never assigned a tetrahedral
-R/S declaration merely from an incidental RDKit `_CIPCode` property.
+the installed RDKit production reader are refused. The earlier RDKit 2025.9.4
+qualification included a refused custom HEM control with dative bonds; that
+outcome is version-specific. A valid square-planar metal is never assigned a
+tetrahedral R/S declaration merely from an incidental RDKit `_CIPCode` property.
 
 RF3's annotated topology follows its **supplied-AtomArray** path, which retains
 declared coordination for atomization, PN-unit grouping and token adjacency.
