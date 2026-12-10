@@ -468,15 +468,19 @@ class DataPipeline:
     self._pdb_database_path = data_pipeline_config.pdb_database_path
 
   def process_protein_chain(
-      self, chain: folding_input.ProteinChain
+      self, chain: folding_input.ProteinChain, *,
+      allow_msa_search_with_templates: bool = False,
   ) -> folding_input.ProteinChain:
     """Processes a single protein chain."""
     has_unpaired_msa = chain.unpaired_msa is not None
     has_paired_msa = chain.paired_msa is not None
     has_templates = chain.templates is not None
 
-    if not has_unpaired_msa and not has_paired_msa:
-      # MSA None - search. Templates either [] - don't search, or None - search.
+    if (not has_unpaired_msa and not has_paired_msa
+        and (not chain.templates or allow_msa_search_with_templates)):
+      # Annotated inputs may retain supplied targets while searching for MSAs.
+      # Ordinary JSON keeps upstream's complete custom-field validation.
+
       unpaired_msa, paired_msa, template_hits = _get_protein_msa_and_templates(
           sequence=chain.sequence,
           run_template_search=not has_templates,  # Skip template search if [].
@@ -604,7 +608,10 @@ class DataPipeline:
             processed._templates = (*(chain.templates or ()), *(processed.templates or ()))
             processed_chains.append(processed)
           else:
-            processed_chains.append(self.process_protein_chain(chain))
+            processed_chains.append(self.process_protein_chain(
+                chain,
+                allow_msa_search_with_templates=fold_input.bonds_are_topology,
+            ))
         case folding_input.RnaChain():
           processed_chains.append(self.process_rna_chain(chain))
         case _:
