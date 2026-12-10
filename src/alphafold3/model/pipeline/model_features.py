@@ -2068,6 +2068,26 @@ def _ligand_bonded_residues(fold_input, rule=True):
   return frozenset(out)
 
 
+def _entity_keys(fold_input, rule):
+  """chain_id -> entity key for a polymer chain, by the lab's rule; {} keeps AF3's (residue names: the kind and the
+  modifications count).
+
+    'kind'     boltz-2 and intellifold-2 group chains by (entity type, sequence) (boltz 2.2.1 data/parse/schema.py:1037):
+               a protein and its phosphorylated form are one entity, DNA and RNA spelt alike are two.
+    'letters'  openfold3/openbind0 key an entity on the sequence string alone (openfold3 0.5.0
+               core/data/primitives/structure/query.py:547).
+  """
+  if not rule:
+    return {}
+  from alphafold3.common import folding_input as fi
+  out = {}
+  for c in fold_input.chains:
+    if isinstance(c, (fi.ProteinChain, fi.RnaChain, fi.DnaChain)):
+      letters = getattr(c, '_sequence', None) or c.sequence
+      out[str(c.id)] = (f'{type(c).__name__}:' if rule == 'kind' else 'polymer:') + letters
+  return out
+
+
 def _unknown_residues(fold_input):
   """(chain_id, res_id) of every unknown amino acid (X) in a protein chain."""
   from alphafold3.common import folding_input as fi
@@ -2243,6 +2263,7 @@ def prepare_input(fold_input, spec):
        else frozenset())
       | (_unknown_residues(fold_input) if knobs.get('atomize_unknown') else frozenset())
       | (_mse_residues(fold_input) if knobs.get('atomize_mse') else frozenset()))
+  af3_features.ENTITY_KEYS = _entity_keys(fold_input, knobs.get('entity_key'))
   from alphafold3.model.pipeline import pipeline as af3_pipeline
   af3_pipeline.INNER_TERMINAL_ATOMS = knobs.get('drop_inner_terminal_atoms') or False
   af3_pipeline.MAX_ATOMS_PER_TOKEN = (_largest_modified_residue(fold_input) if knobs.get('modified_as_one_token')

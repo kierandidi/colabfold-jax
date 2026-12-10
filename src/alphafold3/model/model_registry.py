@@ -1049,6 +1049,9 @@ _FEATURISE.setdefault('intellifold2', {})['intellifold2_conformers'] = True
 # see them (model_features._pair_raw_hits_by_species; colabfold-cpp fc7437d)
 for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
   _FEATURISE.setdefault(_m, {})['species_pair_raw_hits'] = True
+# boltz-2 and intellifold-2 group chains by (entity type, sequence): modifications do not split an entity
+for _m in ('boltz2', 'intellifold2'):
+  _FEATURISE.setdefault(_m, {})['entity_key'] = 'kind'
 
 
 # TERMINAL ATOMS. of3 removes them explicitly and says why:
@@ -1083,6 +1086,8 @@ for _m in ('openfold3', 'openbind0'):
   # of3's tokeniser atomises a canonical residue bonded to a glycan, ligand or crosslinker (not to a metal), and keeps
   # it in its own chain (model_features._ligand_bonded_residues 'of3')
   _FEATURISE.setdefault(_m, {})['atomize_ligand_bonded'] = 'of3'
+  # of3 keys an entity on a polymer's sequence string alone (model_features._entity_keys)
+  _FEATURISE.setdefault(_m, {})['entity_key'] = 'letters'
   # of3 MSA has no DNA query rows (gap everywhere, zero profile), and its token_bonds link two consecutive atomised
   # residues (SAR4-MVA5) but never an atomised residue to a standard neighbour
   if not os.environ.get('AF3_NO_OF3_DNA_GAP'):

@@ -128,6 +128,11 @@ jax.tree_util.register_dataclass(
 )
 
 
+# chain_id -> what decides that chain's entity, for the models whose lab does not use AF3's rule (the residue names,
+# so the kind and the modifications both count); process-wide, set per model by model_features.prepare_input
+ENTITY_KEYS = {}
+
+
 def _compute_asym_entity_and_sym_id(
     all_tokens: atom_layout.AtomLayout,
 ) -> Chains:
@@ -151,7 +156,8 @@ def _compute_asym_entity_and_sym_id(
     if chain_id not in seen_chain_ids:
       asym_id = len(seen_chain_ids) + 1
       seen_chain_ids.add(chain_id)
-      seq = ','.join(all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
+      seq = ENTITY_KEYS.get(chain_id) or ','.join(
+          all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
       if seq not in seq_to_entity_id_sym_id:
         entity_id = len(seq_to_entity_id_sym_id) + 1
         sym_id = 1
