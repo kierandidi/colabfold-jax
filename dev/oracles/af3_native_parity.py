@@ -545,10 +545,11 @@ def check_env():
   """Refuse to compare across RDKit versions.
 
   Reference conformers are RDKit ETKDG embeddings, and two RDKit releases embed
-  the same molecule from the same seed differently. Upstream bumped its pin to
-  2026.3.3 after we forked at 2025.9.4, and that alone read as ref_pos corr 0.91
-  -- a featurisation "bug" that was a library version. ~/venv_af3 must carry
-  OUR pin: `uv pip install --python ~/venv_af3/bin/python rdkit==<ours>`.
+  the same molecule from the same seed differently: 2025.9.4 against 2026.3.3
+  alone read as ref_pos corr 0.91 -- a featurisation "bug" that was a library
+  version. Both sides carry upstream's pin, 2026.3.3, since the merge of
+  DeepMind's 1540398; ~/venv_af3 must match it:
+  `uv pip install --python ~/venv_af3/bin/python rdkit==2026.3.3`.
   """
   import rdkit
   r = subprocess.run([UPSTREAM_PY, '-I', '-c',
