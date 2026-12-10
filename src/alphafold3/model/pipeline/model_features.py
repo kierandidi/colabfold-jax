@@ -1508,7 +1508,8 @@ def _unresolved_leaving_atoms(batch, fold_input):
   """
   from alphafold3.constants import chemical_components, mmcif_names
   from alphafold3.model.pipeline import structure_cleaning
-  pairs = getattr(fold_input, 'bonded_atom_pairs', None) or ()
+  pairs = getattr(fold_input, 'covalent_bond_pairs',
+                  getattr(fold_input, 'bonded_atom_pairs', None)) or ()
   layout = batch.get('token_atoms_layout')
   if not pairs or layout is None or 'pred_dense_atom_mask' not in batch:
     return batch
@@ -3613,8 +3614,9 @@ def _filter_continuous_polymer_bonds(batch, fold_input):
 def _restraint_bond_pairs(fold_input):
   """Project annotated topology to added restraints without changing the graph."""
   pairs = getattr(fold_input, 'bonded_atom_pairs', None) or ()
+  kinds = getattr(fold_input, 'bonded_atom_types', None) or ('covale',) * len(pairs)
   if not pairs or not fold_input.bonds_are_topology:
-    return pairs
+    return tuple(pair for pair, kind in zip(pairs, kinds, strict=True) if kind == 'covale')
   positions, standard = {}, set()
   for chain in fold_input.protein_chains:
     numbers = (fold_input.residue_numbering or {}).get(chain.id, range(1, len(chain.sequence) + 1))
@@ -3625,9 +3627,10 @@ def _restraint_bond_pairs(fold_input):
       if position not in modified and letter in residue_names.PROTEIN_TYPES_ONE_LETTER:
         standard.add(key)
   orders = fold_input.bonded_atom_orders or ('?',) * len(pairs)
-  kinds = fold_input.bonded_atom_types or ('covale',) * len(pairs)
   retained = []
   for (a, b), order, kind in zip(pairs, orders, kinds, strict=True):
+    if kind != 'covale':
+      continue
     ka, kb = tuple(a[:2]), tuple(b[:2])
     if ka in standard and kb in standard and input_lib.is_implicit_peptide_bond(
         (a[0], positions[ka], a[2]), (b[0], positions[kb], b[2]),
@@ -3656,8 +3659,15 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   rule = 'all' if rule is True else rule
   if rule == 'discontinuous' and fold_input is not None:
     _filter_continuous_polymer_bonds(batch, fold_input)
-  pairs_in = (_restraint_bond_pairs(fold_input) if rule == 'all'
-              else getattr(fold_input, 'bonded_atom_pairs', None))
+  if rule == 'all':
+    pairs_in = _restraint_bond_pairs(fold_input)
+  elif rule == 'discontinuous':
+    # Protenix/Mol1/OpenDDE explicitly exclude struct_conn metalc in their parsers.
+    pairs_in = getattr(fold_input, 'covalent_bond_pairs',
+                       getattr(fold_input, 'bonded_atom_pairs', None))
+  else:
+    # RF3 uses all retained bond adjacency, including coordination.
+    pairs_in = getattr(fold_input, 'bonded_atom_pairs', None)
   layout = batch.get('token_atoms_layout')
   if not pairs_in or layout is None:
     return batch

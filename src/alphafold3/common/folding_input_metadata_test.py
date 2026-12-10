@@ -104,7 +104,7 @@ def test_model_projects_topology_without_changing_graph(case, model, topology):
     for edge in batch['tokens_to_ligand_ligand_bonds:gather_idxs']:
       actual[tuple(edge)] = 1
   expected = np.zeros((2, 2), np.float32)
-  if not (topology and case in ('peptide', 'reversed', 'gap')):
+  if case != 'coordination' and not (topology and case in ('peptide', 'reversed', 'gap')):
     expected[0, 1] = 1  # Retained restraints keep their original direction.
     if model == 'boltz2':
       expected[1, 0] = 1

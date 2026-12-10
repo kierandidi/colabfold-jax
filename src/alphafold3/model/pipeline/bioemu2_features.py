@@ -303,7 +303,7 @@ def _polymer_residues(ccd, kind, sequence, mods):
 
 def _entities(fold_input):
   """BioEmu2 entities from AF3 chains: [(kind, payload, [chain ids])], in order."""
-  bonds = fold_input.bonded_atom_pairs or []
+  bonds = fold_input.covalent_bond_pairs
   bonded = {a[0] for pair in bonds for a in pair}
   ents, index = [], {}
   for ch in fold_input.chains:
@@ -340,7 +340,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   pipeline/bioemu2_steering.py).
   """
   smiles_templates = smiles_templates or {}
-  bonds = fold_input.bonded_atom_pairs or []
+  bonds = fold_input.covalent_bond_pairs
   feats = {k: [] for k in ('template_coords', 'element', 'charge', 'name_encoding',
                            'residue_idx', 'token_idx_at_atom', 'mol_type', 'residue_type')}
   tok = {k: [] for k in ('asym_id', 'entity_id', 'sym_id', 'centre')}
