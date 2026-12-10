@@ -107,6 +107,10 @@ OPENDDE_SETTINGS = (
     ('evoformer.template.template_stack.pair_attention.num_head', 2),  # template tri-att, 64/32
     ('heads.confidence.pairformer.pair_attention.num_head', 12),  # confidence pairformer (c_z=384)
     ('heads.distogram.num_bins', 96),                             # OpenDDE no_bins=96 (vs AF3 64)
+    # ...over 2.25-25.75 A, 0.25 A apart (confidence.distogram, config/model_base.py), so the 8 A contact cut is
+    # bin top 23 as OpenDDE's compute_contact_prob reads it; AF3's 2.3125-21.6875 put it near 9.2 A
+    ('heads.distogram.first_break', 2.25),
+    ('heads.distogram.last_break', 25.75),
     # OpenDDE's MSA module subsamples to `msa_depth` (config/data.py: 1280),
     # not AF3's num_msa=1024 -- `MSAModule.forward` passes num_msa=self.msa_depth
     # to subsample_msa_feature_dict_valid_first (model/modules/pairformer.py).
@@ -132,6 +136,8 @@ OPENDDE_V2_SETTINGS = (
     ('evoformer.template.template_stack.pair_attention.num_head', 2),
     ('heads.confidence.pairformer.pair_attention.num_head', 16),
     ('heads.distogram.num_bins', 96),
+    ('heads.distogram.first_break', 2.25),                        # as opendde's (OpenDDE 2.0.0 the same edges)
+    ('heads.distogram.last_break', 25.75),
     ('heads.diffusion.conditioning.pair_channel', 256),
     ('heads.diffusion.conditioning.seq_channel', 512),
     ('evoformer.num_msa', int(__import__('os').environ.get('AF3_DDE_NUM_MSA', 1280))),
