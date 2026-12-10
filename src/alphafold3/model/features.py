@@ -553,19 +553,29 @@ class MSA:
           paired_a3m = paired_msa_by_chain_id[b_chain_id]
         # If we generated the MSA ourselves, it is already deduplicated. If it
         # is user-provided, keep it as is to prevent destroying desired pairing.
-        unpaired_msa = msa_module.Msa.from_a3m(
-            query_sequence=sequence,
-            chain_poly_type=chain_type,
-            a3m=unpaired_a3m,
-            deduplicate=False,
-        )
+        # An alignment whose first row is not the chain or whose rows differ in
+        # aligned width is refused (Msa's own checks), naming the chain.
+        try:
+          unpaired_msa = msa_module.Msa.from_a3m(
+              query_sequence=sequence,
+              chain_poly_type=chain_type,
+              a3m=unpaired_a3m,
+              deduplicate=False,
+          )
+          msa_features = unpaired_msa.featurize()
+        except (ValueError, msa_module.Error) as e:
+          raise ValueError(f'chain {b_chain_id}: unpairedMsa: {e}') from e
 
-        paired_msa = msa_module.Msa.from_a3m(
-            query_sequence=sequence,
-            chain_poly_type=chain_type,
-            a3m=paired_a3m,
-            deduplicate=False,
-        )
+        try:
+          paired_msa = msa_module.Msa.from_a3m(
+              query_sequence=sequence,
+              chain_poly_type=chain_type,
+              a3m=paired_a3m,
+              deduplicate=False,
+          )
+          all_seqs_msa_features = paired_msa.featurize()
+        except (ValueError, msa_module.Error) as e:
+          raise ValueError(f'chain {b_chain_id}: pairedMsa: {e}') from e
       else:
         unpaired_msa = msa_module.Msa.from_empty(
             query_sequence='-' * len(sequence),
@@ -575,9 +585,9 @@ class MSA:
             query_sequence='-' * len(sequence),
             chain_poly_type=mmcif_names.PROTEIN_CHAIN,
         )
+        msa_features = unpaired_msa.featurize()
+        all_seqs_msa_features = paired_msa.featurize()
 
-      msa_features = unpaired_msa.featurize()
-      all_seqs_msa_features = paired_msa.featurize()
       _species_by_row_if_unnamed(all_seqs_msa_features)
 
       msa_features = msa_features | {  # pyrefly: ignore[unsupported-operation]
