@@ -1279,6 +1279,8 @@ def predict_structure(
             # when it is given one, and no caller passed it -- the replay was
             # dead code in every shipped fold.
             seed=seed,
+            # protenix/mol1's sample_cutoff: an explicit --num_msa caps the rows each pass draws
+            num_msa=_NUM_MSA.value,
         )
         for example, seed in zip(featurised_examples, fold_input.rng_seeds,
                                  strict=True)

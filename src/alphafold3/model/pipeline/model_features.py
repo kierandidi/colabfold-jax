@@ -2003,10 +2003,12 @@ def _crop_msa_padding(batch):
       batch[key] = np.asarray(batch[key])[order]
 
 
-def _native_rng(batch, seed, pair_channel, fold_input, mc_apply_rate=None):
+def _native_rng(batch, seed, pair_channel, fold_input, mc_apply_rate=None, num_msa=None):
   """Protenix's MC dropout and per-pass MSA subsets as native draws them for this seed -- see protenix_rng.
 
-  `mc_apply_rate`: the model's mc_dropout_apply_rate when it is not protenix's (Mol-1: 0.0)."""
+  `mc_apply_rate`: the model's mc_dropout_apply_rate when it is not protenix's (Mol-1: 0.0). `num_msa` (--num_msa):
+  protenix's sample_cutoff, at most that many of a pass's drawn rows; None reads the whole draw (its test cutoff,
+  16384, is past the buffer)."""
   from alphafold3.common import folding_input
   from alphafold3.constants import chemical_components
   from alphafold3.model.pipeline import protenix_rng
@@ -2021,7 +2023,7 @@ def _native_rng(batch, seed, pair_channel, fold_input, mc_apply_rate=None):
   sms, tps = _device_grid_params()
   mc, rows, offsets = protenix_rng.replay(
       seed, leaving_draws=draws, n_msa=n_msa, n_tokens=n_tok, pair_channel=pair_channel,
-      passes=NATIVE_RNG_PASSES, sms=sms, threads_per_sm=tps,
+      passes=NATIVE_RNG_PASSES, sms=sms, threads_per_sm=tps, cutoff=num_msa,
       **({} if mc_apply_rate is None else {'mc_apply_rate': mc_apply_rate}))
   keep = np.zeros((NATIVE_RNG_PASSES, np.asarray(batch['msa_mask']).shape[0]), bool)
   for k, r in enumerate(rows):
@@ -2565,7 +2567,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
 
 def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
           has_msa=True, fold_input=None, cyclic=None, lm_pair=None, seed=None, lm_hidden=None,
-          lm_pair_input_order=False):
+          lm_pair_input_order=False, num_msa=None):
   """Apply `spec`'s featurisation conventions to a featurised batch, in place.
 
   spec is a model_registry.ModelSpec; the work is driven by spec.featurise.
@@ -2753,7 +2755,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('full_msa') or knobs.get('native_rng'):
     _crop_msa_padding(batch)
   if knobs.get('native_rng') and seed is not None and fold_input is not None:
-    _native_rng(batch, seed, knobs['native_rng'], fold_input, knobs.get('native_rng_mc_rate'))
+    _native_rng(batch, seed, knobs['native_rng'], fold_input, knobs.get('native_rng_mc_rate'), num_msa=num_msa)
   if knobs.get('templates') and fold_input is not None:
     # template_policy's one batch-level rule (modified='unk_restype'), before the gap fill reads the atom masks
     from alphafold3.model.pipeline import template_policy

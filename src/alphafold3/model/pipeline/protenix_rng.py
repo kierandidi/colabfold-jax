@@ -173,8 +173,12 @@ def msa_sample_sizes(seed, n_msa, passes):
 
 
 def replay(seed, *, leaving_draws, n_msa, n_tokens, pair_channel, passes, sms, threads_per_sm,
-           mc_apply_rate=MC_APPLY_RATE):
-  """per-pass draws: mc_dropout, MSA row subsets (as index lists) and the dropout philox offsets"""
+           mc_apply_rate=MC_APPLY_RATE, cutoff=None):
+  """per-pass draws: mc_dropout, MSA row subsets (as index lists) and the dropout philox offsets.
+
+  `cutoff`: protenix's sample_cutoff (test 16384 by default): the drawn permutation is cut to at most that many rows
+  (protenix/model/utils.py sample_msa_feature_dict_random_without_replacement, indices[:cutoff]); the draws are
+  unchanged."""
   mc = mc_dropout_decision(seed, leaving_draws, mc_apply_rate)
   sizes = msa_sample_sizes(seed, n_msa, passes)
   nelem = n_tokens * n_tokens * pair_channel
@@ -185,5 +189,5 @@ def replay(seed, *, leaving_draws, n_msa, n_tokens, pair_channel, passes, sms, t
       offset += dropout_offset_increment(nelem, sms, threads_per_sm)
     perm, used = randperm(seed, offset, n_msa, sms, threads_per_sm)
     offset += used
-    rows.append(perm[:sizes[k]])
+    rows.append(perm[:sizes[k] if cutoff is None else min(sizes[k], cutoff)])
   return mc, rows, drop_offsets
