@@ -1,7 +1,9 @@
 """The shared adapter preserves numbered inputs and rejects unsupported conditioning."""
 
 import datetime
+import gzip
 import json
+from pathlib import Path
 
 import biotite.structure as struc
 import numpy as np
@@ -694,8 +696,12 @@ def test_coordination_alias_reference_authority(monkeypatch, code, change):
   from atomworks.io._pipeline import _retype_metal_bonds_to_coordination
   from atomworks.io.utils.atom_array_plus import as_atom_array
   from atomworks.io.utils.ccd import build_ccd_entries_from_cif_block
-  entry = annotated_cif.chemical_components.Ccd()[code]
-  block = CIFFile.deserialize(annotated_cif.cif_dict.CifDict(entry).to_string()).block
+  # This tests the supplied legacy reference, independent of the ambient CCD
+  # release. New explicit MetalCoord declarations have separate refusal tests.
+  path = (Path(__file__).with_name('test_data') / 'metal_coordination'
+          / f'{code}-legacy.cif.gz')
+  with gzip.open(path, 'rt') as handle:
+    block = CIFFile.read(handle).block
   template = build_ccd_entries_from_cif_block(block, on_mismatch='ignore')[code]
   observed = template[~np.isin(template.element, ('H', 'D', 'T'))].copy()
   observed.res_name[:] = 'ZAL'

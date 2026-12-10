@@ -1,0 +1,61 @@
+{
+  "purpose": "Immutable authored-reference controls, separate from explicit newer coordination refusals. No flags, charges, topology or coordinates changed. Current downloaded CCD data must not replace these fixture versions.",
+  "dictionary_source": "wwPDB Chemical Component Dictionary",
+  "dictionary_reference": "https://www.wwpdb.org/data/ccd",
+  "legacy_capture_receipt_sha256": "00f83212a96ba5c361dffc5558cb968ac6821f2b9bc18b06d91c6a0a2f4ed88e",
+  "legacy_ccd_msgpack_sha256": "2e10302b0da36a64fc84bfaaaa9dcc5d8fec982b04e83e4ab9070f3e75eab5d5",
+  "newer_capture_sha256": "8adc18baa085ffb62e9e8c1e4fd0d0743616d0ca4d48b74249175952c7737bd9",
+  "entries": [
+    {
+      "file": "HEM-legacy.cif.gz",
+      "component": "HEM",
+      "kind": "legacy authored reference",
+      "modified_date": [
+        "2024-09-27"
+      ],
+      "uncompressed_sha256": "94ef9f5d11ef5fcda78b60587103f3f2c923612b92c78662f14119ef714b077a",
+      "compressed_sha256": "58b2b95791b8cf5d0ab4647c1aeec833d1eccdf920a15058599b079853d6fe1e"
+    },
+    {
+      "file": "HEA-legacy.cif.gz",
+      "component": "HEA",
+      "kind": "legacy authored reference",
+      "modified_date": [
+        "2023-10-11"
+      ],
+      "uncompressed_sha256": "c2a7caddaa8f350a93f74aa29845b362fa1429058d2760c5e5bd54cd020ad45b",
+      "compressed_sha256": "840afa217c183c9cd143630face7f132153def57e4232ae9764f3e45deb09a35"
+    },
+    {
+      "file": "CLA-legacy.cif.gz",
+      "component": "CLA",
+      "kind": "legacy authored reference",
+      "modified_date": [
+        "2021-06-25"
+      ],
+      "uncompressed_sha256": "eb2fe450730954f388476d34a0faf2e0f3b03c97478374bb4c4f8ef7207eb6ef",
+      "compressed_sha256": "dee42c172af6c9e8f40c743aa36d749e6f811ebca468ff32161b1a805ea7774e"
+    },
+    {
+      "file": "HEM-metalcoord-2026.cif.gz",
+      "component": "HEM",
+      "kind": "explicit coordination / MetalCoord 2026",
+      "uncompressed_sha256": "0283104a6fd63c7400ccd5b1e0800c628a2ff2b1458164c16be4574a3800c91f",
+      "compressed_sha256": "52e970e6bbd13b1dccbff6794966dad524e8bf5e7b0841d61004be8adfef4645"
+    },
+    {
+      "file": "HEA-metalcoord-2026.cif.gz",
+      "component": "HEA",
+      "kind": "explicit coordination / MetalCoord 2026",
+      "uncompressed_sha256": "f3b5e9557c22885a063bda1551a8a67bb2ca1fb09dc7a6db763e43f75b5871b7",
+      "compressed_sha256": "02d9a60cfe014e193bef0f5333c595cc7dca247f2d27ddc386382540e54df85b"
+    },
+    {
+      "file": "CLA-metalcoord-2026.cif.gz",
+      "component": "CLA",
+      "kind": "explicit coordination / MetalCoord 2026",
+      "uncompressed_sha256": "c8c6973c78674c64aacd9b028383860d82caba595fda7d66c2dd0f30645b5137",
+      "compressed_sha256": "6bccfc73f57108a207b8eefd011e0523079a188dcc6b6852d3b661634f751ce4"
+    }
+  ]
+}

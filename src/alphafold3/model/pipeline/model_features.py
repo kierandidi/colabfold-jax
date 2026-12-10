@@ -23,7 +23,9 @@ import os
 import warnings
 
 import numpy as np
+from alphafold3.common import ccd_coordination
 from alphafold3.common import folding_input as input_lib
+from alphafold3.constants import decoded_ccd
 from alphafold3.constants import residue_names
 
 
@@ -2400,6 +2402,8 @@ def prepare_input(fold_input, spec):
   'chai' -- OXT/OXT' off every non-standard amino acid, OP3 kept on every non-standard nucleotide (chai);
   process-wide like ccd_unk, applied by the pipeline before tokenising.
   """
+  ccd_coordination.validate_model_input(
+      fold_input, decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd))
   _check_input_conditioning(fold_input, spec)
   knobs = spec.featurise
   from alphafold3.model import features as af3_features

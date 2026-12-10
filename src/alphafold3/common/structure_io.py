@@ -13,6 +13,7 @@ from functools import cache
 import io
 from pathlib import Path
 
+from alphafold3.common import ccd_coordination
 import numpy as np
 from atomworks.constants import (
   CCD_MIRROR_PATH,
@@ -160,6 +161,7 @@ def read_annotated_structure(path: str | Path) -> AnnotatedStructure:
     if models is not None and len(set(models.as_array(int))) > 1:
       raise ValueError('Multiple structure models require selecting and saving one model before folding')
     _validate_chemistry_declarations(block)
+    ccd_coordination.validate_annotated_block(block)
     _validate_stereochemistry(block)
     _validate_coordinate_categories(block)
     sites = block['atom_site']

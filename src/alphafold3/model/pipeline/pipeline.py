@@ -27,6 +27,7 @@ import itertools
 from absl import logging
 from alphafold3 import structure
 from alphafold3.common import base_config
+from alphafold3.common import ccd_coordination
 from alphafold3.common import folding_input
 from alphafold3.constants import chemical_components
 from alphafold3.constants import mmcif_names
@@ -602,6 +603,7 @@ class WholePdbPipeline:
       random_seed: int | None = None,
   ) -> features.BatchDict:
     """Takes requests from in_queue, adds (key, serialized ex) to out_queue."""
+    ccd_coordination.validate_model_input(fold_input, ccd)
     struct = fold_input.to_structure(ccd=ccd)
     res_name_of = dict(zip(zip(struct.chain_id, struct.res_id), struct.res_name))
     bond_leaving_atoms = structure_cleaning.declared_bond_leaving_atoms(

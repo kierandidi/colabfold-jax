@@ -57,6 +57,8 @@ jobs:
       run: |
         uv run --no-sync python -m pytest -q src/alphafold3/common \
           src/alphafold3/data/pipeline_test.py \
+          src/alphafold3/data/tools/rdkit_utils_test.py \
+          src/alphafold3/model/pipeline/ccd_coordination_boundary_test.py \
           src/alphafold3/model/pipeline/json_compatibility_test.py \
           src/alphafold3/model/pipeline/model_features_test.py \
           src/alphafold3/model/pipeline/template_policy_test.py \
