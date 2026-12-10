@@ -746,7 +746,11 @@ def _chai_msa(batch, fold_input):
       continue
     mods = dict((pos, ccd) for ccd, pos in
                 (chain.ptms if isinstance(chain, fi.ProteinChain) else chain.modifications))
-    text = ''.join(f'({mods[i + 1]})' if i + 1 in mods else c for i, c in enumerate(chain.sequence))
+    # chai-lab tokenises a chain with no alignment from its entity sequence, one letter a residue: a modified one is
+    # gemmi's letter for its code, else X (chai_lab 0.6.1 all_atom_entity_data.py:85-87, sequence.py:55-72)
+    from alphafold3.constants import chai1_esm_letters
+    text = ''.join(chai1_esm_letters.esm_letter(mods[i + 1]) if i + 1 in mods else c
+                   for i, c in enumerate(chain.sequence))
     query = _chai_tokenise([text])[0][0]
     q = query[np.minimum(col, query.size - 1)]
     msa[0, sel], msa[1:, sel], mask[1:, sel], dele[:, sel] = q, 31, False, 0
