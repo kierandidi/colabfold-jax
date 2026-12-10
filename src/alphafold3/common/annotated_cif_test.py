@@ -605,3 +605,79 @@ def test_prepared_input_keeps_reference_only_leaving_atoms(tmp_path, suffix):
                   & (ccd_atoms['atom_id'].as_array(str) == 'O1'))
   assert reference_o1.sum() == 1
   assert ccd_atoms['pdbx_leaving_atom_flag'].as_array(str)[reference_o1].item() == 'Y'
+
+
+@pytest.mark.parametrize('codes,chains,names,order,supported', [
+    (('ALA', 'GLY'), ('A', 'A'), ('C', 'N'), struc.BondType.SINGLE, True),
+    (('A', 'U'), ('A', 'A'), ("O3'", 'P'), struc.BondType.SINGLE, True),
+    (('DA', 'DT'), ('A', 'A'), ("O3'", 'P'), struc.BondType.SINGLE, True),
+    (('ALA', 'SEP'), ('A', 'A'), ('C', 'N'), struc.BondType.SINGLE, True),
+    (('CYS', 'EDO'), ('A', 'L'), ('SG', 'C2'), struc.BondType.SINGLE, True),
+    (('CYS', 'ZN'), ('A', 'Z'), ('SG', 'ZN'), struc.BondType.COORDINATION, True),
+    (('CYS', 'CYS'), ('A', 'A'), ('SG', 'SG'), struc.BondType.SINGLE, False),
+    (('CYS', 'CYS'), ('A', 'B'), ('SG', 'SG'), struc.BondType.SINGLE, False),
+    (('A', 'U'), ('A', 'A'), ('N6', 'O4'), struc.BondType.SINGLE, False),
+    (('ALA', 'GLY'), ('A', 'A'), ('N', 'C'), struc.BondType.SINGLE, False),
+    (('ALA', 'GLY'), ('A', 'A'), ('C', 'N'), struc.BondType.DOUBLE, False),
+    (('ALA', 'GLY'), ('A', 'B'), ('C', 'N'), struc.BondType.SINGLE, False),
+    (('CYS', 'CYS'), ('A', 'A'), ('SG', 'SG'), struc.BondType.COORDINATION, False),
+])
+def test_rf3_standard_residue_links(tmp_path, codes, chains, names, order, supported):
+  parts, indices = [], []
+  for index, (code, chain, name) in enumerate(zip(codes, chains, names, strict=True)):
+    atoms = residue(code)
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = chain
+    # Backbone adjacency follows source positions, including author-number gaps.
+    atoms.res_id[:] = (3, 6)[index] if chains[0] == chains[1] else 1
+    atoms.coord += index * 8
+    indices.append(sum(len(part) for part in parts) + np.flatnonzero(atoms.atom_name == name)[0])
+    parts.append(atoms)
+  atoms = concatenate(parts)
+  atoms.bonds.add_bond(*indices, order)
+  path = tmp_path / 'links.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=explicit_bond_categories(atoms)))
+  original = path.read_bytes()
+  if supported:
+    inp = annotated_cif_to_input(path, model='rosettafold3')
+    assert inp.bonds_are_topology
+    assert inp.bonded_atom_pairs
+  else:
+    kind = 'coordination' if order == struc.BondType.COORDINATION else 'noncanonical'
+    with pytest.raises(ValueError, match=f'RoseTTAFold3 cannot encode {kind}.*residue tokens'):
+      annotated_cif_to_input(path, model='rosettafold3')
+  assert path.read_bytes() == original
+
+
+def test_rf3_standard_link_with_modified_endpoint_is_supported(tmp_path):
+  parts = []
+  for code, chain, number in (('CYS', 'A', 1), ('CYS', 'A', 2), ('EDO', 'L', 1)):
+    atoms = residue(code)
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = chain
+    atoms.res_id[:] = number
+    atoms.coord += len(parts) * 8
+    parts.append(atoms)
+  atoms = concatenate(parts)
+  pairs = ((('A', 1, 'SG'), ('A', 2, 'SG')), (('A', 1, 'SG'), ('L', 1, 'C2')))
+  for pair in pairs:
+    indices = [np.flatnonzero((atoms.chain_id == c) & (atoms.res_id == r) & (atoms.atom_name == n))[0]
+               for c, r, n in pair]
+    atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  path = tmp_path / 'modified.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=explicit_bond_categories(atoms)))
+  inp = annotated_cif_to_input(path, model='rosettafold3')
+  assert all(pair in inp.bonded_atom_pairs for pair in pairs)
+
+
+def test_rf3_json_mode_disulfide_is_unchanged(tmp_path):
+  inp = folding_input.Input(name='json_disulfide', rng_seeds=(7,), chains=(
+      folding_input.ProteinChain(id='A', sequence='CC', ptms=(),
+          unpaired_msa='', paired_msa='', templates=()),),
+      bonded_atom_pairs=((('A', 1, 'SG'), ('A', 2, 'SG')),))
+  path = tmp_path / 'json.cif'
+  annotated_cif.write_fold_input_cif(inp, path)
+  result = annotated_cif_to_input(path, model='rosettafold3')
+  assert result.to_json() == inp.to_json()

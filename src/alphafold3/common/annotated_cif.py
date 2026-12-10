@@ -30,10 +30,12 @@ from alphafold3.data import parsers, structure_stores
 from alphafold3.data import templates as template_search
 from alphafold3.data.tools import rdkit_utils
 from alphafold3.model import model_registry
-from atomworks.constants import METAL_ELEMENTS, STANDARD_AA
+from atomworks.constants import METAL_ELEMENTS, STANDARD_AA, STANDARD_DNA, STANDARD_RNA
 from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file
 from atomworks.io.tools.rdkit import atom_array_to_rdkit
+from atomworks.io.transforms.atom_array import add_pn_unit_id_annotation
+from atomworks.io.transforms.atomize import compute_standard_atomize_mask
 from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.atom_array_plus import as_atom_array
 from atomworks.io.utils.bonds import hash_atom_array
@@ -286,6 +288,44 @@ def _validate_openbind_nucleic_links(atoms: AtomArray) -> None:
         raise ValueError(
             "OpenFold3/OpenBind cannot encode noncanonical nucleic link "
             f"{'--'.join(labels)}: native tokenization leaves an endpoint on a residue token"
+        )
+
+
+def _validate_rf3_standard_links(atoms: AtomArray) -> None:
+    """Refuse explicit links that native RF3 masks between two residue tokens."""
+    if atoms.bonds is None:
+        return
+    # This helper applies native covalent-modification and CCD atomization on a
+    # copy. A standard residue linked to a ligand (including coordination) may
+    # already be atomized; its other links must remain supported.
+    native_atoms = atoms.copy()
+    ensure_annotations(native_atoms, "is_polymer")
+    add_pn_unit_id_annotation(native_atoms, overwrite=False, exclude_bond_types={struc.BondType.COORDINATION})
+    atomized = compute_standard_atomize_mask(native_atoms)
+    positions = get_all_residue_positions(atoms)
+    standard_nucleic = STANDARD_RNA + STANDARD_DNA
+    for i, j, order in atoms.bonds.as_array():
+        if positions[i] == positions[j] or atomized[i] or atomized[j]:
+            continue
+        left, right = sorted((i, j), key=positions.__getitem__)
+        peptide = folding_input.is_implicit_peptide_bond(
+            (str(atoms.chain_id[left]), int(positions[left]), str(atoms.atom_name[left])),
+            (str(atoms.chain_id[right]), int(positions[right]), str(atoms.atom_name[right])),
+            single=order == struc.BondType.SINGLE,
+            standard=atoms.res_name[left] in STANDARD_AA and atoms.res_name[right] in STANDARD_AA,
+        )
+        nucleic = (order == struc.BondType.SINGLE
+                   and atoms.res_name[left] in standard_nucleic and atoms.res_name[right] in standard_nucleic
+                   and atoms.chain_id[left] == atoms.chain_id[right]
+                   and positions[right] == positions[left] + 1
+                   and (atoms.atom_name[left], atoms.atom_name[right]) == ("O3'", "P"))
+        if peptide or nucleic:
+            continue
+        labels = [f"{atoms.chain_id[k]}:{atoms.res_id[k]}:{atoms.atom_name[k]}" for k in (i, j)]
+        kind = "coordination" if order == struc.BondType.COORDINATION else "noncanonical"
+        raise ValueError(
+            f"RoseTTAFold3 cannot encode {kind} link {'--'.join(labels)}: "
+            "native token bonds omit links between two standard residue tokens"
         )
 
 
@@ -1051,6 +1091,8 @@ def annotated_cif_to_input(
     # Query indices include unresolved residues; only selected atoms enter templates.
     templates = _coordinate_templates(atoms, selected)
     _validate_coordinate_geometry(atoms, selected, model)
+    if model == 'rosettafold3':
+        _validate_rf3_standard_links(atoms)
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     atoms = _atomize_linked_residues(atoms, ligand_bonds=of3_polymer_policy)
