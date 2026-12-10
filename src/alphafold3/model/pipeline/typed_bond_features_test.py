@@ -68,6 +68,75 @@ def test_coordination_is_not_a_covalent_feature(model, modified, metadata, topol
   assert inp.to_json() == original
 
 
+@pytest.mark.parametrize('model', ['openfold3', 'openbind0', 'rosettafold3'])
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_bond_dependent_atomization_uses_the_vendor_projection(model, kind, reverse):
+  # A nonmetal endpoint ensures OF3's metal-element filter cannot hide a
+  # missing bond-type filter. RF3's supplied-AtomArray path keeps adjacency.
+  pair = (('A', 1, 'SG'), ('L', 1, 'C2'))
+  if reverse:
+    pair = pair[::-1]
+  inp = fi.Input(name='atomization_projection', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='CA', ptms=(),
+                      unpaired_msa='', paired_msa='', templates=()),
+      fi.Ligand(id='L', ccd_ids=('EDO',))), bonded_atom_pairs=(pair,),
+      bonded_atom_types=(kind,), bonds_are_topology=True)
+  batch, _, tokens, matrix = _features(inp, model)
+  residue_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == 1}
+  retained = kind == 'covale' or model == 'rosettafold3'
+  assert (len(residue_tokens) > 1) == retained
+  left, right = (tokens[e] for e in pair)
+  assert bool(matrix[left, right] or matrix[right, left]) == retained
+  if model == 'rosettafold3':
+    assert batch['asym_id'][tokens['A', 1, 'SG']] == batch['asym_id'][tokens['L', 1, 'C2']]
+    assert batch['asym_id'][tokens['A', 2, 'CA']] != batch['asym_id'][tokens['L', 1, 'C2']]
+
+
+@pytest.mark.parametrize('model', ['protenix2', 'mol1', 'opendde', 'opendde_v2'])
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+def test_free_residue_policy_ignores_coordination(model, kind):
+  inp = fi.Input(name='free_residue_projection', rng_seeds=(7,), chains=(
+      fi.Ligand(id='L', ccd_ids=('GLU',)), fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=((('L', 1, 'OE1'), ('Z', 1, 'ZN')),),
+      bonded_atom_types=(kind,), bonds_are_topology=True)
+  batch, _, tokens, matrix = _features(inp, model)
+  residue_tokens = {t for (c, _, _), t in tokens.items() if c == 'L'}
+  assert (len(residue_tokens) == 1) == (kind == 'metalc')
+  left, right = tokens['L', 1, 'OE1'], tokens['Z', 1, 'ZN']
+  assert bool(matrix[left, right] or matrix[right, left]) == (kind == 'covale')
+
+
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+def test_leaving_atom_warning_uses_only_covalent_bonds(kind, monkeypatch):
+  from absl import logging
+  inp = fi.Input(name='leaving_warning_projection', rng_seeds=(7,), chains=(
+      fi.Ligand(id='L', ccd_ids=('NAG',)), fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=((('L', 1, 'C1'), ('Z', 1, 'ZN')),), bonded_atom_types=(kind,))
+  # Deliberately emulate an older caller that omitted ccd_leaving_atoms.
+  ccd = decoded_ccd.get_ccd()
+  batch = featurise_input(inp, ccd, buckets=(64,))[0]
+  warnings = []
+  monkeypatch.setattr(logging, 'warning', lambda *args, **kwargs: warnings.append(args))
+  model_features._check_ccd_leaving(batch, inp)
+  assert bool(warnings) == (kind == 'covale')
+
+
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+@pytest.mark.parametrize('polymer', [False, True])
+def test_rf3_retained_coordination_reaches_token_adjacency(kind, polymer):
+  chain = (fi.ProteinChain(id='L', sequence='CA', ptms=(),
+                          unpaired_msa='', paired_msa='', templates=()) if polymer
+           else fi.Ligand(id='L', ccd_ids=('EDO',)))
+  target = (('L', 1, 'SG' if polymer else 'O1'), ('Z', 1, 'ZN'))
+  inp = fi.Input(name='rf3_supplied_adjacency', rng_seeds=(7,),
+      chains=(chain, fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=(target,), bonded_atom_types=(kind,), bonds_are_topology=True)
+  _, _, tokens, matrix = _features(inp, 'rosettafold3')
+  left, right = (tokens[e] for e in target)
+  assert matrix[left, right] and matrix[right, left]
+
+
 @pytest.mark.parametrize('kind', ['polymer_ligand', 'modified_ligand', 'polymer_polymer'])
 @pytest.mark.parametrize('order,expected', [(None, 6), ('?', 6), ('sing', 6), ('doub', 6), ('trip', 6)])
 @pytest.mark.parametrize('topology,reverse', [(False, False), (True, True)])

@@ -2107,7 +2107,11 @@ def _ligand_bonded_residues(fold_input, rule=True):
     from alphafold3.constants import chemical_components
     ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   out = set()
-  for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
+  # RF3 follows the supplied-AtomArray path (all retained adjacency); OF3's
+  # parser excludes coordination before its modified-residue tokenization.
+  pairs = (getattr(fold_input, 'covalent_bond_pairs', fold_input.bonded_atom_pairs)
+           if rule == 'of3' else fold_input.bonded_atom_pairs)
+  for a, b in pairs or ():
     if (a[0] in polymers) != (b[0] in polymers):
       poly, lig = (a, b) if a[0] in polymers else (b, a)
       if rule == 'of3' and _ligand_atom_element(fold_input, ccd, lig) not in _OF3_NONMETALS:
@@ -2307,7 +2311,8 @@ def _free_residues_as_polymers(fold_input):
   """
   global FREE_RESIDUE_CHAINS
   from alphafold3.common import folding_input as fi
-  bonded = {str(e[0]) for pair in (getattr(fold_input, 'bonded_atom_pairs', None) or ()) for e in pair}
+  pairs = getattr(fold_input, 'covalent_bond_pairs', fold_input.bonded_atom_pairs)
+  bonded = {str(e[0]) for pair in (pairs or ()) for e in pair}
   chains, free = [], set()
   for c in fold_input.chains:
     code = c.ccd_ids[0] if isinstance(c, fi.Ligand) and c.ccd_ids and len(c.ccd_ids) == 1 else None
@@ -3461,7 +3466,13 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
 
 def _ligand_bonded_units(batch, fold_input):
   """atomworks moves a residue it atomises for a ligand bond into the ligand's pn_unit: its tokens take the ligand's
-  asym_id, keep their entity, and are the entity's next copy (sym_id)."""
+  asym_id, keep their entity, and are the entity's next copy (sym_id).
+
+  Keep all retained adjacency here, matching RF3's supplied-AtomArray path:
+  InferenceInput.from_atom_array -> AnnotateCovalentModifications -> AtomWorks'
+  flag_and_reassign_covalent_modifications (no bond-type filter). See the
+  annotated-CIF documentation for the distinct native file-parser policy.
+  """
   from alphafold3.model import features as af3_features
   atomized = af3_features.ATOMIZED_RESIDUES
   layout = batch.get('token_atoms_layout')
@@ -3684,10 +3695,13 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
         continue                            # adjacent residues: protenix leaves the link to the chain
     elif poly_a or poly_b:
       poly = a if poly_a else b
-      if res_name.get((str(poly[0]), int(poly[1]))) in standard:
+      if (res_name.get((str(poly[0]), int(poly[1]))) in standard
+          and not (rule == 'ligand' and (str(poly[0]), int(poly[1])) in features.ATOMIZED_RESIDUES)):
         continue                            # AF3 featurises a standard residue's bond to a ligand itself
-    else:
+    elif rule != 'ligand':
       continue                              # ligand-ligand: AF3's own
+    # RF3's supplied graph also retains coordination, which AF3's covalent-only
+    # gathers omit, including ligand-ligand and atomized standard-residue edges.
     ta, tb = token_of.get(a), token_of.get(b)
     if ta is not None and tb is not None and ta != tb:
       pairs.append((ta, tb))
@@ -3701,7 +3715,8 @@ def _check_ccd_leaving(batch, fold_input, polymer_only=False):
   from alphafold3.constants import chemical_components
   from alphafold3.model.pipeline import structure_cleaning
 
-  pairs_in = getattr(fold_input, 'bonded_atom_pairs', None) if fold_input is not None else None
+  pairs_in = (getattr(fold_input, 'covalent_bond_pairs', fold_input.bonded_atom_pairs)
+              if fold_input is not None else None)
   layout = batch.get('token_atoms_layout')
   if not pairs_in or layout is None:
     return

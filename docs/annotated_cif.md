@@ -242,3 +242,21 @@ Custom metal coordination references that cannot survive CCD serialization and
 RDKit 2025.9.4's production reader are refused (including the custom HEM control
 with dative bonds). A valid square-planar metal is never assigned a tetrahedral
 R/S declaration merely from an incidental RDKit `_CIPCode` property.
+
+RF3's annotated topology follows its **supplied-AtomArray** path, which retains
+declared coordination for atomization, PN-unit grouping and token adjacency.
+This is different from RF3's native file reader: `InferenceInput.from_cif_path`
+uses AtomWorks' default `add_bond_types_from_struct_conn=("covale",)`, so that
+reader does not import `metalc` or `disulf` records. In Foundry
+[`1acc43ad5dc5`](https://github.com/RosettaCommons/foundry/blob/1acc43ad5dc5/models/rf3/src/rf3/utils/inference.py#L228),
+`InferenceInput.from_atom_array` prepares the supplied bond graph and
+`to_pipeline_input` passes it onward. The pipeline's
+[`AnnotateCovalentModifications`](https://github.com/RosettaCommons/foundry/blob/1acc43ad5dc5/models/rf3/src/rf3/data/pipelines.py#L308)
+uses AtomWorks 3.1.1's `flag_and_reassign_covalent_modifications`, which visits
+all retained polymer–nonpolymer bonds without filtering their type. RF3's
+[`AddRF3TokenBondFeatures`](https://github.com/RosettaCommons/foundry/blob/1acc43ad5dc5/models/rf3/src/rf3/data/bond_features.py)
+also reads retained adjacency without a type filter, excluding pairs of
+non-atomized residue tokens. This does not assert parity with the file reader
+or make coordination a covalent reaction: leaving-atom removal and its checks
+still use only covalent bonds. OF3/OpenBind and the Protenix family exclude
+coordination before their bond-dependent atomization and free-residue rules.
