@@ -1753,6 +1753,7 @@ def main(_):
   # before any weights load: a model that cannot honour pocket/contact constraints refuses them up front
   for fold_input in fold_inputs:
     model_features.check_constraints_supported(fold_input, model_registry.get(_MODEL.value))
+    model_features.check_templates_supported(fold_input, model_registry.get(_MODEL.value))
 
   if _OUTPUT_DIR.value is None:
     raise ValueError('Output directory must be specified with --output_dir.')

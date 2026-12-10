@@ -3576,6 +3576,19 @@ def check_constraints_supported(fold_input, spec):
   _check_constraints(fold_input, spec.name, pocket=knobs.get('constraints') in ('boltz2', 'chai1'))
 
 
+def check_templates_supported(fold_input, spec):
+  """Raise if the input carries a template for a model that has no template stack (the ESMFold2 family: template
+  num_layer 0), naming the chain, rather than fold without it in silence -- as colabfold-cpp's cf-ef2 refuses it
+  (809d560). An empty `templates` list is no template."""
+  from alphafold3.model import model_config
+  if fold_input is None or spec.name not in model_config.ESMFOLD2_FAMILY:
+    return
+  for c in fold_input.chains:
+    if getattr(c, 'templates', None):
+      raise ValueError(f'chain {c.id}: {spec.name} has no template stack and cannot use the input\'s templates; '
+                       'remove them (or set "templates": []) to fold without')
+
+
 def _check_constraints(fold_input, model, pocket=True, force=False):
   """Refuse what `model` cannot honour rather than drop it: a pocket where only contacts are trained, and `force`
   (boltz's inference-time steering potential, not implemented here)."""
