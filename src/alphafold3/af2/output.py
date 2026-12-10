@@ -111,25 +111,24 @@ def predicted_structure(af2_outputs, batch, *, model_residue_index=None):
   predicted = af3_model.predicted_structure_from_coords(
       coords[None], batch, predicted_lddt=b_factors[None])
   # AF2's ordinary peptide bonds are implicit in its sequence input. Write
-  # them explicitly when authored labels have gaps, so reading the mmCIF does
-  # not lose the network's connectivity. Genuine cropped gaps stay unlinked.
-  if model_residue_index is not None:
-    layout = batch.convert_model_output.token_atoms_layout
-    chains = np.asarray(layout.chain_id)[:, 0]
-    residues = np.asarray(batch.token_features.residue_index)
-    positions = np.asarray(model_residue_index)
-    real = np.flatnonzero(np.asarray(batch.token_features.mask))
-    existing = {frozenset((str(atom['chain_id']), int(atom['res_id']), str(atom['atom_name']))
-                         for atom in (bond.from_atom, bond.dest_atom))
-                for bond in predicted.iter_bonds()}
-    pairs = []
-    for left, right in zip(real, real[1:]):
-      if chains[left] != chains[right] or positions[right] != positions[left] + 1:
-        continue
-      pair = ((str(chains[left]), int(residues[left]), 'C'),
-              (str(chains[right]), int(residues[right]), 'N'))
-      if frozenset(pair) not in existing:
-        pairs.append(pair)
-    if pairs:
-      predicted = predicted.add_bonds(pairs, bond_type='covale')
+  # them explicitly so reading the mmCIF preserves the network's connectivity.
+  # Use the positions seen by AF2; genuine cropped gaps stay unlinked.
+  layout = batch.convert_model_output.token_atoms_layout
+  chains = np.asarray(layout.chain_id)[:, 0]
+  residues = np.asarray(batch.token_features.residue_index)
+  positions = residues if model_residue_index is None else np.asarray(model_residue_index)
+  real = np.flatnonzero(np.asarray(batch.token_features.mask))
+  existing = {frozenset((str(atom['chain_id']), int(atom['res_id']), str(atom['atom_name']))
+                       for atom in (bond.from_atom, bond.dest_atom))
+              for bond in predicted.iter_bonds()}
+  pairs = []
+  for left, right in zip(real, real[1:]):
+    if chains[left] != chains[right] or positions[right] != positions[left] + 1:
+      continue
+    pair = ((str(chains[left]), int(residues[left]), 'C'),
+            (str(chains[right]), int(residues[right]), 'N'))
+    if frozenset(pair) not in existing:
+      pairs.append(pair)
+  if pairs:
+    predicted = predicted.add_bonds(pairs, bond_type='covale')
   return predicted

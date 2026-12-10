@@ -4,6 +4,7 @@ import json
 import numpy as np
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from alphafold3.af2 import features as af2_features
 from alphafold3.common import folding_input
 from alphafold3.constants import chemical_components
@@ -27,26 +28,43 @@ def _batch(*sequences):
   return feat_batch.Batch.from_data_dict(data)
 
 
-class FromAf3BatchScopeTest(absltest.TestCase):
+class FromAf3BatchScopeTest(parameterized.TestCase):
 
-  def test_numbered_output_keeps_peptide_links_and_true_crop_gaps(self):
+  @parameterized.named_parameters(
+      ('linear', ('A',), None, None, (('A', 1, 2), ('A', 2, 3))),
+      ('multichain', ('A', 'B'), None, None,
+       (('A', 1, 2), ('A', 2, 3), ('B', 1, 2), ('B', 2, 3))),
+      ('authored_labels', ('A',), {'A': (3, 6, 9)}, {'A': (1, 2, 3)},
+       (('A', 3, 6), ('A', 6, 9))),
+      ('model_gap', ('A',), {'A': (3, 6, 9)}, {'A': (1, 2, 5)}, (('A', 3, 6),)),
+      ('default_gap', ('A',), {'A': (1, 2, 5)}, None, (('A', 1, 2),)),
+  )
+  def test_output_keeps_peptide_links_and_true_crop_gaps(
+      self, chains, residue_numbering, model_residue_numbering, links):
     from alphafold3.af2 import output as af2_output
-    fi = folding_input.Input(name='numbered', rng_seeds=(1,), chains=[
-        folding_input.ProteinChain(id='A', sequence='AGA', ptms=(),
-            unpaired_msa='', paired_msa='', templates=())],
-        residue_numbering={'A': (3, 6, 9)}, model_residue_numbering={'A': (1, 2, 5)})
+    from alphafold3.common import output_cif
+    from alphafold3.structure import mmcif
+    pairs = tuple(((chain, left, 'C'), (chain, right, 'N'))
+                  for chain, left, right in links)
+    fi = folding_input.Input(name='peptide_links', rng_seeds=(1,), chains=[
+        folding_input.ProteinChain(id=chain, sequence='AGA', ptms=(),
+            unpaired_msa='', paired_msa='', templates=()) for chain in chains],
+        residue_numbering=residue_numbering, model_residue_numbering=model_residue_numbering)
     data = featurisation.featurise_input(fi, ccd=chemical_components.Ccd(), buckets=(64,))[0]
     output = af2_output.predicted_structure(
-        {'structure_module': {'final_atom_positions': np.zeros((3, 37, 3), np.float32)}},
-        feat_batch.Batch.from_data_dict(data), model_residue_index=data['model_residue_index'])
-    bonds = list(output.iter_bonds())
-    self.assertLen(bonds, 1)
-    self.assertEqual((bonds[0].from_atom['res_id'], bonds[0].dest_atom['res_id']), (3, 6))
-    self.assertEqual((bonds[0].from_atom['atom_name'], bonds[0].dest_atom['atom_name']), ('C', 'N'))
-    from alphafold3.structure import mmcif
-    written = mmcif.from_string(output.unstack()[0].to_mmcif())
-    self.assertEqual(list(written['_struct_conn.ptnr1_label_seq_id']), ['3'])
-    self.assertEqual(list(written['_struct_conn.ptnr2_label_seq_id']), ['6'])
+        {'structure_module': {'final_atom_positions': np.zeros((3 * len(chains), 37, 3), np.float32)}},
+        feat_batch.Batch.from_data_dict(data), model_residue_index=data.get('model_residue_index'))
+    self.assertEqual(tuple(tuple((atom['chain_id'], atom['res_id'], atom['atom_name'])
+                                for atom in (bond.from_atom, bond.dest_atom))
+                           for bond in output.iter_bonds()), pairs)
+    written = mmcif.from_string(output_cif.finalize_prediction_cif(
+        output.unstack()[0].to_mmcif(), fi))
+    for partner in (1, 2):
+      for field, index in (('label_asym_id', 0), ('label_seq_id', 1), ('label_atom_id', 2)):
+        self.assertEqual(list(written[f'_struct_conn.ptnr{partner}_{field}']),
+                         [str(pair[partner - 1][index]) for pair in pairs])
+    self.assertEqual(list(written['_struct_conn.conn_type_id']), ['covale'] * len(pairs))
+    self.assertEqual(list(written['_struct_conn.pdbx_value_order']), ['?'] * len(pairs))
 
   def test_protein_is_featurised(self):
     inputs, seq = af2_features.from_af3_batch(_batch(_protein('A'), _protein('B')))
