@@ -5,10 +5,11 @@ instructions, kept for this fork, which runs further AF3-architecture models
 through `--model` and is also published on PyPI as `alphafold3-colabfold`. The
 genetic databases and the AlphaFold 3 model parameters below are needed only for
 the local data pipeline and for `--model=alphafold3`; the other models fetch
-their own weights on first use. The PyPI wheel holds the `alphafold3` package
-only: `run_alphafold.py` and `fetch_databases.sh` are in this repository, and
-JAX, Haiku, RDKit, absl and tokamax are available through the `runtime` optional
-extra in this checkout. The `annotated-cif` extra adds AtomWorks and Biotite.
+their own weights on first use. Wheels built from this checkout include the
+`alphafold3` package and root `run_alphafold.py` runner, exposed through the
+`colabfold-jax` command. `fetch_databases.sh` remains in this repository. JAX,
+Haiku, RDKit, absl and tokamax are available through the `runtime` optional
+extra. The `annotated-cif` extra adds AtomWorks and Biotite.
 Install a wheel containing these extras or build this checkout; older published
 wheels may not expose them. GPU JAX and model/CCD data are installed separately.
 See the [annotated-CIF API](annotated_cif.md) for library usage and the

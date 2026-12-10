@@ -75,7 +75,10 @@ crosslinks, modified residues and non-protein chains are rejected. The runner
 keeps template support enabled by default, including for later daemon requests.
 
 `make_model_runner` selects the AF2 or AF3 engine and defaults to the registry's
-recycle and sampling settings. Explicit budgets override those defaults.
+recycle and sampling settings. Explicit budgets override those defaults. The
+ordinary CLI retains its upstream defaults: 10 recycles for the AF3-family
+runner and 3 for AF2. `alphafold3.inference` is a compatibility import for the
+RFD4 API; the implementation remains in the root `run_alphafold.py`.
 `predict_structure` automatically runs Chai's ESM2 tower or the ESMFold2 variant's
 matching ESM-C tower. An explicit `use_esm=False` opts out of that tower.
 BioEmu2 has `has_confidence=False`: it predicts structures with unavailable

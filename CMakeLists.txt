@@ -138,3 +138,6 @@ install(
         WEIGHTS_PROHIBITED_USE_POLICY.md
         WEIGHTS_TERMS_OF_USE.md
   DESTINATION alphafold3)
+
+# Preserve the upstream runner path while making the RFD4 API importable in wheels.
+install(FILES run_alphafold.py DESTINATION .)

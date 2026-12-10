@@ -102,7 +102,7 @@ manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 
 [project.scripts]
-colabfold-jax = "alphafold3.inference:run"
+colabfold-jax = "run_alphafold:run"
 build_data = "alphafold3.build_data:build_data"
 
 [tool.pytest.ini_options]
