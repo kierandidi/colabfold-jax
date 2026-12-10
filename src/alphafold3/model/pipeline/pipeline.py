@@ -546,6 +546,7 @@ class WholePdbPipeline:
         all_token_atoms_layout=all_token_atoms_layout,
         bond_layout=polymer_ligand_bonds,
         padding_shapes=padding_shapes,
+        bonds_are_topology=bonds_are_topology,
     )
     # Create ligand-ligand bond features.
     ligand_ligand_bond_info = features.LigandLigandBondInfo.compute_features(

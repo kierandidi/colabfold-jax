@@ -1242,7 +1242,7 @@ class ModelSpec:
     if self.name in ESMFOLD2_VARIANTS and not ESMFOLD2_VARIANTS[self.name]['msa']:
       return ()
     protein_only = any(self.featurise.get(knob) for knob in (
-        'bioemu2_features', 'chai_msa', 'boltz_msa', 'rf3_msa'))
+        'bioemu2_features', 'chai_msa', 'boltz_msa'))
     return ('protein',) if protein_only else ('protein', 'rna')
 
   @property

@@ -20,6 +20,7 @@ stays untouched and stock AlphaFold 3 is byte-identical to before.
 from __future__ import annotations
 
 import os
+import warnings
 
 import numpy as np
 from alphafold3.common import folding_input as input_lib
@@ -2360,33 +2361,18 @@ def _free_residue_msa(batch, unk=20):
   return batch
 
 
-def _drop_unsupported_json_conditioning(fold_input, spec):
-  """Keep the legacy JSON API permissive; annotated inputs are checked strictly."""
+def _check_input_conditioning(fold_input, spec):
+  """Warn about unused JSON MSAs without changing model-specific context."""
   if fold_input.bonds_are_topology:
     check_constraints_supported(fold_input, spec)
-    return fold_input
-  import dataclasses
-  import warnings
-  from alphafold3.common import folding_input as fi
-  chains = []
+    return
+  check_templates_supported(fold_input, spec)
   for chain in fold_input.chains:
-    if isinstance(chain, fi.RnaChain) and chain.unpaired_msa and 'rna' not in spec.msa_chain_types:
+    if isinstance(chain, input_lib.RnaChain) and chain.unpaired_msa and 'rna' not in spec.msa_chain_types:
       warnings.warn(f'{spec.name} ignores supplied RNA MSAs on JSON inputs', UserWarning, stacklevel=3)
-      chain = fi.RnaChain(id=chain.id, sequence=chain._sequence, modifications=chain.modifications,
-                          description=chain.description, unpaired_msa='')
-    elif isinstance(chain, fi.ProteinChain):
-      drop_msa = 'protein' not in spec.msa_chain_types and (chain.unpaired_msa or chain.paired_msa)
-      drop_templates = not spec.supports_templates and chain.templates
-      if drop_msa or drop_templates:
-        warnings.warn(f'{spec.name} ignores unsupported MSA/template conditioning on JSON inputs',
-                      UserWarning, stacklevel=3)
-        chain = fi.ProteinChain(id=chain.id, sequence=chain._sequence, ptms=chain.ptms,
-                                description=chain.description,
-                                unpaired_msa='' if drop_msa else chain.unpaired_msa,
-                                paired_msa='' if drop_msa else chain.paired_msa,
-                                templates=[] if drop_templates else chain.templates)
-    chains.append(chain)
-  return dataclasses.replace(fold_input, chains=chains)
+    elif (isinstance(chain, input_lib.ProteinChain) and 'protein' not in spec.msa_chain_types
+          and (chain.unpaired_msa or chain.paired_msa)):
+      warnings.warn(f'{spec.name} ignores supplied protein MSAs on JSON inputs', UserWarning, stacklevel=3)
 
 
 def prepare_input(fold_input, spec):
@@ -2409,7 +2395,7 @@ def prepare_input(fold_input, spec):
   'chai' -- OXT/OXT' off every non-standard amino acid, OP3 kept on every non-standard nucleotide (chai);
   process-wide like ccd_unk, applied by the pipeline before tokenising.
   """
-  fold_input = _drop_unsupported_json_conditioning(fold_input, spec)
+  _check_input_conditioning(fold_input, spec)
   knobs = spec.featurise
   from alphafold3.model import features as af3_features
   from alphafold3.structure import chemical_components as struc_chem_comps
@@ -3806,11 +3792,8 @@ def check_constraints_supported(fold_input, spec):
 
 
 def check_templates_supported(fold_input, spec):
-  """Raise if the input carries a template for a model that has no template stack (the ESMFold2 family: template
-  num_layer 0), naming the chain, rather than fold without it in silence -- as colabfold-cpp's cf-ef2 refuses it
-  (809d560). An empty `templates` list is no template."""
-  from alphafold3.model import model_config
-  if fold_input is None or spec.name not in model_config.ESMFOLD2_FAMILY:
+  """Refuse supplied templates for models without a template stack, naming the chain."""
+  if fold_input is None or spec.supports_templates:
     return
   for c in fold_input.chains:
     if getattr(c, 'templates', None):

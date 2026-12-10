@@ -1298,6 +1298,8 @@ def _bond_atom_is_token(
 def _bond_layout_at_token_centres(
     all_tokens: atom_layout.AtomLayout,
     bond_layout: atom_layout.AtomLayout,
+    *,
+    bonds_are_topology: bool = True,
 ) -> atom_layout.AtomLayout:
   """Address polymer bond ends by their residue token.
 
@@ -1311,7 +1313,13 @@ def _bond_layout_at_token_centres(
     raise ValueError('Bond layout must carry chain_type to locate polymer tokens')
 
   atom_names = bond_layout.atom_name.copy()
-  is_own_token = _bond_atom_is_token(all_tokens, bond_layout)
+  if bonds_are_topology:
+    is_own_token = _bond_atom_is_token(all_tokens, bond_layout)
+  else:
+    # Ordinary JSON retains the model's explicit atomization policy.
+    is_own_token = np.vectorize(
+        lambda c, r: (str(c), int(r)) in ATOMIZED_RESIDUES, otypes=[bool]
+    )(bond_layout.chain_id, bond_layout.res_id)
   peptide_mask = np.isin(
       bond_layout.chain_type, list(mmcif_names.PEPTIDE_CHAIN_TYPES)
   )
@@ -1344,6 +1352,8 @@ class PolymerLigandBondInfo:
       all_token_atoms_layout: atom_layout.AtomLayout,
       bond_layout: atom_layout.AtomLayout | None,
       padding_shapes: PaddingShapes,
+      *,
+      bonds_are_topology: bool = False,
   ) -> Self:
     """Computes the InterChainBondInfo features.
 
@@ -1353,13 +1363,16 @@ class PolymerLigandBondInfo:
         max_atoms_per_token)
       bond_layout: Bond layout for polymer-ligand bonds.
       padding_shapes: Padding shapes.
+      bonds_are_topology: Preserve authored atomized bond endpoints.
 
     Returns:
       A PolymerLigandBondInfo object.
     """
 
     if bond_layout is not None:
-      adjusted_bond_layout = _bond_layout_at_token_centres(all_tokens, bond_layout)
+      adjusted_bond_layout = _bond_layout_at_token_centres(
+          all_tokens, bond_layout, bonds_are_topology=bonds_are_topology
+      )
       # Remove bonds that are not in the crop.
       cropped_tokens_to_bonds = atom_layout.compute_gather_idxs(
           source_layout=all_tokens, target_layout=adjusted_bond_layout

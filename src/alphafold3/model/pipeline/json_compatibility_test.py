@@ -78,7 +78,7 @@ def test_json_polymer_ligand_link_keeps_ligand_leaving_atoms(model):
   assert ((layout.chain_id == 'L') & (layout.atom_name == 'O2')).any()
 
 
-@pytest.mark.parametrize('model', ['intellifold2', 'chai1', 'rosettafold3'])
+@pytest.mark.parametrize('model', ['intellifold2', 'chai1'])
 def test_unsupported_rna_msa_warns_for_json_refuses_for_annotated(model):
   inp = _input([_protein('AAAA'), {'rna': {'id': 'R', 'sequence': 'ACGU',
                                          'unpairedMsa': '>query\nACGU\n>hit\nACGA\n'}}])
@@ -86,7 +86,56 @@ def test_unsupported_rna_msa_warns_for_json_refuses_for_annotated(model):
   model_features.check_constraints_supported(inp, spec)
   with pytest.warns(UserWarning, match='ignores supplied RNA MSAs'):
     prepared = model_features.prepare_input(inp, spec)
-  assert prepared.rna_chains[0].unpaired_msa == ''
+  assert prepared.rna_chains[0].unpaired_msa == inp.rna_chains[0].unpaired_msa
   assert inp.rna_chains[0].unpaired_msa
   with pytest.raises(ValueError, match='has no encoder for supplied RNA MSAs'):
     model_features.prepare_input(dataclasses.replace(inp, bonds_are_topology=True), spec)
+
+
+@pytest.mark.parametrize('model', [
+    'alphafold3', 'protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2',
+    'intellifold2', 'chai1', 'esmfold2', 'helixfold3', 'bioemu2'])
+@pytest.mark.parametrize('topology', [False, True])
+def test_modified_polymer_ligand_bond_token_policy(model, topology):
+  inp = _input([_protein('GSAKLVEE', [{'ptmType': 'SEP', 'ptmPosition': 2}]),
+                {'ligand': {'id': 'L', 'ccdCodes': ['EDO']}}],
+               [[['A', 2, 'P'], ['L', 1, 'C2']]])
+  batch = _batch(dataclasses.replace(inp, bonds_are_topology=topology), model)
+  mask = batch['tokens_to_polymer_ligand_bonds:gather_mask'].all(axis=1)
+  edges = batch['tokens_to_polymer_ligand_bonds:gather_idxs'][mask]
+  layout = batch['token_atoms_layout'].item()
+  assert len(edges) == 1
+  assert tuple(layout.atom_name[edges[0], 0]) == ('P' if topology else 'CA', 'C2')
+
+
+@pytest.mark.parametrize('model', ['chai1', 'rosettafold3'])
+def test_json_rna_msa_preserves_model_context(model):
+  inp = _input([_protein('GSAKLVEE'), {'rna': {'id': 'R', 'sequence': 'ACGUAC',
+      'unpairedMsa': '>query\nACGUAC\n>hit\nACGAAC\n'}}])
+  spec = model_registry.get(model)
+  prepared = model_features.prepare_input(inp, spec)
+  batch = _batch(prepared, model)
+  batch = model_features.apply(batch, spec, fold_input=prepared,
+                               has_msa=model_features.input_has_msa(prepared), seed=1)
+  layout = batch['token_atoms_layout'].item()
+  rna = layout.chain_id[:, 0] == 'R'
+  assert np.all(batch['msa_mask'][0, rna])
+  np.testing.assert_allclose(batch['profile'][rna].sum(axis=1), 1)
+  if model == 'chai1':
+    assert 'msa_source' in batch
+  else:
+    assert spec.msa_chain_types == ('protein', 'rna')
+    assert np.all(batch['msa_mask'][1, rna])
+    assert np.count_nonzero(batch['profile'][rna][3]) == 2
+    model_features.prepare_input(dataclasses.replace(inp, bonds_are_topology=True), spec)
+
+
+@pytest.mark.parametrize('model', ['bioemu2', 'esmfold2'])
+@pytest.mark.parametrize('topology', [False, True])
+def test_unsupported_templates_are_refused(model, topology):
+  protein = _protein('GSAKLVEE')
+  protein['protein']['templates'] = [{'mmcif': 'data_unused', 'queryIndices': [0], 'templateIndices': [0]}]
+  inp = dataclasses.replace(_input([protein]), bonds_are_topology=topology)
+  message = 'has no encoder for supplied structural templates' if topology else 'has no template stack'
+  with pytest.raises(ValueError, match=message):
+    model_features.prepare_input(inp, model_registry.get(model))
