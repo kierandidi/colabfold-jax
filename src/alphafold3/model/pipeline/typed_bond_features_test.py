@@ -113,9 +113,12 @@ def test_leaving_atom_warning_uses_only_covalent_bonds(kind, monkeypatch):
   inp = fi.Input(name='leaving_warning_projection', rng_seeds=(7,), chains=(
       fi.Ligand(id='L', ccd_ids=('NAG',)), fi.Ligand(id='Z', ccd_ids=('ZN',))),
       bonded_atom_pairs=((('L', 1, 'C1'), ('Z', 1, 'ZN')),), bonded_atom_types=(kind,))
-  # Deliberately emulate an older caller that omitted ccd_leaving_atoms.
+  # Explicitly retain O1 so both bond types exercise the warning's covalent
+  # projection, independently of featuriser global state and glycan filtering.
   ccd = decoded_ccd.get_ccd()
-  batch = featurise_input(inp, ccd, buckets=(64,))[0]
+  batch = featurise_input(inp, ccd, buckets=(64,), drop_ligand_leaving_atoms=False)[0]
+  layout = batch['token_atoms_layout'].item()
+  assert np.any((layout.atom_name == 'O1') & (layout.chain_id == 'L') & batch['ref_mask'])
   warnings = []
   monkeypatch.setattr(logging, 'warning', lambda *args, **kwargs: warnings.append(args))
   model_features._check_ccd_leaving(batch, inp)

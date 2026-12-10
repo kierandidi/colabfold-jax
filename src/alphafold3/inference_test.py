@@ -36,7 +36,9 @@ def test_cli_preserves_upstream_recycle_defaults(monkeypatch, tmp_path, model, r
                                 unpaired_msa='', paired_msa='', templates=())], rng_seeds=(1,))
   monkeypatch.setattr(inference.folding_input, 'load_fold_inputs_from_path', lambda path: [inp])
   monkeypatch.setattr(inference, '_resolve_jax_backend', lambda: inference.JaxBackend.CPU)
-  monkeypatch.setattr(inference.jax, 'local_devices', lambda **kw: [SimpleNamespace(platform='cpu')])
+  device = inference.jax.devices('cpu')[0]
+  previous_default_device = inference.jax.config.jax_default_device
+  monkeypatch.setattr(inference.jax, 'local_devices', lambda **kw: [device])
   monkeypatch.setattr(inference, 'make_model_runner', construct)
   with flagsaver.flagsaver():
     argv = ['run_alphafold.py', f'--model={model}', f'--json_path={tmp_path / "input.json"}',
@@ -45,8 +47,12 @@ def test_cli_preserves_upstream_recycle_defaults(monkeypatch, tmp_path, model, r
     if recycles is not None:
       argv.append(f'--num_recycles={recycles}')
     inference.flags.FLAGS(argv)
-    with pytest.raises(Constructed):
-      inference.main(None)
+    try:
+      with pytest.raises(Constructed):
+        inference.main(None)
+    finally:
+      inference.jax.config.update('jax_default_device', previous_default_device)
+  assert calls[0]['device'] is device
   default = 3 if model_registry.get(model).engine == 'af2' else 10
   assert len(calls) == 1 and calls[0]['num_recycles'] == (default if recycles is None else recycles)
 
