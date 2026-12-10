@@ -1294,7 +1294,10 @@ def _rf3_msa(batch, fold_input):
       continue
     key = (c.sequence, c.paired_msa, c.unpaired_msa)
     if key not in entity_msa:
-      rows = [(s.strip(), str(900000 + r) if r else '') for r, (s, d) in enumerate(zip(p_seq, p_desc))]
+      # a paired row with no aligned residue is ColabFold's placeholder for an organism this chain lacks: atomworks
+      # has no such row (a missing species, msa.py:1164), so it is neither counted nor paired
+      rows = [(s.strip(), str(900000 + r) if r else '') for r, (s, d) in enumerate(zip(p_seq, p_desc))
+              if any('A' <= ch <= 'Z' for ch in s)]
       rows += [(s.strip(), '') for s, d in list(zip(u_seq, u_desc))[1 if rows else 0:]]
       rows = [(s, t) for s, t in rows if s] or [(c.sequence, '')]
       rows = rows[:_RF3_MAX_MSA_SEQS]
