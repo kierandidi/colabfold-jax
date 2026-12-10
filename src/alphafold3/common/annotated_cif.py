@@ -198,6 +198,7 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
         return atom_array
     ensure_annotations(atom_array, "is_protein", "is_nucleic_acid")
     is_polymer = atom_array.is_protein | atom_array.is_nucleic_acid
+    standard_nucleic = {"A", "C", "G", "U", "DA", "DC", "DG", "DT"}
 
     targets: set[tuple[str, int]] = set()
     positions = get_all_residue_positions(atom_array)
@@ -219,6 +220,16 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
             if not peptide:
                 targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
                                for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
+        if (ligand_bonds and bond_type != struc.BondType.COORDINATION
+                and not any(atom_array.element[k].upper() in METAL_ELEMENTS for k in (i, j))):
+            # OF3 0.4.5/0.5.0 find_modified_residue_atom_ids also atomizes
+            # canonical nucleotides joined by nonbackbone links (photodimers,
+            # for example). Its native phosphodiester atom set includes O5'.
+            names = {str(atom_array.atom_name[k]) for k in (i, j)}
+            if not names <= {"N", "C"} and not names <= {"P", "O3'", "O5'"}:
+                targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
+                               for k in (i, j) if atom_array.is_nucleic_acid[k]
+                               and atom_array.res_name[k] in standard_nucleic)
         if not ligand_bonds or is_polymer[i] == is_polymer[j]:
             continue
         polymer_idx = i if is_polymer[i] else j
@@ -249,6 +260,33 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
         if name in renamed.get_annotation_categories():
             renamed.del_annotation(name)
     return renamed
+
+
+def _validate_openbind_nucleic_links(atoms: AtomArray) -> None:
+    """Reject noncanonical links that native OF3 leaves outside atom tokens."""
+    if atoms.bonds is None:
+        return
+    ensure_annotations(atoms, "is_nucleic_acid")
+    standard = {"A", "C", "G", "U", "DA", "DC", "DG", "DT", "N", "DN"}
+    positions = get_all_residue_positions(atoms)
+    for i, j, order in atoms.bonds.as_array():
+        if (positions[i] == positions[j] or order == struc.BondType.COORDINATION
+                or not (atoms.is_nucleic_acid[i] and atoms.is_nucleic_acid[j])):
+            continue
+        left, right = sorted((i, j), key=positions.__getitem__)
+        implicit = (order == struc.BondType.SINGLE
+                    and atoms.chain_id[left] == atoms.chain_id[right]
+                    and positions[right] == positions[left] + 1
+                    and (atoms.atom_name[left], atoms.atom_name[right]) == ("O3'", "P"))
+        if implicit or all(atoms.res_name[k] not in standard for k in (i, j)):
+            continue
+        # create_token_bonds filters to bonds with BOTH endpoints atomized.
+        # Renaming an additional residue here would change native tokenization.
+        labels = [f"{atoms.chain_id[k]}:{atoms.res_id[k]}:{atoms.atom_name[k]}" for k in (i, j)]
+        raise ValueError(
+            "OpenFold3/OpenBind cannot encode noncanonical nucleic link "
+            f"{'--'.join(labels)}: native tokenization leaves an endpoint on a residue token"
+        )
 
 
 def _template_atom_mask(atoms: AtomArray, selected: np.ndarray, *, atomized_centers: bool = False) -> np.ndarray:
@@ -1016,6 +1054,8 @@ def annotated_cif_to_input(
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     atoms = _atomize_linked_residues(atoms, ligand_bonds=of3_polymer_policy)
+    if of3_polymer_policy:
+        _validate_openbind_nucleic_links(atoms)
     _validate_residue_pair_bonds(atoms, model)
     parents = {
         code: original

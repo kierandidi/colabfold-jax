@@ -260,3 +260,15 @@ non-atomized residue tokens. This does not assert parity with the file reader
 or make coordination a covalent reaction: leaving-atom removal and its checks
 still use only covalent bonds. OF3/OpenBind and the Protenix family exclude
 coordination before their bond-dependent atomization and free-residue rules.
+
+OpenFold3/OpenBind atomize canonical nucleotides carrying nonbackbone covalent
+links, including pyrimidine photodimers, as native
+[`find_modified_residue_atom_ids`](https://github.com/aqlaboratory/openfold-3/blob/c4771653c5d0a3ebb0b3af71b05efd64bc44ee86/openfold3/core/data/primitives/structure/tokenization.py#L90)
+does in releases 0.4.5 and 0.5.0. Ordinary adjacent O3′–P links remain implicit
+in the polymer sequence. The native phosphodiester atom set also contains O5′,
+so an unusual O5′–P link does not itself trigger atomization. Because native
+[`filter_fully_atomized_bonds`](https://github.com/aqlaboratory/openfold-3/blob/c4771653c5d0a3ebb0b3af71b05efd64bc44ee86/openfold3/core/data/primitives/structure/cleanup.py#L998)
+requires both endpoints to be atomized, annotated nucleic links that are neither
+ordinary backbone adjacency nor bonds between two atomized residues are refused
+with their named endpoints. They are not silently omitted or used to force a
+different tokenization from the native model.
