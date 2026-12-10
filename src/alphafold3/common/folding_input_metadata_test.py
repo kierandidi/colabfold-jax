@@ -22,6 +22,41 @@ def test_json_roundtrip_preserves_bond_metadata(order, topology):
 
 
 @pytest.mark.parametrize('topology', [False, True])
+@pytest.mark.parametrize('metadata', ['default', 'typed', 'reversed'])
+def test_to_structure_preserves_bond_types(metadata, topology):
+  from alphafold3.constants import chemical_components, mmcif_names
+  from alphafold3.model.pipeline import inter_chain_bonds
+
+  covalent = (('A', 2, 'SG'), ('A', 1, 'SG'))
+  coordination = (('A', 1, 'SG'), ('Z', 1, 'ZN'))
+  pairs, types = (covalent, coordination), ('covale', 'metalc')
+  if metadata == 'reversed':
+    pairs, types = pairs[::-1], types[::-1]
+  inp = folding_input.Input(name='cys_zinc', rng_seeds=(1,),
+      chains=(folding_input.ProteinChain(id='A', sequence='CC', ptms=()),
+              folding_input.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=pairs,
+      bonded_atom_types=None if metadata == 'default' else types,
+      bonds_are_topology=topology)
+  struct = inp.to_structure(chemical_components.Ccd())
+  assert tuple(struct.bonds.type) == (('covale', 'covale') if metadata == 'default' else types)
+  from_idx, dest_idx = struct.bonds.get_atom_indices(struct.atom_key)
+  for field, index in [('chain_id', 0), ('res_id', 1), ('atom_name', 2)]:
+    np.testing.assert_array_equal(getattr(struct, field)[from_idx], [a[index] for a, _ in pairs])
+    np.testing.assert_array_equal(getattr(struct, field)[dest_idx], [b[index] for _, b in pairs])
+
+  layout = inter_chain_bonds.get_bond_layout(
+      bond_threshold=np.inf, struct=struct,
+      allowed_chain_types1=(mmcif_names.PROTEIN_CHAIN,),
+      allowed_chain_types2=(mmcif_names.PROTEIN_CHAIN, mmcif_names.NON_POLYMER_CHAIN),
+      include_bond_types=('covale',), allow_multiple_bonds_per_atom=True,
+      include_intra_chain_polymer=True)
+  expected = pairs if metadata == 'default' else (covalent,)
+  for field, index in [('chain_id', 0), ('res_id', 1), ('atom_name', 2)]:
+    np.testing.assert_array_equal(getattr(layout, field), [[a[index], b[index]] for a, b in expected])
+
+
+@pytest.mark.parametrize('topology', [False, True])
 @pytest.mark.parametrize('model', ['chai1', 'boltz2'])
 @pytest.mark.parametrize('case', ['peptide', 'reversed', 'gap', 'double', 'unknown', 'missing_order',
                                 'cycle', 'disulfide', 'modified', 'ligand', 'interchain', 'coordination'])

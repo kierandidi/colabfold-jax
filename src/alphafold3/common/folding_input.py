@@ -1789,6 +1789,11 @@ class Input:
         bond_type=mmcif_names.COVALENT_BOND,
         release_date=None,
     )
+    if self.bonded_atom_types is not None:
+      bond_types = result.bonds.type.copy()
+      bond_types[:] = self.bonded_atom_types
+      result = result.copy_and_update(
+          bonds=result.bonds.copy_and_update(type=bond_types))
     if self.residue_numbering:
       numbering = result.residues_table.id.copy()
       for chain, key in zip(result.chains_table.id, result.chains_table.key, strict=True):
