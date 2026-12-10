@@ -225,10 +225,13 @@ conformers and stereochemistry perception. Stereo validation rejects references
 that the installed production reader cannot represent. Historical validation
 with RDKit 2025.9.4 does not qualify the updated runtime.
 
-When `num_recycles` is omitted, the runner uses `spec.default_num_recycles`:
-Boltz2 and OpenFold3 use 3, Chai1 uses 2, and ESMFold2 variants and Mol1 use 19.
-An explicit value overrides the model default. Recycle counts can change both
-runtime and predictions, so record the effective count in comparisons.
+The `run_alphafold.py` CLI keeps its existing recycle defaults: 10 for models
+using the AF3 runner and 3 for AF2. Passing `--num_recycles` overrides these.
+The Python factory `make_model_runner(..., num_recycles=None)` uses the model's
+registry default instead: for example, Boltz2 and OpenFold3 use 3, Chai1 uses 2,
+and ESMFold2 variants and Mol1 use 19. Passing an explicit count to the factory
+overrides that default. Recycle counts can change both runtime and predictions,
+so record the effective count in comparisons.
 
 Ordinary JSON keeps the upstream tokenization and bond policies: MSE is not
 unconditionally atomized, AF3 excludes all polymer–polymer bonds from its bond
@@ -236,6 +239,17 @@ features, and glycans use the model's existing leaving-atom policy. Unsupported
 JSON MSAs produce a warning and retain upstream context behavior. Unsupported
 templates are refused for both JSON and annotated inputs. Annotated inputs reject unsupported MSAs, so a
 preserved annotation cannot be mistaken for a consumed model feature.
+
+Template mappings are validated on ordinary JSON as well as annotated inputs.
+`queryIndices` and `templateIndices` must have equal lengths and contain unique,
+nonnegative integers on each side; the template CIF must be nonempty. Query
+indices are also checked against the query sequence length. Invalid mappings
+are rejected rather than truncated or collapsed when converted to a dictionary.
+
+The optional `fix_standalone_glycans` flag also allows multiple bonds per atom
+when collecting polymer–ligand and ligand–ligand bonds for leaving-atom removal.
+This applies to ordinary JSON too when the flag is enabled; it remains disabled
+by default.
 
 The upstream template skip for protein chains with four or fewer tokens remains
 in place. The prediction entrypoint rejects annotated requests whose supplied
