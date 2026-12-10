@@ -227,13 +227,14 @@ def read_annotated_structure(path: str | Path) -> AnnotatedStructure:
 
 
 @cache
-def _catalogue_references(code: str) -> tuple[AtomArray, ...]:
-  """Cache heavy-atom CCD references sorted by atom name."""
+def _catalogue_references(code: str, *, include_hydrogens: bool = False) -> tuple[AtomArray, ...]:
+  """Cache CCD references sorted by atom name, normally excluding hydrogens."""
   # Deposited CIFs may use a different CCD release from the one shipped with Biotite.
   references = [get_ccd_component_from_biotite(code)] if code in get_available_ccd_codes_in_biotite() else []
   if CCD_MIRROR_PATH and code in get_standard_ccd_codes():
     references.append(atom_array_from_bundled_ccd_code(code))
-  references = [_retype_metal_bonds_to_coordination(ref[ref.element != "H"]) for ref in references]
+  references = [_retype_metal_bonds_to_coordination(ref.copy() if include_hydrogens else ref[ref.element != "H"])
+                for ref in references]
   for reference in references:
     if len(reference) == 1 and reference.bonds is None:
       reference.bonds = BondList(1)
@@ -328,12 +329,17 @@ def _matches_catalogue(
   array: AtomArray,
   code: str,
   declared_stereo: dict[tuple[str, ...], str] | None,
+  *,
+  require_complete: bool = False,
 ) -> bool:
-  """Match the supplied atoms and stereochemistry against their CCD reference."""
+  """Match CCD chemistry; complete matches retain explicit hydrogen inventories."""
   if not len(array) or array.bonds is None or "charge" not in array.get_annotation_categories():
     return False
   ordered = array[np.argsort(array.atom_name)]
-  for reference in _catalogue_references(code):
+  include_hydrogens = require_complete and bool(np.isin(array.element, ('H', 'D', 'T')).any())
+  for reference in _catalogue_references(code, include_hydrogens=include_hydrogens):
+    if require_complete and len(reference) != len(array):
+      continue
     reference = reference[np.isin(reference.atom_name, array.atom_name)]
     if len(reference) != len(array):
       continue
@@ -431,8 +437,22 @@ def _validate_structure_chemistry(array, block, charges):
     if code not in codes:
       continue
     if declared_stereo := ccd_stereochemistry.get(code):
-      reference_stereo = component_stereochemistry(component) or {}
-      if any(reference_stereo.get(key) != value for key, value in declared_stereo.items()):
+      reference_stereo = component_stereochemistry(component)
+      if reference_stereo is None:
+        # Absent charges use the existing catalogue fallback; explicit unknowns
+        # cannot establish the exact chemistry needed to validate named stereo.
+        table = block['chem_comp_atom']
+        charge = table.get('charge')
+        unknown_charge = charge is not None and np.isin(
+          charge.as_array(str)[table['comp_id'].as_array(str) == code], ('', '?', '.')
+        ).any()
+        supplied = _retype_metal_bonds_to_coordination(component.copy())
+        if unknown_charge or not _matches_catalogue(supplied, code, declared_stereo, require_complete=True):
+          raise ValueError(
+            f'Cannot validate {code} declared stereochemistry without authored reference geometry '
+            'or exact catalogue chemistry'
+          )
+      elif any(reference_stereo.get(key) != value for key, value in declared_stereo.items()):
         raise ValueError(f'{code} declared stereochemistry conflicts with its authored CCD reference geometry')
     # AF3's user CCD includes nonstandard residues, but excludes canonical polymers.
     if code not in STANDARD_POLYMER_RESIDUES:

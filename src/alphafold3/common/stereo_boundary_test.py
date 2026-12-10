@@ -234,3 +234,118 @@ def test_partial_reference_requires_complete_tetrahedral_frames(case):
   np.testing.assert_array_equal(reference.coord, original.coord)
   np.testing.assert_array_equal(reference.charge, original.charge)
   np.testing.assert_array_equal(reference.bonds.as_array(), original.bonds.as_array())
+
+
+@pytest.mark.parametrize('code', ['ALA', 'SIA', 'SAM', 'FUM'])
+@pytest.mark.parametrize('change', [
+    'catalogue', 'heavy_only', 'absent_charge', 'unknown_charge', 'dot_charge', 'zero_charge', 'changed_charge',
+    'changed_graph', 'changed_element', 'changed_stereo', 'custom_code', 'partial_frame', 'missing_atom',
+    'hydrogen_delete', 'hydrogen_add', 'hydrogen_swap', 'hydrogen_charge', 'hydrogen_d', 'hydrogen_t',
+])
+def test_missing_reference_stereo_requires_exact_catalogue(tmp_path, code, change):
+  from alphafold3.common import structure_io
+  cached = [entry for include in (False, True)
+            for entry in structure_io._catalogue_references(code, include_hydrogens=include)]
+  originals = [entry.copy() for entry in cached]
+  reference = get_ccd_component_from_biotite(code).copy()
+  path, _ = _custom(tmp_path, reference=reference)
+  block = CIFFile.read(path).block
+  for category, field in [('chem_comp', 'id'), ('chem_comp_atom', 'comp_id'), ('chem_comp_bond', 'comp_id')]:
+    block[category][field] = [code] * block[category].row_count
+  atoms, bonds = block['chem_comp_atom'], block['chem_comp_bond']
+  if change == 'partial_frame':
+    center = next(iter(component_stereochemistry(reference)))[1]
+    for axis in 'xyz':
+      values = atoms[f'pdbx_model_Cartn_{axis}_ideal'].as_array(float)
+      values[atoms['atom_id'].as_array(str) == center] = np.nan
+      atoms[f'pdbx_model_Cartn_{axis}_ideal'] = values
+  else:
+    for axis in 'xyz':
+      del atoms[f'pdbx_model_Cartn_{axis}_ideal']
+  if change == 'heavy_only':
+    names = atoms['atom_id'].as_array(str)[atoms['type_symbol'].as_array(str) != 'H']
+    keep_atoms = np.isin(atoms['atom_id'].as_array(str), names)
+    keep_bonds = (np.isin(bonds['atom_id_1'].as_array(str), names)
+                  & np.isin(bonds['atom_id_2'].as_array(str), names))
+    block['chem_comp_atom'] = CIFCategory({key: value.as_array(str)[keep_atoms] for key, value in atoms.items()})
+    block['chem_comp_bond'] = CIFCategory({key: value.as_array(str)[keep_bonds] for key, value in bonds.items()})
+  elif change == 'absent_charge':
+    del atoms['charge']
+  elif change in ('unknown_charge', 'dot_charge', 'zero_charge'):
+    atoms['charge'] = [{'unknown_charge': '?', 'dot_charge': '.', 'zero_charge': '0'}[change]] * atoms.row_count
+  elif change == 'changed_charge':
+    values = atoms['charge'].as_array(int)
+    values[0] += 1
+    atoms['charge'] = values
+  elif change == 'changed_graph':
+    block['chem_comp_bond'] = CIFCategory({key: value.as_array(str)[1:] for key, value in bonds.items()})
+  elif change == 'changed_element':
+    values = atoms['type_symbol'].as_array(str)
+    values[0] = 'S' if values[0] != 'S' else 'C'
+    atoms['type_symbol'] = values
+  elif change == 'changed_stereo':
+    for table in (atoms, bonds):
+      table['pdbx_stereo_config'] = [{'R': 'S', 'S': 'R', 'E': 'Z', 'Z': 'E'}.get(value, value)
+                                    for value in table['pdbx_stereo_config'].as_array(str)]
+  elif change == 'custom_code':
+    for category, field in [('chem_comp', 'id'), ('chem_comp_atom', 'comp_id'), ('chem_comp_bond', 'comp_id')]:
+      block[category][field] = ['ZSTQ'] * block[category].row_count
+    reference.res_name[:] = 'ZSTQ'
+  elif change == 'missing_atom':
+    heavy = reference[reference.element != 'H']
+    stereo_atoms = {key[1] for key in component_stereochemistry(reference) if key[0] == 'atom'}
+    missing = next(str(name) for i, name in enumerate(heavy.atom_name)
+                   if name not in stereo_atoms and len(heavy.bonds.get_bonds(i)[0]) == 1)
+    keep_atoms = atoms['atom_id'].as_array(str) != missing
+    keep_bonds = ((bonds['atom_id_1'].as_array(str) != missing)
+                  & (bonds['atom_id_2'].as_array(str) != missing))
+    block['chem_comp_atom'] = CIFCategory({key: value.as_array(str)[keep_atoms] for key, value in atoms.items()})
+    block['chem_comp_bond'] = CIFCategory({key: value.as_array(str)[keep_bonds] for key, value in bonds.items()})
+    reference = reference[reference.atom_name != missing]
+  elif change.startswith('hydrogen_'):
+    hydrogens = np.flatnonzero(reference.element == 'H')
+    hydrogen = int(hydrogens[0])
+    name = str(reference.atom_name[hydrogen])
+    if change == 'hydrogen_delete':
+      keep_atoms = atoms['atom_id'].as_array(str) != name
+      keep_bonds = ((bonds['atom_id_1'].as_array(str) != name)
+                    & (bonds['atom_id_2'].as_array(str) != name))
+      block['chem_comp_atom'] = CIFCategory({key: value.as_array(str)[keep_atoms] for key, value in atoms.items()})
+      block['chem_comp_bond'] = CIFCategory({key: value.as_array(str)[keep_bonds] for key, value in bonds.items()})
+    elif change == 'hydrogen_add':
+      index = int(np.flatnonzero(atoms['atom_id'].as_array(str) == name)[0])
+      columns = {key: list(value.as_array(str)) + [value.as_array(str)[index]] for key, value in atoms.items()}
+      columns['atom_id'][-1] = 'HXEX'
+      block['chem_comp_atom'] = CIFCategory(columns)
+    elif change == 'hydrogen_swap':
+      parent = reference.bonds.get_bonds(hydrogen)[0][0]
+      second = next(int(i) for i in hydrogens if reference.bonds.get_bonds(int(i))[0][0] != parent)
+      other = str(reference.atom_name[second])
+      for field in ('atom_id_1', 'atom_id_2'):
+        bonds[field] = [other if value == name else name if value == other else value
+                        for value in bonds[field].as_array(str)]
+    elif change == 'hydrogen_charge':
+      values = atoms['charge'].as_array(int)
+      values[atoms['atom_id'].as_array(str) == name] = 1
+      atoms['charge'] = values
+    else:
+      values = atoms['type_symbol'].as_array(str)
+      values[atoms['atom_id'].as_array(str) == name] = 'D' if change == 'hydrogen_d' else 'T'
+      atoms['type_symbol'] = values
+  observed = reference[reference.element != 'H']
+  original = observed.copy()
+  original_block = block.serialize()
+  accepted = change in ('catalogue', 'heavy_only', 'absent_charge') or (change == 'zero_charge' and code != 'SAM')
+  if accepted:
+    structure_io._validate_structure_chemistry(observed, block, [None] * len(observed))
+  else:
+    with pytest.raises(ValueError):
+      structure_io._validate_structure_chemistry(observed, block, [None] * len(observed))
+  np.testing.assert_array_equal(observed.coord, original.coord)
+  np.testing.assert_array_equal(observed.charge, original.charge)
+  np.testing.assert_array_equal(observed.bonds.as_array(), original.bonds.as_array())
+  assert block.serialize() == original_block
+  for entry, original in zip(cached, originals, strict=True):
+    for field in ('coord', 'charge', 'atom_name', 'element'):
+      np.testing.assert_array_equal(getattr(entry, field), getattr(original, field))
+    np.testing.assert_array_equal(entry.bonds.as_array(), original.bonds.as_array())
