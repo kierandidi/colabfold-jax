@@ -65,12 +65,15 @@ def _component_centres(res_name: str):
   Cached because it costs an RDKit mol build + stereo perception per residue TYPE,
   and a chain re-uses at most ~20 of them.
   '''
-  from rdkit import Chem as rd_chem
-
-  from alphafold3.data.tools import rdkit_utils
   from alphafold3.constants.decoded_ccd import get_ccd
 
-  ccd_cif = get_ccd().get(res_name)
+  return _cif_centres(get_ccd().get(res_name))
+
+
+def _cif_centres(ccd_cif):
+  '''_component_centres for one component's CCD cif (a built-in or a userCCD entry).'''
+  from alphafold3.data.tools import rdkit_utils
+
   if not ccd_cif:
     return ()
   mol = None
@@ -86,6 +89,27 @@ def _component_centres(res_name: str):
       mol = None
   if mol is None:
     return ()                              # unparseable component: no chiral term
+  return _mol_centres(mol)
+
+
+@functools.lru_cache(maxsize=64)
+def _smiles_centres(smiles: str):
+  '''_component_centres for a SMILES ligand: its @/@@ centres, named as the featuriser names a SMILES molecule's
+  atoms (features._reference_mol: AddHs, then assign_atom_names_from_graph). RF3's pipeline marks a SMILES ligand's
+  stereocentres as it does a CCD component's (rc-foundry rf3/data/pipelines.py:435; colabfold-cpp 198ac57).'''
+  from rdkit import Chem as rd_chem
+
+  from alphafold3.data.tools import rdkit_utils
+
+  mol = rd_chem.MolFromSmiles(smiles)
+  if mol is None:
+    return ()
+  mol = rdkit_utils.assign_atom_names_from_graph(rd_chem.AddHs(mol))
+  return _mol_centres(rd_chem.RemoveHs(mol))
+
+
+def _mol_centres(mol):
+  from rdkit import Chem as rd_chem
   # includeUnassigned=False: only centres RDKit is confident are stereocentres.
   # force=True re-perceives rather than trusting cached properties on the mol.
   centres = rd_chem.FindMolChiralCenters(mol, force=True, includeUnassigned=False,
@@ -216,7 +240,27 @@ def _residue_slot_map(batch, mask, num_dense):
   return list(groups.values())
 
 
-def build_chiral_features(batch, max_centres=None):
+def _ligand_centres(fold_input):
+  '''res_name -> centres for the components the built-in CCD does not hold: a SMILES ligand (LIG_<chain id>) and a
+  userCCD component.'''
+  if fold_input is None:
+    return {}
+  from alphafold3.common import folding_input as fi
+  out = {}
+  for c in fold_input.chains:
+    if isinstance(c, fi.Ligand) and c.smiles is not None:
+      out[f'LIG_{c.id}'] = lambda smiles=c.smiles: _smiles_centres(smiles)
+  user_ccd = getattr(fold_input, 'user_ccd', None)
+  if user_ccd:
+    from alphafold3.constants import chemical_components
+    ccd = chemical_components.Ccd(user_ccd=user_ccd)
+    for c in fold_input.chains:
+      for code in (getattr(c, 'ccd_ids', None) or ()):
+        out.setdefault(code, lambda code=code: _cif_centres(ccd.get(code)))
+  return out
+
+
+def build_chiral_features(batch, max_centres=None, fold_input=None):
   '''chiral_centers (n,4) int32 + chiral_angles (n,) float32 for a featurised batch.
 
   Reads only what the batch already carries: ref_atom_name_chars gives the atom name
@@ -245,10 +289,12 @@ def build_chiral_features(batch, max_centres=None):
   #     dense slots can never assemble a centre. A polymer residue is one token, which
   #     is why this was invisible for proteins.
   residues = _residue_slot_map(batch, mask, num_dense)
+  # a userCCD entry overrides the built-in CCD's, as the featuriser's Ccd does
+  extra = _ligand_centres(fold_input)
 
   rows = []
   for res_name, slot in residues:
-    centres = _component_centres(res_name)
+    centres = extra[res_name]() if res_name in extra else _component_centres(res_name)
     if not centres:
       continue
     for centre_name, bonded_names in centres:
@@ -281,9 +327,9 @@ def build_chiral_features(batch, max_centres=None):
   return centres_arr, angles_arr
 
 
-def attach_chiral_features(batch, max_centres=None):
+def attach_chiral_features(batch, max_centres=None, fold_input=None):
   '''add chiral_centers / chiral_angles to a featurised batch, in place.'''
-  centres, angles = build_chiral_features(batch, max_centres=max_centres)
+  centres, angles = build_chiral_features(batch, max_centres=max_centres, fold_input=fold_input)
   batch['chiral_centers'] = centres
   batch['chiral_angles'] = angles
   return batch

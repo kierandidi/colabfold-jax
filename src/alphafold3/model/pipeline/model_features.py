@@ -2516,7 +2516,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _padded_key_window(batch)
   if knobs.get('chirals'):
     from alphafold3.model.pipeline import chiral_features
-    chiral_features.attach_chiral_features(batch)
+    chiral_features.attach_chiral_features(batch, fold_input=fold_input)
   if knobs.get('zero_msa_without_alignment') and not has_msa:
     _zero_msa(batch)
   if knobs.get('chai_msa') and has_msa and fold_input is not None:
