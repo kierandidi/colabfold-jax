@@ -3,18 +3,18 @@
 # AlphaFold 3 source code is licensed under CC BY-NC-SA 4.0. To view a copy of
 # this license, visit https://creativecommons.org/licenses/by-nc-sa/4.0/
 
-"""Build the CCD pickles from the components an input actually names.
+"""Build the CCD files from the components an input actually names.
 
 `build_data` parses libcifpp's whole 518 MB components.cif -- 51,275 components
--- to produce `ccd.pickle` (505 MB) and `chemical_component_sets.pickle`. That
+-- to produce `ccd.msgpack` and `chemical_component_sets.msgpack`. That
 is 48 s of a Colab session for a fold that references perhaps thirty codes.
 
 LocalFold fetches one component at a time from
 `https://files.rcsb.org/ligands/download/<CODE>.cif` (kilobytes each), and the
 same trick works here because `Ccd` already accepts an arbitrary
-`ccd_pickle_path`.
+`ccd_msgpack_path`.
 
-WHY THIS IS SAFE, and where it is not. Both pickles are derived from the SAME
+WHY THIS IS SAFE, and where it is not. Both files are derived from the SAME
 fetched set, so they are self-consistent: a glycan in the set is classified as
 one by `chemical_component_sets`, and inter-chain bond detection sees what it
 expects. The failure mode is a component the input names and we did not fetch --
@@ -28,7 +28,6 @@ generous -- every standard residue, every code named anywhere in the input.
 from __future__ import annotations
 
 import concurrent.futures
-import pickle
 import urllib.error
 import urllib.request
 
@@ -83,9 +82,9 @@ def fetch_cifs(codes, max_workers: int = 16, log=None) -> dict[str, str]:
   return out
 
 
-def write_pickles(codes, ccd_pickle_path, sets_pickle_path, log=print,
-                  libcifpp_dir=None):
-  """Fetch `codes` and write the two pickles `alphafold3.constants` reads.
+def write_ccd_files(codes, ccd_msgpack_path, sets_msgpack_path, log=print,
+                    libcifpp_dir=None):
+  """Fetch `codes` and write the two MessagePack files `alphafold3.constants` reads.
 
   `libcifpp_dir`, if given, also gets a `components.cif` holding the same
   fetched components. libcifpp needs one for DSSP, and without it every fold
@@ -99,6 +98,7 @@ def write_pickles(codes, ccd_pickle_path, sets_pickle_path, log=print,
 
   from alphafold3.constants.converters import chemical_component_sets_gen
   from alphafold3.cpp import cif_dict
+  import msgpack
 
   cifs = fetch_cifs(codes, log=log)
   log(f'fetched {len(cifs)} of {len(codes)} components from files.rcsb.org')
@@ -108,15 +108,17 @@ def write_pickles(codes, ccd_pickle_path, sets_pickle_path, log=print,
   ccd = {k: v.to_dict()
          for k, v in cif_dict.parse_multi_data_cif(merged).items()}
   from alphafold3.constants import chemical_components
-  chemical_components.write_atomic(ccd_pickle_path, lambda f: pickle.dump(ccd, f))
-  chemical_components.write_ccd_index(ccd, ccd_pickle_path)
+  # as ccd_msgpack_gen writes it: components and each one's fields sorted
+  ccd = {k: dict(sorted(ccd[k].items())) for k in sorted(ccd)}
+  chemical_components.write_atomic(ccd_msgpack_path, lambda f: msgpack.pack(ccd, f))
+  chemical_components.write_ccd_index(ccd, ccd_msgpack_path)
   sets = chemical_component_sets_gen.find_ions_and_glycans_in_ccd(ccd)
-  chemical_components.write_atomic(sets_pickle_path, lambda f: pickle.dump(sets, f))
+  chemical_components.write_atomic(sets_msgpack_path, lambda f: msgpack.pack(sets, f))
   if libcifpp_dir is not None:
     os.makedirs(libcifpp_dir, exist_ok=True)
     dst = os.path.join(libcifpp_dir, 'components.cif')
     with open(dst, 'w') as f:
       f.write(merged)
     log(f'wrote {dst} ({os.path.getsize(dst) / 1e6:.2f} MB) so DSSP works')
-  log(f'wrote {ccd_pickle_path} ({len(ccd)} components) and {sets_pickle_path}')
+  log(f'wrote {ccd_msgpack_path} ({len(ccd)} components) and {sets_msgpack_path}')
   return ccd

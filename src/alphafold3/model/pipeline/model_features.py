@@ -2223,7 +2223,8 @@ def _pair_raw_hits_by_species(fold_input):
   """
   import dataclasses
   from alphafold3.common import folding_input as fi
-  from alphafold3.data import msa_features, parsers
+  from alphafold3.cpp import msa_features
+  from alphafold3.data import parsers
   from alphafold3.model import msa_pairing
   chains = [c for c in fold_input.chains if isinstance(c, fi.ProteinChain) and c.paired_msa]
   if len(chains) < 2:

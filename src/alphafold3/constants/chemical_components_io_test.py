@@ -2,13 +2,13 @@
 
 from concurrent import futures
 from pathlib import Path
-import pickle
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
 from alphafold3.constants import chemical_components as cc
+import msgpack
 
 
 class ChemicalComponentsIoTest(unittest.TestCase):
@@ -16,7 +16,7 @@ class ChemicalComponentsIoTest(unittest.TestCase):
   def setUp(self):
     self.directory = tempfile.TemporaryDirectory()
     self.addCleanup(self.directory.cleanup)
-    self.path = Path(self.directory.name) / 'ccd.pickle'
+    self.path = Path(self.directory.name) / 'ccd.msgpack'
 
   def test_threaded_writers_publish_complete_files(self):
     ready = threading.Barrier(2)
@@ -87,14 +87,14 @@ class ChemicalComponentsIoTest(unittest.TestCase):
     self.assertEqual(dict(indexed), old)
     self.assertEqual(dict(cc._read_index(self.path)), new)
 
-  def test_truncated_index_recovers_from_complete_pickle(self):
+  def test_truncated_index_recovers_from_complete_msgpack(self):
     expected = {'ALA': {'_chem_comp.id': ['ALA']}}
-    self.path.write_bytes(pickle.dumps(expected))
+    self.path.write_bytes(msgpack.packb(expected))
     index = Path(f'{self.path}.index')
     index.write_bytes(b'partial')
     self.assertEqual(dict(cc.Ccd(self.path)), expected)
     self.assertEqual(dict(cc._read_index(self.path)), expected)
-    cc._load_ccd_pickle_cached.cache_clear()
+    cc._load_ccd_msgpack_cached.cache_clear()
 
 
 if __name__ == '__main__':

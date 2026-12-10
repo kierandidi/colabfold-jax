@@ -185,9 +185,24 @@ class Template:
       query_to_template_map: A mapping from query residue index to template
         residue index.
     """
+    if not mmcif:
+      raise ValueError('The template mmCIF must be a non-empty string.')
+
     self._mmcif = mmcif
     # Needed to make the Template class hashable.
     self._query_to_template = tuple(query_to_template_map.items())
+
+    for pos, (query_index, hit_index) in enumerate(
+        query_to_template_map.items(), start=1
+    ):
+      if query_index < 0:
+        raise ValueError(
+            f'Query residue index {query_index} at position {pos} is negative.'
+        )
+      if hit_index < 0:
+        raise ValueError(
+            f'Template residue index {hit_index} at position {pos} is negative.'
+        )
 
   @property
   def query_to_template_map(self) -> Mapping[int, int]:
@@ -208,6 +223,49 @@ class Template:
         other._query_to_template
     )
     return mmcifs_equal and maps_equal
+
+  @classmethod
+  def from_dict(
+      cls,
+      json_dict: Mapping[str, Any],
+      json_path: epath.PathLike | None = None,
+  ) -> Self:
+    """Constructs Template from the AlphaFold JSON dict.
+
+    Args:
+      json_dict: JSON dict representing the template, must have keys 'mmcif' or
+        'mmcifPath', 'queryIndices', and 'templateIndices'.
+      json_path: The path to the JSON file, used to resolve paths inside that
+        are relative to it.
+    """
+    _validate_keys(
+        json_dict.keys(),
+        {'mmcif', 'mmcifPath', 'queryIndices', 'templateIndices'},
+    )
+    mmcif = json_dict.get('mmcif', None)
+    mmcif_path = json_dict.get('mmcifPath', None)
+    if mmcif and mmcif_path:
+      raise ValueError('Only one of mmcif/mmcifPath can be set.')
+    if mmcif and len(mmcif) < 256 and epath.Path(mmcif).exists():
+      raise ValueError('Set the template path using the "mmcifPath" field.')
+    if mmcif_path:
+      mmcif = _read_file(path=mmcif_path, json_path=json_path)
+    query_to_template_map = dict(
+        zip(
+            json_dict['queryIndices'],
+            json_dict['templateIndices'] or [],  # AlphaFold < 3.0.4 used None.
+            strict=True,
+        )
+    )
+    return cls(mmcif=mmcif, query_to_template_map=query_to_template_map)
+
+  def to_dict(self) -> Mapping[str, Any]:
+    """Converts Template to an AlphaFold JSON dict."""
+    return {
+        'mmcif': self._mmcif,
+        'queryIndices': [m[0] for m in self._query_to_template],
+        'templateIndices': [m[1] for m in self._query_to_template],
+    }
 
 
 class ProteinChain:
@@ -256,14 +314,28 @@ class ProteinChain:
         field is unset and must be filled in by the data pipeline before
         featurisation. The list can be empty or contain up to 20 templates.
     """
-    if not all(res.isalpha() for res in sequence):
-      raise ValueError(f'Protein must contain only letters, got "{sequence}"')
+    if not re.fullmatch(r'[A-Z]*', sequence):
+      raise ValueError(
+          f'Protein must contain only upper case letters, got "{sequence}"'
+      )
     if any(not 0 < mod[1] <= len(sequence) for mod in ptms):
       raise ValueError(f'Invalid protein modification index: {ptms}')
     if any(mod[0].startswith('CCD_') for mod in ptms):
       raise ValueError(
           f'Protein ptms must not contain the "CCD_" prefix, got {ptms}'
       )
+
+    for template_pos, template in enumerate(templates or [], start=1):
+      for pos, query_index in enumerate(
+          template.query_to_template_map.keys(), start=1
+      ):
+        if query_index >= len(sequence):
+          raise ValueError(
+              f'Query residue index {query_index} at position {pos} is out of'
+              f' range for the query sequence of length {len(sequence)} for'
+              f' template {template_pos}.'
+          )
+
     # Use hashable containers for ptms and templates.
     self._id = id
     self._sequence = sequence
@@ -284,7 +356,7 @@ class ProteinChain:
     Uses 'X' for all unknown residues.
     """
     return ''.join([
-        residue_names.letters_three_to_one(r, default='X')
+        residue_names.CCD_NAME_TO_ONE_LETTER.get(r, 'X')
         for r in self.to_ccd_sequence()
     ])
 
@@ -447,26 +519,11 @@ class ProteinChain:
     if raw_templates is None:
       templates = None
     else:
+      if not isinstance(raw_templates, list):
+        raise ValueError(f'Templates must be a list, got {type(raw_templates)}')
       templates = []
       for raw_template in raw_templates:
-        _validate_keys(
-            raw_template.keys(),
-            {'mmcif', 'mmcifPath', 'queryIndices', 'templateIndices'},
-        )
-        mmcif = raw_template.get('mmcif', None)
-        mmcif_path = raw_template.get('mmcifPath', None)
-        if mmcif and mmcif_path:
-          raise ValueError('Only one of mmcif/mmcifPath can be set.')
-        if mmcif and len(mmcif) < 256 and epath.Path(mmcif).exists():
-          raise ValueError('Set the template path using the "mmcifPath" field.')
-        if mmcif_path:
-          mmcif = _read_file(path=mmcif_path, json_path=json_path)
-        query_to_template_map = dict(
-            zip(raw_template['queryIndices'], raw_template['templateIndices'])
-        )
-        templates.append(
-            Template(mmcif=mmcif, query_to_template_map=query_to_template_map)
-        )
+        templates.append(Template.from_dict(raw_template, json_path=json_path))
 
     return cls(
         id=seq_id or json_dict['id'],
@@ -485,14 +542,7 @@ class ProteinChain:
     if self._templates is None:
       templates = None
     else:
-      templates = [
-          {
-              'mmcif': template.mmcif,
-              'queryIndices': list(template.query_to_template_map.keys()),
-              'templateIndices': list(template.query_to_template_map.values()),
-          }
-          for template in self._templates
-      ]
+      templates = [t.to_dict() for t in self._templates]
     contents = {
         'id': seq_id or self._id,
         'sequence': self._sequence,
@@ -517,10 +567,10 @@ class ProteinChain:
       ccd_coded_seq[ptm_index - 1] = ptm_code
     return ccd_coded_seq
 
-  def fill_missing_fields(self) -> Self:
+  def fill_missing_fields(self) -> 'ProteinChain':
     """Fill missing MSA and template fields with default values."""
-    return ProteinChain(  # pyrefly: ignore[bad-return]
-        id=self.id,
+    return ProteinChain(
+        id=self._id,
         sequence=self._sequence,
         ptms=self._ptms,
         description=self._description,
@@ -564,8 +614,10 @@ class RnaChain:
         featurisation. If set to an empty string, it will be treated as a custom
         MSA with no sequences.
     """
-    if not all(res.isalpha() for res in sequence):
-      raise ValueError(f'RNA must contain only letters, got "{sequence}"')
+    if not re.fullmatch(r'[A-Z]*', sequence):
+      raise ValueError(
+          f'RNA must contain only upper case letters, got "{sequence}"'
+      )
     if any(not 0 < mod[1] <= len(sequence) for mod in modifications):
       raise ValueError(f'Invalid RNA modification index: {modifications}')
     if any(mod[0].startswith('CCD_') for mod in modifications):
@@ -591,7 +643,7 @@ class RnaChain:
     Uses 'N' for all unknown residues.
     """
     return ''.join([
-        residue_names.letters_three_to_one(r, default='N')
+        residue_names.CCD_NAME_TO_ONE_LETTER.get(r, 'N')
         for r in self.to_ccd_sequence()
     ])
 
@@ -728,14 +780,9 @@ class RnaChain:
       ccd_coded_seq[modification_index - 1] = ccd_code
     return ccd_coded_seq
 
-  def fill_missing_fields(self) -> Self:
+  def fill_missing_fields(self) -> 'RnaChain':
     """Fill missing MSA fields with default values."""
-    # The private fields, NOT the properties: `sequence` returns the sequence
-    # with modifications already APPLIED (and 'N' for anything unmapped), so
-    # rebuilding from it while also passing `modifications` applies them twice
-    # and silently degrades a modified base to N. ProteinChain above always
-    # used `_sequence`; RNA was the odd one out. Fixed upstream in 97d2023.
-    return RnaChain(  # pyrefly: ignore[bad-return]
+    return RnaChain(
         id=self._id,
         sequence=self._sequence,
         modifications=self._modifications,
@@ -766,8 +813,10 @@ class DnaChain:
         (1-based) residue index where the modification is applied.
       description: An optional textual description of the DNA chain.
     """
-    if not all(res.isalpha() for res in sequence):
-      raise ValueError(f'DNA must contain only letters, got "{sequence}"')
+    if not re.fullmatch(r'[A-Z]*', sequence):
+      raise ValueError(
+          f'DNA must contain only upper case letters, got "{sequence}"'
+      )
     if any(not 0 < mod[1] <= len(sequence) for mod in modifications):
       raise ValueError(f'Invalid DNA modification index: {modifications}')
     if any(mod[0].startswith('CCD_') for mod in modifications):
@@ -792,9 +841,13 @@ class DnaChain:
     Uses 'N' for all unknown residues.
     """
     return ''.join([
-        residue_names.letters_three_to_one(r, default='N')
+        residue_names.CCD_NAME_TO_ONE_LETTER.get(r, 'N')
         for r in self.to_ccd_sequence()
     ])
+
+  @property
+  def modifications(self) -> Sequence[tuple[str, int]]:
+    return self._modifications
 
   @property
   def description(self) -> str | None:
@@ -817,19 +870,6 @@ class DnaChain:
     return hash(
         (self._id, self._sequence, self._modifications, self._description)
     )
-
-  # UPSTREAM BUG: this decorator is missing in AlphaFold 3's own
-  # folding_input.py, so `DnaChain.modifications` is a bound METHOD where
-  # ProteinChain.ptms and RnaChain.modifications are properties. Anything that
-  # reads it like the other two -- `pipeline.py` and `msa_server.py` in this
-  # repo, and our `_modified_residue_positions` -- gets the method object. The
-  # last of those iterates it, so every model with a `featurise` spec (that is,
-  # every port except stock alphafold3) raised `TypeError: 'method' object is
-  # not iterable` on ANY DNA input. Found by dev/oracles/modality_check.py's
-  # 1LMB case, which is the first DNA fold this repository could run.
-  @property
-  def modifications(self) -> Sequence[tuple[str, int]]:
-    return self._modifications
 
   def hash_without_id(self) -> int:
     """Returns a hash ignoring the ID - useful for deduplication."""
@@ -1103,7 +1143,7 @@ class Input:
       )
 
     chain_ids = [c.id for c in self.chains]
-    if any(not c.id.isalpha() or c.id.islower() for c in self.chains):
+    if any(not re.fullmatch(r'[A-Z]+', c.id) for c in self.chains):
       raise ValueError(f'IDs must be upper case letters, got: {chain_ids}')
     if len(set(chain_ids)) != len(chain_ids):
       raise ValueError('Input JSON contains sequences with duplicate IDs.')
@@ -1607,12 +1647,15 @@ class Input:
 
   def to_json(self) -> str:
     """Converts Input to an AlphaFold JSON."""
-    # Group only consecutive identical chains to preserve input/token order.
+    # Group only consecutive identical chains to preserve chain order on a JSON
+    # round-trip (chain order determines token order and mmCIF ID assignment).
     sequences = []
-    for _, group in itertools.groupby(self.chains, key=lambda c: c.hash_without_id()):
+    for _, group in itertools.groupby(
+        self.chains, key=lambda c: c.hash_without_id()
+    ):
       chains = list(group)
-      ids = [chain.id for chain in chains]
-      sequences.append(chains[0].to_dict(seq_id=ids if len(ids) > 1 else ids[0]))
+      seq_id = [c.id for c in chains] if len(chains) > 1 else chains[0].id
+      sequences.append(chains[0].to_dict(seq_id=seq_id))
 
     alphafold_json = json.dumps(
         {
