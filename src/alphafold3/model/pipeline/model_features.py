@@ -3671,6 +3671,8 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   if not pairs_in or layout is None:
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  covalent_pairs = {frozenset(pair) for pair in (
+      getattr(fold_input, 'covalent_bond_pairs', pairs_in) or ())} if rule == 'ligand' else set()
   polymers = {c.id for c in fold_input.chains if type(c).__name__ in ('ProteinChain', 'RnaChain', 'DnaChain')}
   standard = _standard_residue_names()
   ref_mask = np.asarray(batch['ref_mask']).astype(bool)
@@ -3682,6 +3684,7 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   pairs = []
   for a, b in pairs_in:
     a, b = tuple(a), tuple(b)
+    extra_retained_edge = rule == 'ligand' and frozenset((a, b)) not in covalent_pairs
     poly_a, poly_b = a[0] in polymers, b[0] in polymers
     if poly_a and poly_b:
       if rule == 'ligand' and all(
@@ -3696,9 +3699,9 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
     elif poly_a or poly_b:
       poly = a if poly_a else b
       if (res_name.get((str(poly[0]), int(poly[1]))) in standard
-          and not (rule == 'ligand' and (str(poly[0]), int(poly[1])) in features.ATOMIZED_RESIDUES)):
+          and not (extra_retained_edge and (str(poly[0]), int(poly[1])) in features.ATOMIZED_RESIDUES)):
         continue                            # AF3 featurises a standard residue's bond to a ligand itself
-    elif rule != 'ligand':
+    elif not extra_retained_edge:
       continue                              # ligand-ligand: AF3's own
     # RF3's supplied graph also retains coordination, which AF3's covalent-only
     # gathers omit, including ligand-ligand and atomized standard-residue edges.

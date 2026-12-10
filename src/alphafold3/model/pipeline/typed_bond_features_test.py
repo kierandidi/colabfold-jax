@@ -137,6 +137,36 @@ def test_rf3_retained_coordination_reaches_token_adjacency(kind, polymer):
   assert matrix[left, right] and matrix[right, left]
 
 
+@pytest.mark.parametrize('metadata', [None, ('covale',)])
+@pytest.mark.parametrize('polymer', [False, True])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_rf3_json_covalent_gathers_are_not_replayed(metadata, polymer, reverse, monkeypatch):
+  chain = (fi.ProteinChain(id='A', sequence='CA', ptms=(),
+                          unpaired_msa='', paired_msa='', templates=()) if polymer
+           else fi.Ligand(id='A', ccd_ids=('EDO',)))
+  pair = (('A', 1, 'SG' if polymer else 'O1'), ('L', 1, 'C2'))
+  if reverse:
+    pair = pair[::-1]
+  inp = fi.Input(name='rf3_json_covalent', rng_seeds=(7,),
+      chains=(chain, fi.Ligand(id='L', ccd_ids=('EDO',))),
+      bonded_atom_pairs=(pair,), bonded_atom_types=metadata)
+  original = model_features._declared_polymer_bonds
+  checked = []
+  def check_existing_gathers(batch, fold_input, rule):
+    before = {k: np.array(v, copy=True) for k, v in batch.items()
+              if k.startswith('tokens_to_') or k.endswith('_bond_order')}
+    result = original(batch, fold_input, rule)
+    for key, value in before.items():
+      np.testing.assert_array_equal(result[key], value, err_msg=key)
+    checked.append(True)
+    return result
+  monkeypatch.setattr(model_features, '_declared_polymer_bonds', check_existing_gathers)
+  _, _, tokens, matrix = _features(inp, 'rosettafold3')
+  left, right = (tokens[e] for e in pair)
+  assert matrix[left, right] and matrix[right, left]
+  assert checked
+
+
 @pytest.mark.parametrize('kind', ['polymer_ligand', 'modified_ligand', 'polymer_polymer'])
 @pytest.mark.parametrize('order,expected', [(None, 6), ('?', 6), ('sing', 6), ('doub', 6), ('trip', 6)])
 @pytest.mark.parametrize('topology,reverse', [(False, False), (True, True)])
