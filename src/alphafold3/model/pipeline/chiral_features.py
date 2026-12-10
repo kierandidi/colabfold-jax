@@ -96,6 +96,10 @@ def _component_centres(res_name: str):
     nbrs = [n.GetIdx() for n in atom.GetNeighbors() if n.GetAtomicNum() > 1]
     if len(nbrs) not in (3, 4):
       continue
+    # atomworks drops a P or S bonded to two or more oxygens (a phosphate or sulfate, which interconverts), however the
+    # CCD tags it -- ATP's PA and PB are R/S there (atomworks rdkit_utils._is_false_positive_tetrahedral)
+    if atom.GetAtomicNum() in (15, 16) and sum(n.GetAtomicNum() == 8 for n in atom.GetNeighbors()) >= 2:
+      continue
     name = lambda i: mol.GetAtomWithIdx(i).GetProp('atom_name')
     try:
       out.append((name(idx), tuple(name(i) for i in nbrs)))
