@@ -5,6 +5,7 @@
 # particular is ~440 MB, well over GitHub's 100 MB per-file limit, so rebuild it
 # locally rather than committing it; its .index is written on first load.
 src/alphafold3/constants/converters/*.msgpack.index
+src/alphafold3/constants/converters/ccd_codes.txt
 
 # dev-only: the compiled extension and generated data, symlinked from an
 # installed build so `PYTHONPATH=src` imports work without reinstalling.

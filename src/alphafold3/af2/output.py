@@ -97,6 +97,9 @@ def predicted_structure(af2_outputs, batch):
   from ..model import model as af3_model
 
   atom37 = np.asarray(af2_outputs['structure_module']['final_atom_positions'])
+  atom_mask = np.asarray(af2_outputs['structure_module']['final_atom_mask'])
+  if atom_mask.shape != atom37.shape[:-1]:
+    raise ValueError('AlphaFold 2 final_atom_mask must match final_atom_positions')
   plddt = af2_outputs.get('plddt')
   if plddt is None and 'predicted_lddt' in af2_outputs:
     logits = np.asarray(af2_outputs['predicted_lddt']['logits'])
@@ -108,5 +111,20 @@ def predicted_structure(af2_outputs, batch):
     plddt = ((e / e.sum(-1, keepdims=True)) * bins).sum(-1)
 
   coords, b_factors = atom37_to_token_atoms(atom37, batch, per_residue=plddt)
-  return af3_model.predicted_structure_from_coords(
+  predicted = af3_model.predicted_structure_from_coords(
       coords[None], batch, predicted_lddt=b_factors[None])
+  # An atom37 slot does not imply a prediction: AF2 masks unsupported atoms
+  # (including terminal OXT) to zero. Keep genuine coordinates at the origin.
+  layout = batch.convert_model_output.token_atoms_layout
+  residues = np.asarray(batch.token_features.residue_index)
+  supported = {
+      (str(chain), int(residues[token]), str(atom))
+      for token in np.flatnonzero(np.asarray(batch.token_features.mask))
+      for atom, chain in zip(layout.atom_name[token], layout.chain_id[token], strict=True)
+      if atom in rc.atom_order and atom_mask[token, rc.atom_order[atom]]
+  }
+  return predicted.filter(mask=np.array([
+      (str(chain), int(residue), str(atom)) in supported
+      for chain, residue, atom in zip(
+          predicted.chain_id, predicted.res_id, predicted.atom_name, strict=True)
+  ], dtype=bool))
