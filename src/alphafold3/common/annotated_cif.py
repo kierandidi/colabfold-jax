@@ -396,6 +396,7 @@ def _coordinate_templates(
         # template reader requires one; this fixed sentinel is not a release date.
         config = CIFWriteConfig(
             id=f"template_chain_{chain_id}",
+            date="?", time="?",  # Generated inputs have no writer-clock provenance.
             include_entity_categories=True,
             save_standard_annotations=False,
             extra_categories={
@@ -760,6 +761,7 @@ def _build_user_ccd_string(
     config = CIFWriteConfig(
         include_entity_categories=True,
         id="user_ccd_entry",
+        date="?", time="?",  # Generated inputs have no writer-clock provenance.
     )
     user_ccd_cif_blocks = {
         name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block

@@ -835,3 +835,36 @@ def test_changed_authored_reference_warns_on_stereo_drop(tmp_path, caplog):
   del generated['chem_comp_atom']['charge']
   annotated_cif._preserve_authored_stereo(generated, original, 'ZSTQ')
   assert 'Cannot retain authored stereo columns for ZSTQ' in caplog.text
+
+
+def test_generated_ccd_and_coordinate_templates_ignore_writer_clock(tmp_path, monkeypatch):
+  from atomworks.enums import ChainType
+  from atomworks.io.utils import io_utils
+  from atomworks.io.utils.ccd import atom_array_from_ccd_code
+  from alphafold3.common.stereo_boundary_test import _custom
+
+  source, _ = _custom(tmp_path, code='BTN', declare=True)
+  atoms = atom_array_from_ccd_code('ALA')
+  atoms = atoms[atoms.element != 'H']
+  atoms.chain_id[:] = 'A'
+  atoms.res_id[:] = 1
+  atoms.set_annotation('chain_type', np.full(len(atoms), int(ChainType.POLYPEPTIDE_L)))
+  atoms.set_annotation('condition_coordinate_1_atom', atoms.coord.copy())
+  payloads = []
+  for when in (datetime.datetime(2020, 2, 3, 4, 5, 6), datetime.datetime(2030, 4, 5, 6, 7, 8)):
+    class Clock:
+      @staticmethod
+      def now():
+        return when
+
+    with monkeypatch.context() as patch:
+      patch.setattr(io_utils, 'datetime', Clock)
+      ccd = annotated_cif_to_input(source, rng_seeds=(1,)).user_ccd
+      template = annotated_cif._coordinate_templates(atoms, np.ones(len(atoms), bool))['A']
+    assert template.query_to_template_map == {0: 0}
+    assert template.coordinate_target
+    payloads.append((ccd, template.mmcif))
+  assert payloads[0] == payloads[1]
+  ccd_block, template_block = [CIFFile.deserialize(text).block for text in payloads[0]]
+  assert 'pdbx_audit_revision_history' not in ccd_block
+  assert template_block['pdbx_audit_revision_history']['revision_date'].as_item() == '1970-01-01'
