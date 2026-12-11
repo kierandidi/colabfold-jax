@@ -49,7 +49,7 @@ runtime = [
     # Upstream's pin (6714ae4). Reference conformers are ETKDG embeddings, so the oracle venvs
     # must carry the same version (dev/oracles/af3_native_parity.py check_env).
     "rdkit==2026.3.3",
-    "tokamax==0.0.12",
+    "tokamax==0.0.15",
 ]
 
 [tool.uv]
