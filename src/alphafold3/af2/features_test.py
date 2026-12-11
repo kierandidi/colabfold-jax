@@ -1,5 +1,6 @@
 """AF2's protein-only refusal holds on the path run_alphafold.py takes (a batch)."""
 
+import dataclasses
 import json
 import numpy as np
 
@@ -71,9 +72,13 @@ class FromAf3BatchScopeTest(parameterized.TestCase):
     self.assertEqual(list(written['_struct_conn.conn_type_id']), ['covale'] * len(pairs))
     self.assertEqual(list(written['_struct_conn.pdbx_value_order']), ['?'] * len(pairs))
 
-  def test_output_omits_masked_atoms_and_their_bonds(self):
+  @parameterized.parameters(False, True)
+  def test_output_omits_masked_atoms_and_their_bonds(self, different_model_labels):
     from alphafold3.af2 import output as af2_output
     batch = _batch(_protein('A', sequence='AS'), buckets=(64,))
+    if different_model_labels:
+      batch = dataclasses.replace(batch, token_features=dataclasses.replace(
+          batch.token_features, residue_index=batch.token_features.residue_index + 100))
     atom37 = np.ones((2, 37, 3), np.float32)
     atom37[0, rc.atom_order['CA']] = 0  # A real atom may be at the origin.
     mask = rc.STANDARD_ATOM_MASK[[rc.restype_order[aa] for aa in 'AS']].copy()

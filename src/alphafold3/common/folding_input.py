@@ -1803,7 +1803,7 @@ class Input:
     return result
 
   def to_json(self) -> str:
-    """Converts Input to an AlphaFold JSON."""
+    """Serialize ColabFold JSON; typed bonds are extensions to stock AF3 JSON."""
     # Group only consecutive identical chains to preserve chain order on a JSON
     # round-trip (chain order determines token order and mmCIF ID assignment).
     sequences = []

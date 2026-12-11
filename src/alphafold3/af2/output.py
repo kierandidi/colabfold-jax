@@ -118,8 +118,9 @@ def predicted_structure(af2_outputs, batch, *, model_residue_index=None):
   # Use the positions seen by AF2; genuine cropped gaps stay unlinked.
   layout = batch.convert_model_output.token_atoms_layout
   chains = np.asarray(layout.chain_id)[:, 0]
-  residues = np.asarray(batch.token_features.residue_index)
-  positions = residues if model_residue_index is None else np.asarray(model_residue_index)
+  residues = np.asarray(layout.res_id)[:, 0]
+  positions = (np.asarray(batch.token_features.residue_index)
+               if model_residue_index is None else np.asarray(model_residue_index))
   real = np.flatnonzero(np.asarray(batch.token_features.mask))
   existing = {frozenset((str(atom['chain_id']), int(atom['res_id']), str(atom['atom_name']))
                        for atom in (bond.from_atom, bond.dest_atom))

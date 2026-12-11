@@ -56,6 +56,7 @@ def test_authored_stereo_survives_full_adapter_and_prepared_cif(tmp_path, code, 
   else:
     result = annotated_cif_to_input(path, rng_seeds=(1,), prepared_path=prepared)
     outputs = (CIFFile.deserialize(result.user_ccd)['ZSTQ'], CIFFile.read(prepared).block)
+    assert 'pdbx_audit_revision_history' not in outputs[0]
     for category in ('chem_comp_atom', 'chem_comp_bond'):
       def rows(block):
         table = block[category]
@@ -824,3 +825,13 @@ def test_coordination_alias_reference_authority(monkeypatch, code, change):
   assert annotated_cif.component_stereochemistry(actual) == annotated_cif.component_stereochemistry(expected)
   np.testing.assert_array_equal(atoms.bonds.as_array(), original.bonds.as_array())
   np.testing.assert_array_equal(template.bonds.as_array(), reference_original.bonds.as_array())
+
+
+def test_changed_authored_reference_warns_on_stereo_drop(tmp_path, caplog):
+  from alphafold3.common.stereo_boundary_test import _custom
+  path, _ = _custom(tmp_path, code='BTN', declare=True)
+  original = CIFFile.read(path).block
+  generated = CIFFile.read(path).block
+  del generated['chem_comp_atom']['charge']
+  annotated_cif._preserve_authored_stereo(generated, original, 'ZSTQ')
+  assert 'Cannot retain authored stereo columns for ZSTQ' in caplog.text

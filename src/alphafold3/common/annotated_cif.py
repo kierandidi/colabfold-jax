@@ -392,13 +392,15 @@ def _coordinate_templates(
         template_atoms.set_annotation("b_factor", np.zeros(len(template_atoms)))
         if "entity_id" in template_atoms.get_annotation_categories():
             template_atoms.del_annotation("entity_id")
+        # Synthetic coordinate targets have no deposition date. The shared
+        # template reader requires one; this fixed sentinel is not a release date.
         config = CIFWriteConfig(
             id=f"template_chain_{chain_id}",
             include_entity_categories=True,
             save_standard_annotations=False,
             extra_categories={
                 "pdbx_audit_revision_history": {
-                    "revision_date": date.today().isoformat()
+                    "revision_date": "1970-01-01"
                 }
             },
         )
@@ -669,30 +671,35 @@ def _preserve_authored_stereo(block: CIFBlock, source: CIFBlock, component: str)
             result[key] = (tuple(values), index)
         return result
 
+    def dropped():
+        logging.warning(
+            "Cannot retain authored stereo columns for %s: the complete named "
+            "reference is missing, changed, or incompatible with generated labels", component)
+
     pending = []
     atom_count = 0
     for category in categories:
         original, generated = source.get(category), block.get(category)
         before, after = rows(original, category), rows(generated, category)
         if before is None or after is None or before.keys() != after.keys():
-            return
+            return dropped()
         if category == "chem_comp_atom" and not before:
-            return
+            return dropped()
         if category == "chem_comp_atom":
             atom_count = len(before)
         elif atom_count > 1 and not before:
-            return
+            return dropped()
         if any(before[key][0] != after[key][0] for key in before):
-            return
+            return dropped()
         if original is not None and "pdbx_stereo_config" in original:
             values = original["pdbx_stereo_config"].as_array(str)
             # Generated blocks contain just this component; do not fill other rows.
             if generated is None or len(after) != generated.row_count:
-                return
+                return dropped()
             labels = [values[before[key][1]] for key in after]
             if "pdbx_stereo_config" in generated and list(
                     generated["pdbx_stereo_config"].as_array(str)) != labels:
-                return
+                return dropped()
             pending.append((generated, labels))
     for table, labels in pending:
         table["pdbx_stereo_config"] = labels
@@ -753,9 +760,6 @@ def _build_user_ccd_string(
     config = CIFWriteConfig(
         include_entity_categories=True,
         id="user_ccd_entry",
-        extra_categories={
-            "pdbx_audit_revision_history": {"revision_date": date.today().isoformat()}
-        },
     )
     user_ccd_cif_blocks = {
         name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block

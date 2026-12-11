@@ -121,3 +121,33 @@ def test_factory_accepts_existing_loader_weight_formats(tmp_path, filename):
   runner = inference.make_model_runner('alphafold3', None, tmp_path,
       download_weights=False, bfloat16='none')
   assert str(runner.model_dir) == str(tmp_path)
+
+
+@pytest.mark.parametrize('duplicate', ['id', 'identity'])
+def test_output_identity_failure_precedes_model_forward(monkeypatch, duplicate):
+  from alphafold3.cpp import cif_dict
+  from alphafold3.common.output_cif_test import _output
+  source = _output(emitted=False)
+  if duplicate == 'id':
+    source['_atom_site.id'] = ['1', '1']
+  else:
+    for field in ('label_asym_id', 'label_seq_id', 'auth_seq_id', 'label_atom_id'):
+      source['_atom_site.' + field] = [source['_atom_site.' + field][0]] * 2
+  inp = folding_input.Input(name='identity', chains=[folding_input.ProteinChain(
+      id='A', sequence='AG', ptms=(), unpaired_msa='', paired_msa='', templates=())], rng_seeds=(1,))
+  monkeypatch.setattr(inference.featurisation, 'featurise_input', lambda **kw: [{}])
+  monkeypatch.setattr(inference.features.ConvertModelOutput, 'from_data_dict', lambda data:
+      SimpleNamespace(empty_output_struc=SimpleNamespace(
+          to_mmcif=lambda: cif_dict.CifDict(source).to_string())))
+  runner = SimpleNamespace(model_name='alphafold3',
+      run_inference=lambda *args: pytest.fail('Invalid output layout reached the model'))
+  with pytest.raises(ValueError, match='Duplicate predicted|Ambiguous predicted'):
+    inference.predict_structure(inp, runner, use_esm=False)
+
+
+def test_unreadable_autotune_cache_warns(tmp_path, caplog):
+  (tmp_path / 'tokamax_autotune.json').write_text('not json')
+  with flagsaver.flagsaver(cache_dir=str(tmp_path)):
+    runner = object.__new__(inference.ModelRunner)
+    assert runner._load_autotune_cache() is None
+  assert 'Ignoring unreadable tokamax autotune cache' in caplog.text

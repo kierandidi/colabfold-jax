@@ -296,3 +296,18 @@ entirely `DN` is refused with its chain ID. Native structure cleanup removes
 such wholly unknown chains; allowing one through would silently omit its atoms
 or fail later with an empty structure. Mixed known/unknown sequences and chains
 with identified modified nucleotide components retain their existing behavior.
+
+`Input.from_mmcif` preserves authored residue numbers rather than forcing 1..N;
+duplicate residue identities are rejected. `to_json()` converts bond endpoints
+back to sequence positions. Its `bondedAtomTypes` and `bondedAtomOrders` fields
+are ColabFold extensions, supported by the corresponding native readers; stock
+AlphaFold 3 rejects these keys. Do not remove them from typed chemistry merely
+to make stock AF3 accept it.
+
+BioEmu2 templates now fail explicitly on ordinary JSON too because the model
+has no template encoder. Output identities and link/reference publication are
+validated before inference; output validation remains as a check on the actual
+result. Unreadable autotune caches and authored stereo columns that cannot be
+retained produce warnings. Generated CCD blocks have no invented release date;
+synthetic coordinate targets use a fixed 1970-01-01 sentinel solely because the
+shared template reader requires a date, never as a deposition-date claim.

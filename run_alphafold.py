@@ -77,6 +77,7 @@ from alphafold3.model import model_registry
 from alphafold3.model.pipeline import model_features
 from alphafold3.model.components import platform as _platform
 from alphafold3.model import params
+from alphafold3.common.output_cif import finalize_prediction_cif
 from alphafold3.model import post_processing
 from alphafold3.model import weights
 from alphafold3.model.components import utils
@@ -861,7 +862,7 @@ class ModelRunner:
         with open(path) as f:
           return tokamax.AutotuningResult.load(f)
       except (OSError, ValueError) as err:
-        print(f'Ignoring unreadable autotune cache: {err}')
+        logging.warning('Ignoring unreadable tokamax autotune cache %s: %s', path, err)
     return None
 
   @functools.cached_property
@@ -1429,6 +1430,10 @@ def predict_structure(
   if n_models > 1:
     print(f'Using {n_models} of {n_sets} AlphaFold 2 parameter sets; each is a '
           'sample of the seed.')
+  for example in featurised_examples:
+    # Validate identities, declared links and CCD publication before any forward.
+    layout = features.ConvertModelOutput.from_data_dict(example)
+    finalize_prediction_cif(layout.empty_output_struc.to_mmcif(), fold_input)
   for seed, example in zip(fold_input.rng_seeds, featurised_examples):
     inference_start_time = time.time()
     rng_key = jax.random.PRNGKey(seed)
