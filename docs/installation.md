@@ -555,13 +555,18 @@ resort to running AlphaFold 3 in the slow CPU-only mode even though it has a GPU
     uv venv --python 3.12
     source .venv/bin/activate
     uv sync --group runtime
+    mkdir -p "$PWD/libcifpp"
+    curl -fsSL https://pdbsnapshots.s3.us-west-2.amazonaws.com/20260101/pub/pdb/data/monomers/components.cif.gz \
+      | gzip -d > "$PWD/libcifpp/components.cif"
+    export LIBCIFPP_DATA_DIR="$PWD/libcifpp"
     uv run build_data
     ```
 
-    `build_data` downloads the full wwPDB CCD to the environment's
-    `site-packages/share/libcifpp/components.cif` when it is missing, and reuses
-    that file on later runs, including offline. To use an existing full CCD,
-    set `LIBCIFPP_DATA_DIR` to the directory containing `components.cif`.
+    This explicitly fetches the same pinned wwPDB CCD snapshot used by CI.
+    To use an existing full CCD, set `LIBCIFPP_DATA_DIR` to the directory
+    containing `components.cif`. `build_data` also looks in the environment's
+    `site-packages/share/libcifpp` and raises a preparation error when the file
+    is missing; it does not download data.
 
 6.  Check the installation by running the AlphaFold 3 data test:
 

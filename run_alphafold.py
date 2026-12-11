@@ -1389,7 +1389,7 @@ def predict_structure(
             # dead code in every shipped fold.
             seed=seed,
             # protenix/mol1's sample_cutoff: an explicit --num_msa caps the rows each pass draws
-            num_msa=_NUM_MSA.value,
+            num_msa=_runtime_flag(_NUM_MSA),
         )
         for example, seed in zip(featurised_examples, fold_input.rng_seeds,
                                  strict=True)
@@ -2119,7 +2119,7 @@ def main(_):
         use_templates=any(getattr(c, 'templates', None)
                           for fi in fold_inputs for c in fi.chains),
         use_dropout=_DROPOUT.value,
-        num_msa=_NUM_MSA.value, num_extra_msa=_NUM_EXTRA_MSA.value,
+        num_msa=_runtime_flag(_NUM_MSA), num_extra_msa=_NUM_EXTRA_MSA.value,
         flash_attention_implementation=_FLASH_ATTENTION_IMPLEMENTATION.value,
         glu_kernel=_GLU_KERNEL.value,
         download_weights=_DOWNLOAD_WEIGHTS.value,

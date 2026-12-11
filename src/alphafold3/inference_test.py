@@ -43,7 +43,7 @@ def test_cli_preserves_upstream_recycle_defaults(monkeypatch, tmp_path, model, r
   with flagsaver.flagsaver():
     argv = ['run_alphafold.py', f'--model={model}', f'--json_path={tmp_path / "input.json"}',
             f'--output_dir={tmp_path}', '--norun_data_pipeline', '--run_inference',
-            '--flash_attention_implementation=xla']
+            '--flash_attention_implementation=xla', '--num_msa=17']
     if recycles is not None:
       argv.append(f'--num_recycles={recycles}')
     inference.flags.FLAGS(argv)
@@ -55,6 +55,47 @@ def test_cli_preserves_upstream_recycle_defaults(monkeypatch, tmp_path, model, r
   assert calls[0]['device'] is device
   default = 3 if model_registry.get(model).engine == 'af2' else 10
   assert len(calls) == 1 and calls[0]['num_recycles'] == (default if recycles is None else recycles)
+  assert calls[0]['num_msa'] == 17
+
+
+@pytest.mark.parametrize('num_msa', [None, 2])
+def test_predict_structure_msa_default_without_parsing_and_explicit_override(
+    monkeypatch, tmp_path, num_msa):
+  """Run real preparation/features, stopping at the first neural call."""
+  class InferenceReached(Exception):
+    pass
+
+  calls = []
+  apply = model_features.apply
+
+  def observed_apply(example, spec, **kwargs):
+    calls.append(kwargs['num_msa'])
+    return apply(example, spec, **kwargs)
+
+  def run_inference(example, key):
+    raise InferenceReached
+
+  monkeypatch.setattr(model_features, 'apply', observed_apply)
+  inp = folding_input.Input(name='msa_flag', chains=[
+      folding_input.ProteinChain(id='A', sequence='AG', ptms=(),
+                                unpaired_msa='', paired_msa='', templates=())],
+      rng_seeds=(1,))
+  runner = SimpleNamespace(model_name='protenix2', model_dir=tmp_path,
+                           run_inference=run_inference)
+  was_parsed = inference.flags.FLAGS.is_parsed()
+  with flagsaver.flagsaver():
+    try:
+      inference.flags.FLAGS.unparse_flags()
+      if num_msa is not None:
+        inference.flags.FLAGS(['test', f'--num_msa={num_msa}'])
+      with pytest.raises(InferenceReached):
+        inference.predict_structure(inp, runner, buckets=(32,), use_esm=False)
+    finally:
+      if was_parsed:
+        inference.flags.FLAGS.mark_as_parsed()
+      else:
+        inference.flags.FLAGS.unparse_flags()
+  assert calls == [num_msa]
 
 
 

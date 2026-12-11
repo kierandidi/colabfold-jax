@@ -20,12 +20,9 @@
 """Script for building intermediate data."""
 
 from importlib import resources
-import gzip
 import os
 import pathlib
-import shutil
 import site
-import urllib.request
 
 import msgpack
 
@@ -41,22 +38,21 @@ def build_data():
   if libcifpp_data_dir:
     cif_path = pathlib.Path(libcifpp_data_dir) / 'components.cif'
   else:
-    site_paths = site.getsitepackages()
-    for site_path in site_paths:
-      path = pathlib.Path(site_path) / 'share/libcifpp/components.cif'
-      if path.exists():
-        cif_path = path
-        break
-    else:
-      cif_path = pathlib.Path(site_paths[0]) / 'share/libcifpp/components.cif'
-      cif_path.parent.mkdir(parents=True, exist_ok=True)
-      url = 'https://files.wwpdb.org/pub/pdb/data/monomers/components.cif.gz'
-      print(f'Downloading {url} to {cif_path}', flush=True)
-      with urllib.request.urlopen(url, timeout=120) as response:
-        with gzip.GzipFile(fileobj=response) as cif:
-          chemical_components.write_atomic(
-              cif_path, lambda f: shutil.copyfileobj(cif, f)
-          )
+    candidates = (
+        pathlib.Path(path) / 'share/libcifpp/components.cif'
+        for path in site.getsitepackages()
+    )
+    cif_path = next((path for path in candidates if path.is_file()), None)
+  if cif_path is None or not cif_path.is_file():
+    raise FileNotFoundError(
+        f'Could not find components.cif at {cif_path or "site-packages/share/libcifpp"}. '
+        'Prepare the pinned CCD explicitly, then rerun build_data:\n'
+        '  mkdir -p /path/to/libcifpp\n'
+        '  curl -fsSL https://pdbsnapshots.s3.us-west-2.amazonaws.com/20260101/'
+        'pub/pdb/data/monomers/components.cif.gz | '
+        'gzip -d > /path/to/libcifpp/components.cif\n'
+        '  LIBCIFPP_DATA_DIR=/path/to/libcifpp build_data'
+    )
 
   out_root = resources.files(alphafold3.constants.converters)
   ccd_msgpack_path = out_root.joinpath('ccd.msgpack')

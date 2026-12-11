@@ -75,7 +75,7 @@ wheel.exclude = [
     "**.cc",
     "**.h",
     "**_test.py",
-    # download components.cif on demand instead
+    # prepare components.cif explicitly before running build_data
     "share/**",
     "var/**",
     "alphafold3/test_data/**",
