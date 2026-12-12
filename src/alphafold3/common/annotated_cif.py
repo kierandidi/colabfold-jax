@@ -624,6 +624,22 @@ def _alias_reference_ccd(
     mol = Chem.AddHs(mol, addCoords=True)
     ccd = rdkit_utils.mol_to_ccd_cif(mol, str(residue.res_name[0]))
     reference = CIFFile.deserialize(ccd.to_string()).block
+    # RDKit may choose the other Kekulé form; retain authored aromatic orders
+    # only on the same named edges that are still aromatic in the reference.
+    authored = {
+        tuple(sorted(residue.atom_name[[i, j]])): PDBX_BOND_TYPE_TO_ORDER[order].upper()
+        for i, j, order in residue.bonds.as_array()
+        if order in (struc.BondType.AROMATIC_SINGLE, struc.BondType.AROMATIC_DOUBLE)
+    }
+    if authored:
+        bonds = reference["chem_comp_bond"]
+        orders = bonds["value_order"].as_array(str)
+        for index, (left, right, aromatic) in enumerate(zip(
+            *(bonds[key].as_array(str) for key in ("atom_id_1", "atom_id_2", "pdbx_aromatic_flag")), strict=True,
+        )):
+            if aromatic == "Y" and (order := authored.get(tuple(sorted((left, right))))) is not None:
+                orders[index] = order
+        bonds["value_order"] = orders
     if context:
         flags = dict(zip(template.atom_name, template.is_leaving_atom, strict=True))
         reference["chem_comp_atom"]["pdbx_leaving_atom_flag"] = [

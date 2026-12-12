@@ -336,6 +336,34 @@ def test_alias_reference_authority(monkeypatch, code, case):
   np.testing.assert_allclose(encoded.coord, template.coord[[indices[str(name)] for name in encoded.atom_name]])
 
 
+@pytest.mark.parametrize('code', ['TYR', 'PHE'])
+@pytest.mark.parametrize('alternate', [False, True])
+def test_alias_preserves_aromatic_bond_orders(code, alternate):
+  from atomworks.io.utils.ccd import get_ccd_component_from_biotite, build_ccd_entries_from_cif_block
+
+  template = get_ccd_component_from_biotite(code)
+  observed = template[template.element != 'H'].copy()
+  observed.res_name[:] = 'ZAR'
+  if alternate:
+    edges = observed.bonds.as_array()
+    single = edges[:, 2] == struc.BondType.AROMATIC_SINGLE
+    double = edges[:, 2] == struc.BondType.AROMATIC_DOUBLE
+    edges[single, 2] = struc.BondType.AROMATIC_DOUBLE
+    edges[double, 2] = struc.BondType.AROMATIC_SINGLE
+    observed.bonds = struc.BondList(len(observed), edges)
+  original = observed.copy()
+  block = annotated_cif._alias_reference_ccd(observed, template, {})
+  annotated_cif.rdkit_utils.mol_from_ccd_cif(
+      annotated_cif.cif_dict.from_string(CIFFile({'ZAR': block}).serialize()))
+  generated = build_ccd_entries_from_cif_block(block, on_mismatch='ignore')['ZAR']
+  aligned = generated[[np.flatnonzero(generated.atom_name == name)[0] for name in observed.atom_name]]
+  assert aligned.bonds.as_set() == observed.bonds.as_set()
+  np.testing.assert_array_equal(aligned.charge, observed.charge)
+  assert annotated_cif.component_stereochemistry(aligned) == annotated_cif.component_stereochemistry(observed)
+  assert observed.bonds.as_set() == original.bonds.as_set()
+  np.testing.assert_array_equal(observed.coord, original.coord)
+
+
 @pytest.mark.parametrize('model', list(model_registry.MODEL_SPECS))
 def test_authored_numbering_preserves_model_features(tmp_path, model):
   source = _numbering_fixture()
