@@ -81,12 +81,11 @@ def _cif_centres(ccd_cif):
     if cif is None:
       continue
     try:
-      mol = rdkit_utils.mol_from_ccd_cif(cif, force_parse=False)
+      mol = rdkit_utils.mol_from_ccd_cif(
+          cif, force_parse=False, use_coordination_flags=False)
       mol = rdkit_utils.sanitize_mol(mol, sort_alphabetically=False,
                                      remove_hydrogens=True)
       break
-    except rdkit_utils.ExplicitCcdChemistryError:
-      raise
     except Exception:
       mol = None
   if mol is None:

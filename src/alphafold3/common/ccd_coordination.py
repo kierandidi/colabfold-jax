@@ -128,11 +128,13 @@ def validate_annotated_block(block) -> None:
 
 
 def validate_model_input(fold_input, ccd) -> None:
-  """Refuse active CCD declarations that current model graphs cannot preserve.
+  """Refuse annotated CCD declarations that model graphs cannot preserve.
 
   Use the complete query sequences, including unresolved residues. Generic
   RDKit support does not imply support in the model's bond-order features.
   """
+  if not fold_input.bonds_are_topology:
+    return
   from alphafold3.common import folding_input
 
   codes = set()

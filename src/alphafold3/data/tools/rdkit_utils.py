@@ -175,6 +175,7 @@ def mol_from_ccd_cif(
     sort_alphabetically: bool = True,
     remove_hydrogens: bool = True,
     implicit_hydrogens: bool = False,
+    use_coordination_flags: bool = True,
 ) -> rd_chem.Mol:
   """Creates an rdkit Mol object from a CCD mmcif data block.
 
@@ -195,6 +196,7 @@ def mol_from_ccd_cif(
      sort_alphabetically: True: sort atom alphabetically; False: keep CCD order
      remove_hydrogens: if True, remove non-important hydrogens
      implicit_hydrogens: Sets a marker on the atom that allows implicit Hs.
+     use_coordination_flags: False preserves legacy model-reference semantics.
 
   Returns:
      An rdkit molecule, with the atoms sorted by name.
@@ -203,6 +205,10 @@ def mol_from_ccd_cif(
     MolFromMmcifError: If conversion from mmcif to rdkit Mol fails. More detailed
       error is available as this error's cause.
   """
+  if not use_coordination_flags:
+    mol_cif = {k: v for k, v in mol_cif.items() if k not in (
+        '_chem_comp_bond.pdbx_metal_coordination_flag',
+        '_chem_comp_bond.pdbx_metal_pi_flag')}
   # Explicit unsupported chemistry must not enter the legacy conformer fallback.
   try:
     declared_coordination = ccd_coordination.declared_bonds(mol_cif)

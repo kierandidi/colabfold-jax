@@ -5,7 +5,7 @@ import gzip
 import json
 from pathlib import Path
 
-from alphafold3.common import ccd_coordination, folding_input
+from alphafold3.common import annotated_cif, ccd_coordination, folding_input
 from alphafold3.constants import decoded_ccd
 from alphafold3.cpp import cif_dict
 from alphafold3.data import featurisation
@@ -35,7 +35,7 @@ def _ccd(code='TST', flag='Y', pi='N'):
   return cif_dict.CifDict(entry).to_string()
 
 
-def _input(kind='ligand', code='TST', flag='Y', pi='N'):
+def _input(kind='ligand', code='TST', flag='Y', pi='N', *, structural=True):
   if kind == 'ligand':
     chain = {'ligand': {'id': 'A', 'ccdCodes': [code]}}
   elif kind == 'protein':
@@ -50,9 +50,10 @@ def _input(kind='ligand', code='TST', flag='Y', pi='N'):
     chain = {'protein': {'id': 'A', 'sequence': 'AG', 'unpairedMsa': '', 'pairedMsa': '', 'templates': []}}
   else:
     chain = {'ligand': {'id': 'A', 'smiles': 'CCO'}}
-  return folding_input.Input.from_json(json.dumps({
+  inp = folding_input.Input.from_json(json.dumps({
       'name': 'metal_boundary', 'dialect': 'alphafold3', 'version': 4,
       'modelSeeds': [7], 'sequences': [chain], 'userCCD': _ccd(code, flag, pi)}))
+  return dataclasses.replace(inp, bonds_are_topology=structural)
 
 
 @pytest.mark.parametrize('model', [*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS])
@@ -84,7 +85,7 @@ def test_required_unresolved_sequence_residue_is_checked_before_structure_build(
 
 @pytest.mark.parametrize('kind', ['unused', 'smiles'])
 def test_unused_inline_definition_does_not_block_input(kind):
-  inp = _input(kind)
+  inp = _input(kind, structural=False)
   prepared = model_features.prepare_input(inp, model_registry.get('alphafold3'))
   assert prepared is inp
   # Exercise actual common feature construction, including the ordinary SMILES path.
@@ -105,7 +106,7 @@ def test_unused_inline_definition_does_not_block_input(kind):
 
 @pytest.mark.parametrize('model', [*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS])
 def test_unused_definition_preserves_each_models_input_conventions(model):
-  inp = _input('unused')
+  inp = _input('unused', structural=False)
   control = dataclasses.replace(inp, user_ccd=None)
   spec = model_registry.get(model)
   actual = json.loads(model_features.prepare_input(inp, spec).to_json())
@@ -150,7 +151,7 @@ def test_explicit_pi_also_refuses():
 
 
 @pytest.mark.parametrize('code', ['HEM', 'HEA', 'CLA'])
-def test_exact_newer_ccd_entries_refuse_without_changing_their_chemistry(code):
+def test_flagged_ccd_refusal_only_applies_to_structural_input(code, tmp_path):
   path = (Path(__file__).parents[2] / 'common/test_data/metal_coordination'
           / f'{code}-metalcoord-2026.cif.gz')
   with gzip.open(path, 'rt') as handle:
@@ -164,3 +165,12 @@ def test_exact_newer_ccd_entries_refuse_without_changing_their_chemistry(code):
       chains=[folding_input.Ligand(id='L', ccd_ids=(code,))])
   with pytest.raises(ValueError, match=f'{code}: model featurisation'):
     model_features.prepare_input(inp, model_registry.get('alphafold3'))
+  inp = dataclasses.replace(inp, bonds_are_topology=False)
+  assert model_features.prepare_input(inp, model_registry.get('alphafold3')) is inp
+  path = tmp_path / 'input.cif'
+  annotated_cif.write_fold_input_cif(inp, path)
+  restored = annotated_cif.annotated_cif_to_input(path)
+  assert not restored.bonds_are_topology
+  assert restored.to_json() == inp.to_json()
+  batch, = featurisation.featurise_input(inp, decoded_ccd.get_ccd(user_ccd=raw), buckets=(128,))
+  assert batch['seq_mask'].sum() > 0

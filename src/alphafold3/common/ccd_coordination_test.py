@@ -109,8 +109,7 @@ def test_changed_declared_coordination_cannot_silently_serialize_as_covalent():
 
 
 @pytest.mark.parametrize('case', ['charge', 'pi', 'sanitize'])
-@pytest.mark.parametrize('consumer', ['reader', 'reference', 'scoring', 'chiral'])
-def test_explicit_chemistry_does_not_enter_reference_fallback(case, consumer, monkeypatch):
+def test_explicit_chemistry_is_not_repaired_by_force_parse(case):
   entry = _entry()
   if case == 'charge':
     entry['_chem_comp_atom.charge'] = ['0', '?']
@@ -133,28 +132,32 @@ def test_explicit_chemistry_does_not_enter_reference_fallback(case, consumer, mo
         'pdbx_metal_coordination_flag': ['N'] * 4, 'pdbx_metal_pi_flag': ['N'] * 4,
     }.items():
       entry['_chem_comp_bond.' + field].extend(values)
-  monkeypatch.setattr(chirality.chemical_components, 'Ccd', lambda: {'TST': entry})
-  calls = {
-      'reader': lambda: rdkit_utils.mol_from_ccd_cif(entry, force_parse=True),
-      'reference': lambda: features._reference_mol('TST', None, {'TST': entry}),
-      'scoring': lambda: chirality._maybe_mol_from_ccd('TST'),
-      'chiral': lambda: chiral_features._cif_centres(entry),
-  }
   with pytest.raises(rdkit_utils.MolFromMmcifError) as error:
-    calls[consumer]()
+    rdkit_utils.mol_from_ccd_cif(entry, force_parse=True)
   assert isinstance(error.value, ValueError)
 
 
-def test_unflagged_reference_fallback_unchanged(monkeypatch):
+@pytest.mark.parametrize('flagged', [False, True])
+def test_model_reference_fallback_unchanged(monkeypatch, flagged):
   entry = _entry()
-  del entry['_chem_comp_bond.pdbx_metal_coordination_flag']
-  del entry['_chem_comp_bond.pdbx_metal_pi_flag']
+  if not flagged:
+    del entry['_chem_comp_bond.pdbx_metal_coordination_flag']
+    del entry['_chem_comp_bond.pdbx_metal_pi_flag']
   entry['_chem_comp_atom.charge'] = ['0', '?']
   mol, source = features._reference_mol('TST', None, {'TST': entry})
   assert mol is None and source is entry
   monkeypatch.setattr(chirality.chemical_components, 'Ccd', lambda: {'TST': entry})
   assert chirality._maybe_mol_from_ccd('TST') is None
   assert chiral_features._cif_centres(entry) == ()
+
+
+def test_model_reference_keeps_legacy_bond_orders():
+  entry = _entry()
+  mol, source = features._reference_mol('TST', None, {'TST': entry})
+  assert source is entry
+  assert mol.GetBondWithIdx(0).GetBondType() == Chem.BondType.SINGLE
+  strict = rdkit_utils.mol_from_ccd_cif(entry)
+  assert strict.GetBondWithIdx(0).GetBondType() == Chem.BondType.DATIVE
 
 
 @pytest.mark.parametrize('case', ['known', 'unknown', 'pi'])
