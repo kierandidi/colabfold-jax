@@ -192,3 +192,86 @@ def test_unreadable_autotune_cache_warns(tmp_path, caplog):
     runner = object.__new__(inference.ModelRunner)
     assert runner._load_autotune_cache() is None
   assert 'Ignoring unreadable tokamax autotune cache' in caplog.text
+
+
+def test_process_fold_input_works_without_parsed_flags(tmp_path):
+  inp = folding_input.Input(
+      name='unparsed_flags',
+      chains=[folding_input.ProteinChain(
+          id='A', sequence='AG', ptms=(), unpaired_msa='', paired_msa='', templates=())],
+      rng_seeds=(1,))
+  was_parsed = inference.flags.FLAGS.is_parsed()
+  with flagsaver.flagsaver():
+    try:
+      inference.flags.FLAGS.unparse_flags()
+      processed = inference.process_fold_input(
+          inp, data_pipeline_config=None, model_runner=None, output_dir=tmp_path)
+    finally:
+      if was_parsed:
+        inference.flags.FLAGS.mark_as_parsed()
+      else:
+        inference.flags.FLAGS.unparse_flags()
+  assert processed.name == 'unparsed_flags'
+
+
+def test_prepare_and_run_prepared_structure_validates_layout_once(monkeypatch):
+  from alphafold3.common import output_cif
+
+  inp = folding_input.Input(
+      name='multi_seed',
+      chains=[folding_input.ProteinChain(
+          id='A', sequence='AG', ptms=(), unpaired_msa='', paired_msa='', templates=())],
+      rng_seeds=(1, 2, 3))
+  validate_calls = []
+  monkeypatch.setattr(inference.featurisation, 'featurise_input', lambda **kw: [
+      {'seed': seed} for seed in kw['fold_input'].rng_seeds
+  ])
+  monkeypatch.setattr(inference.model_features, 'prepare_input', lambda fi, spec, **kw: fi)
+  monkeypatch.setattr(inference.model_features, 'apply', lambda ex, spec, **kw: ex)
+  monkeypatch.setattr(inference.features.ConvertModelOutput, 'from_data_dict', lambda data:
+      SimpleNamespace(empty_output_struc=SimpleNamespace(
+          to_mmcif=lambda: 'data_pred\n_atom_site.id 1\n')))
+  monkeypatch.setattr(output_cif, 'finalize_prediction_cif_dict',
+                      lambda mapping, fi: validate_calls.append(fi.name) or mapping)
+  seen_seeds = []
+  runner = SimpleNamespace(
+      model_name='alphafold3',
+      model_dir=None,
+      run_inference=lambda ex, key: seen_seeds.append(ex['seed']) or {'ok': True},
+      extract_inference_results=lambda batch, result, target_name: [
+          SimpleNamespace(seed=batch['seed'], metadata={'token_chain_ids': ['A', 'A']})
+      ],
+      extract_embeddings=lambda **kw: None,
+      extract_distogram=lambda **kw: None,
+  )
+  prepared_input, examples, deferred = inference.prepare_structure_examples(
+      inp, runner, buckets=(32,), use_esm=False, defer_esm=True)
+  results = inference.run_prepared_structure(prepared_input, examples, runner, deferred=deferred)
+  assert len(validate_calls) == 1
+  assert seen_seeds == [1, 2, 3]
+  assert [r.seed for r in results] == [1, 2, 3]
+
+
+def test_make_model_runner_resolves_auto_flash_attention(monkeypatch, tmp_path):
+  monkeypatch.setattr(inference.weights, 'ensure_weights', lambda *a, **kw: tmp_path)
+  cpu = inference.jax.devices('cpu')[0]
+  runner = inference.make_model_runner('alphafold3', device=cpu, model_dir=tmp_path, download_weights=False)
+  assert runner._model_config.global_config.flash_attention_implementation == 'xla'
+  assert runner._model_config.global_config.glu_kernel == 'xla'
+
+
+def test_prepare_structure_examples_defers_esmfold2_and_refreshes_crosslink_ccd(monkeypatch):
+  # Verify defer_esm=True triggers for ESMFold2 (spec.language_model='esmc') and crosslink CCD is refreshed.
+  inp = folding_input.Input(
+      name='xl_test',
+      chains=[folding_input.ProteinChain(
+          id='A', sequence='KK', ptms=(), unpaired_msa='', paired_msa='', templates=())],
+      rng_seeds=(1,),
+      crosslinks=(('BS3', ('A', 1), ('A', 2)),),
+  )
+  runner = SimpleNamespace(model_name='esmfold2_lm300m', model_dir=None)
+  prepared_input, examples, deferred = inference.prepare_structure_examples(
+      inp, runner, buckets=(32,), defer_esm=True)
+  assert deferred is not None and 'globals' in deferred
+  assert any(getattr(c, 'ccd_ids', None) for c in prepared_input.chains)
+  assert len(examples) == 1

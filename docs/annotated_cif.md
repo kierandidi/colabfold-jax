@@ -217,97 +217,10 @@ use the 0–1 scale; PAE uses Angstroms. Missing confidence is `null`, including
 BioEmu2. `alphafold3.model.confidence_types.aggregate_confidences(full_json,
 has_confidence=...)` provides the same aggregation for native engine outputs.
 
-## Runtime compatibility and recycle defaults
+## Runtime compatibility and model policies
 
-The runtime extra follows upstream's RDKit **2026.3.3**; the annotated-CIF
-extra inherits that same runtime requirement. Changing RDKit can change reference
-conformers and stereochemistry perception. Stereo validation rejects references
-that the installed production reader cannot represent. Historical validation
-with RDKit 2025.9.4 does not qualify the updated runtime.
-
-The `run_alphafold.py` CLI keeps its existing recycle defaults: 10 for models
-using the AF3 runner and 3 for AF2. Passing `--num_recycles` overrides these.
-The Python factory `make_model_runner(..., num_recycles=None)` uses the model's
-registry default instead: for example, Boltz2 and OpenFold3 use 3, Chai1 uses 2,
-and ESMFold2 variants and Mol1 use 19. Passing an explicit count to the factory
-overrides that default. Recycle counts can change both runtime and predictions,
-so record the effective count in comparisons.
-
-Ordinary JSON keeps the upstream tokenization and bond policies: MSE is not
-unconditionally atomized, AF3 excludes all polymer–polymer bonds from its bond
-features, and glycans use the model's existing leaving-atom policy. Unsupported
-JSON MSAs produce a warning and retain upstream context behavior. Unsupported
-templates are refused for both JSON and annotated inputs. Annotated inputs reject unsupported MSAs, so a
-preserved annotation cannot be mistaken for a consumed model feature.
-
-Template mappings are validated on ordinary JSON as well as annotated inputs.
-`queryIndices` and `templateIndices` must have equal lengths and contain unique,
-nonnegative integers on each side; the template CIF must be nonempty. Query
-indices are also checked against the query sequence length. Invalid mappings
-are rejected rather than truncated or collapsed when converted to a dictionary.
-
-The optional `fix_standalone_glycans` flag also allows multiple bonds per atom
-when collecting polymer–ligand and ligand–ligand bonds for leaving-atom removal.
-This applies to ordinary JSON too when the flag is enabled; it remains disabled
-by default.
-
-The upstream template skip for protein chains with four or fewer tokens remains
-in place. The prediction entrypoint rejects annotated requests whose supplied
-templates produce no encoded coordinates, rather than implying they were used.
-
-Custom metal coordination references that cannot survive CCD serialization and
-the installed RDKit production reader are refused. The earlier RDKit 2025.9.4
-qualification included a refused custom HEM control with dative bonds; that
-outcome is version-specific. A valid square-planar metal is never assigned a
-tetrahedral R/S declaration merely from an incidental RDKit `_CIPCode` property.
-
-RF3's annotated topology follows its **supplied-AtomArray** path, which retains
-declared coordination for atomization, PN-unit grouping and token adjacency.
-This is different from RF3's native file reader: `InferenceInput.from_cif_path`
-uses AtomWorks' default `add_bond_types_from_struct_conn=("covale",)`, so that
-reader does not import `metalc` or `disulf` records. In Foundry
-[`1acc43ad5dc5`](https://github.com/RosettaCommons/foundry/blob/1acc43ad5dc5/models/rf3/src/rf3/utils/inference.py#L228),
-`InferenceInput.from_atom_array` prepares the supplied bond graph and
-`to_pipeline_input` passes it onward. The pipeline's
-[`AnnotateCovalentModifications`](https://github.com/RosettaCommons/foundry/blob/1acc43ad5dc5/models/rf3/src/rf3/data/pipelines.py#L308)
-uses AtomWorks 3.1.1's `flag_and_reassign_covalent_modifications`, which visits
-all retained polymer–nonpolymer bonds without filtering their type. RF3's
-[`AddRF3TokenBondFeatures`](https://github.com/RosettaCommons/foundry/blob/1acc43ad5dc5/models/rf3/src/rf3/data/bond_features.py)
-also reads retained adjacency without a type filter, excluding pairs of
-non-atomized residue tokens. This does not assert parity with the file reader
-or make coordination a covalent reaction: leaving-atom removal and its checks
-still use only covalent bonds. OF3/OpenBind and the Protenix family exclude
-coordination before their bond-dependent atomization and free-residue rules.
-
-OpenFold3/OpenBind atomize canonical nucleotides carrying nonbackbone covalent
-links, including pyrimidine photodimers, as native
-[`find_modified_residue_atom_ids`](https://github.com/aqlaboratory/openfold-3/blob/c4771653c5d0a3ebb0b3af71b05efd64bc44ee86/openfold3/core/data/primitives/structure/tokenization.py#L90)
-does in releases 0.4.5 and 0.5.0. Ordinary adjacent O3′–P links remain implicit
-in the polymer sequence. The native phosphodiester atom set also contains O5′,
-so an unusual O5′–P link does not itself trigger atomization. Because native
-[`filter_fully_atomized_bonds`](https://github.com/aqlaboratory/openfold-3/blob/c4771653c5d0a3ebb0b3af71b05efd64bc44ee86/openfold3/core/data/primitives/structure/cleanup.py#L998)
-requires both endpoints to be atomized, annotated nucleic links that are neither
-ordinary backbone adjacency nor bonds between two atomized residues are refused
-with their named endpoints. They are not silently omitted or used to force a
-different tokenization from the native model.
-
-An annotated RNA or DNA chain whose component sequence is entirely `N` or
-entirely `DN` is refused with its chain ID. Native structure cleanup removes
-such wholly unknown chains; allowing one through would silently omit its atoms
-or fail later with an empty structure. Mixed known/unknown sequences and chains
-with identified modified nucleotide components retain their existing behavior.
-
-`Input.from_mmcif` preserves authored residue numbers rather than forcing 1..N;
-duplicate residue identities are rejected. `to_json()` converts bond endpoints
-back to sequence positions. Its `bondedAtomTypes` and `bondedAtomOrders` fields
-are ColabFold extensions, supported by the corresponding native readers; stock
-AlphaFold 3 rejects these keys. Do not remove them from typed chemistry merely
-to make stock AF3 accept it.
-
-BioEmu2 templates now fail explicitly on ordinary JSON too because the model
-has no template encoder. Output identities and link/reference publication are
-validated before inference; output validation remains as a check on the actual
-result. Unreadable autotune caches and authored stereo columns that cannot be
-retained produce warnings. Generated CCD blocks have no invented release date;
-synthetic coordinate targets use a fixed 1970-01-01 sentinel solely because the
-shared template reader requires a date, never as a deposition-date claim.
+- **RDKit**: The `annotated-cif` extra inherits the runtime's RDKit `2026.3.3` requirement. Stereo validation rejects custom references that the installed production CCD reader cannot represent (valid square-planar metals are never assigned tetrahedral R/S).
+- **Recycle defaults**: The `run_alphafold.py` CLI keeps upstream defaults (10 for AF3-family, 3 for AF2; `--num_recycles` overrides). `make_model_runner(..., num_recycles=None)` uses each model's registry default (e.g. Boltz2/OpenFold3: 3, Chai1: 2, ESMFold2/Mol1: 19).
+- **Ordinary JSON vs annotated CIF**: Ordinary JSON preserves upstream tokenization/bond policies (MSE is not unconditionally atomized, AF3 excludes polymer–polymer bonds, unsupported MSAs warn). Annotated CIFs reject unsupported MSAs; both reject unsupported templates (including BioEmu2) and invalid template index mappings. `fix_standalone_glycans` (disabled by default) applies to both when enabled.
+- **RF3 / OpenFold3 / OpenBind chemistry**: RF3's annotated topology retains declared coordination for atomization, PN-unit grouping, and token adjacency (matching its supplied-AtomArray path), while leaving-atom checks still use covalent bonds only. OpenFold3/OpenBind and Protenix exclude coordination before bond-dependent atomization/free-residue rules. OpenFold3/OpenBind atomize canonical nucleotides with nonbackbone covalent links (refusing unsupported nonbackbone nucleic links between unatomized residues). Wholly unknown RNA/DNA chains (`N`/`DN` only) are refused.
+- **Typed bonds and metadata**: `Input.from_mmcif` preserves authored residue numbering and rejects duplicates; `to_json()` converts bond endpoints to 1-based sequence positions and emits ColabFold extensions `bondedAtomTypes` and `bondedAtomOrders`. Output identities and link/reference publication are validated before inference and again on output. Synthetic coordinate targets use a fixed `1970-01-01` sentinel solely to satisfy the shared template reader.

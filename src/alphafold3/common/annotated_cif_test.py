@@ -896,3 +896,308 @@ def test_generated_ccd_and_coordinate_templates_ignore_writer_clock(tmp_path, mo
   ccd_block, template_block = [CIFFile.deserialize(text).block for text in payloads[0]]
   assert 'pdbx_audit_revision_history' not in ccd_block
   assert template_block['pdbx_audit_revision_history']['revision_date'].as_item() == '1970-01-01'
+
+
+@pytest.mark.parametrize('case', [
+    '?', '.', '0', '1', 'no_metadata', 'missing_key', 'permutation',
+    'copies', 'reacted', 'shadow', 'extra_H',
+])
+def test_alias_charge_requires_source_provenance(tmp_path, case):
+  from atomworks.enums import ChainType
+  from atomworks.io import CIFWriteConfig, atom_array_to_file
+  from atomworks.io.utils.ccd import get_ccd_component_from_biotite
+  from biotite.structure.io.pdbx import CIFCategory
+  from rdkit import Chem
+  from alphafold3.data.tools import rdkit_utils
+
+  refs = {code: get_ccd_component_from_biotite(code).copy() for code in ('ASN', 'LYS')}
+  lys = refs['LYS']
+  if case == 'shadow':
+    lys.charge[lys.atom_name == 'NZ'] = 0
+  elif case == 'extra_H':
+    extra = lys[lys.atom_name == 'HZ3'].copy()
+    extra.atom_name[:] = 'HZ4'
+    refs['LYS'] = struc.concatenate([lys, extra])
+    refs['LYS'].bonds.add_bond(int(np.flatnonzero(lys.atom_name == 'NZ')[0]), len(lys), struc.BondType.SINGLE)
+  parts = []
+  for chain in ('A', 'B') if case == 'copies' else ('A',):
+    for code, chain_id in (('ASN', 'X' + chain), ('LYS', chain)):
+      a = refs[code][(refs[code].element != 'H') & ~np.isin(refs[code].atom_name, ('OXT', 'ND2'))].copy()
+      a.chain_id[:] = chain_id
+      a.res_id[:] = 1
+      a.set_annotation('chain_type', np.full(len(a), ChainType.POLYPEPTIDE_L))
+      a.charge[:] = 0
+      parts.append(a)
+  atoms = struc.concatenate(parts)
+  for chain in ('A', 'B') if case == 'copies' else ('A',):
+    indices = [int(np.flatnonzero((atoms.chain_id == ch) & (atoms.atom_name == name))[0])
+               for ch, name in [('X' + chain, 'CG'), (chain, 'NZ' if case == 'reacted' else 'N')]]
+    atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  if case in ('no_metadata', 'missing_key'):
+    residue = atoms[atoms.chain_id == 'A'].copy()
+    residue.res_name[:] = 'ZLY'
+    kwargs = {} if case == 'no_metadata' else {'authored_charges': {}}
+    with pytest.raises(ValueError, match='Explicit valence'):
+      annotated_cif._alias_reference_ccd(residue, lys, {}, **kwargs)
+    return
+  path = tmp_path / 'charge.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      ccd_entries=refs, extra_categories=annotated_cif.explicit_bond_categories(atoms)))
+  cif = CIFFile.read(path)
+  sites = cif.block['atom_site']
+  q = np.full(sites.row_count, '?', dtype='U1')
+  nz = (sites['label_comp_id'].as_array(str) == 'LYS') & (sites['label_atom_id'].as_array(str) == 'NZ')
+  q[nz] = case if case in ('?', '.', '0', '1') else '0' if case == 'reacted' else '?'
+  if case == 'copies':
+    q[nz & (sites['label_asym_id'].as_array(str) == 'B')] = '1'
+  sites['pdbx_formal_charge'] = q
+  if case == 'permutation':
+    for category in ('chem_comp_atom', 'chem_comp_bond', 'atom_site'):
+      table = cif.block[category]
+      order = np.arange(table.row_count)[::-1]
+      cif.block[category] = CIFCategory({key: value.as_array()[order] for key, value in table.items()})
+  cif.write(path)
+  for model in ('openfold3', 'openbind0'):
+    if case in ('0', 'shadow', 'extra_H'):
+      with pytest.raises(ValueError):
+        annotated_cif.annotated_cif_to_input(path, model=model)
+      continue
+    inp = annotated_cif.annotated_cif_to_input(path, model=model)
+    found = []
+    entries = annotated_cif.cif_dict.parse_multi_data_cif(inp.user_ccd)
+    for chain in inp.protein_chains:
+      if chain.id not in ('A', 'B'):
+        continue
+      code = dict((position, code) for code, position in chain.ptms)[1]
+      mol = rdkit_utils.mol_from_ccd_cif(entries[code], force_parse=False, remove_hydrogens=False)
+      Chem.SanitizeMol(mol)
+      for atom in mol.GetAtoms():
+        if atom.GetProp('atom_name') == 'NZ':
+          found.append((atom.GetFormalCharge(), sum(n.GetAtomicNum() == 1 for n in atom.GetNeighbors())))
+    assert found == ([(0, 2)] if case == 'reacted' else [(1, 3)] * (2 if case == 'copies' else 1))
+
+
+@pytest.mark.parametrize('model', ['openfold3', 'openbind0'])
+@pytest.mark.parametrize('code,atom,kind', [('EDO', 'C2', struc.BondType.SINGLE),
+    ('EDO', 'C2', struc.BondType.COORDINATION), ('ZN', 'ZN', struc.BondType.COORDINATION)])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_annotated_coordination_does_not_atomize_protein(tmp_path, model, code, atom, kind, reverse):
+  from atomworks.io import CIFWriteConfig, atom_array_to_file
+  from biotite.structure.info import residue
+  from alphafold3.model.pipeline.typed_bond_features_test import _features
+
+  parts = []
+  for name, chain, number in [('CYS', 'A', 1), ('ALA', 'A', 2), (code, 'L', 1)]:
+    atoms = residue(name)
+    atoms = atoms[~np.isin(atoms.element, ['H', 'D']) & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = chain
+    atoms.res_id[:] = number
+    atoms.coord += len(parts) * 7
+    parts.append(atoms)
+  atoms = struc.concatenate(parts)
+  pair = [('A', 1, 'SG'), ('L', 1, atom)]
+  if reverse:
+    pair.reverse()
+  indices = [np.flatnonzero((atoms.chain_id == chain) & (atoms.res_id == number) & (atoms.atom_name == name))[0]
+             for chain, number, name in pair]
+  atoms.bonds.add_bond(*indices, kind)
+  path = tmp_path / 'contact.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=annotated_cif.explicit_bond_categories(atoms)))
+  inp = annotated_cif.annotated_cif_to_input(path, model=model)
+  assert bool(inp.protein_chains[0].ptms) == (kind == struc.BondType.SINGLE)
+  assert ('metalc' in (inp.bonded_atom_types or ())) == (kind == struc.BondType.COORDINATION)
+  _, _, tokens, matrix = _features(inp, model)
+  protein_tokens = {t for (chain, number, _), t in tokens.items() if chain == 'A' and number == 1}
+  assert (len(protein_tokens) > 1) == (kind == struc.BondType.SINGLE)
+  left, right = (tokens[e] for e in pair)
+  assert bool(matrix[left, right] or matrix[right, left]) == (kind == struc.BondType.SINGLE)
+
+
+@pytest.mark.parametrize('model', ['openfold3', 'openbind0'])
+@pytest.mark.parametrize('code', ['G', 'DT'])
+@pytest.mark.parametrize('numbers,reverse', [((1, 2), False), ((5, 19), True)])
+@pytest.mark.parametrize('link', ['backbone', 'base', 'five_prime'])
+def test_of3_nucleic_links_follow_native_atomization(tmp_path, model, code, numbers, reverse, link):
+  from atomworks.io import CIFWriteConfig, atom_array_to_file
+  from biotite.structure.info import residue
+  from alphafold3.model.pipeline.typed_bond_features_test import _features
+
+  parts = []
+  for number in numbers:
+    atoms = residue(code)
+    atoms = atoms[~np.isin(atoms.element, ['H', 'D']) & ~np.isin(atoms.atom_name, ['OP3', 'O3P'])]
+    atoms.chain_id[:] = 'R'
+    atoms.res_id[:] = number
+    atoms.coord += len(parts) * 8
+    parts.append(atoms)
+  atoms = struc.concatenate(parts)
+  names = (("O3'", 'P') if link == 'backbone' else ("O5'", 'P') if link == 'five_prime'
+           else ('N2', 'N2') if code == 'G' else ('C7', 'C7'))
+  endpoints = [('R', number, name) for number, name in zip(numbers, names, strict=True)]
+  if reverse:
+    endpoints.reverse()
+  indices = [np.flatnonzero((atoms.res_id == number) & (atoms.atom_name == name))[0]
+             for _, number, name in endpoints]
+  atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  path = tmp_path / 'nucleic.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
+      extra_categories=annotated_cif.explicit_bond_categories(atoms)))
+  if link == 'five_prime':
+    with pytest.raises(ValueError, match='cannot encode noncanonical nucleic link'):
+      annotated_cif.annotated_cif_to_input(path, model=model)
+    return
+  inp = annotated_cif.annotated_cif_to_input(path, model=model)
+  _, _, tokens, matrix = _features(inp, model)
+  for number in numbers:
+    residue_tokens = {t for (chain, res, _), t in tokens.items() if chain == 'R' and res == number}
+    assert (len(residue_tokens) > 1) == (link == 'base')
+  left, right = [tokens[e] for e in endpoints]
+  assert bool(matrix[left, right] or matrix[right, left]) == (link == 'base')
+  if link == 'backbone':
+    assert tuple(inp.model_residue_id('R', number) for number in numbers) == (1, 2)
+
+
+@pytest.mark.parametrize('order', [struc.BondType.SINGLE, struc.BondType.DOUBLE, struc.BondType.COORDINATION])
+def test_nucleic_atomization_uses_covalent_links_only(order):
+  from biotite.structure.info import residue
+
+  parts = []
+  for number in (1, 2):
+    atoms = residue('DT')
+    atoms.chain_id[:] = 'R'
+    atoms.res_id[:] = number
+    parts.append(atoms)
+  atoms = struc.concatenate(parts)
+  indices = [np.flatnonzero((atoms.res_id == number) & (atoms.atom_name == 'C5'))[0] for number in (1, 2)]
+  atoms.bonds.add_bond(*indices, order)
+  renamed = annotated_cif._atomize_linked_residues(atoms, ligand_bonds=True)
+  assert bool(np.all(renamed.res_name != 'DT')) == (order != struc.BondType.COORDINATION)
+  assert np.all(atoms.res_name == 'DT')
+
+
+@pytest.mark.parametrize('custom', [0, 1, 2])
+def test_noncanonical_backbone_link_needs_both_atomized_endpoints(custom):
+  from biotite.structure.info import residue
+
+  parts = []
+  for number in (1, 2):
+    atoms = residue('G')
+    atoms.chain_id[:] = 'R'
+    atoms.res_id[:] = number
+    atoms.set_annotation('is_nucleic_acid', np.ones(len(atoms), dtype=bool))
+    if number <= custom:
+      atoms.res_name[:] = f'XAA{number}'
+    parts.append(atoms)
+  atoms = struc.concatenate(parts)
+  indices = [np.flatnonzero((atoms.res_id == number) & (atoms.atom_name == name))[0]
+             for number, name in [(1, "O5'"), (2, 'P')]]
+  atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  if custom == 2:
+    annotated_cif._validate_openbind_nucleic_links(atoms)
+  else:
+    with pytest.raises(ValueError, match='cannot encode noncanonical nucleic link'):
+      annotated_cif._validate_openbind_nucleic_links(atoms)
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'openfold3', 'rosettafold3'])
+@pytest.mark.parametrize('code', ['N', 'DN'])
+@pytest.mark.parametrize('other_chain', [False, True])
+def test_entirely_unknown_nucleic_chain_is_refused(tmp_path, model, code, other_chain):
+  from atomworks.io import CIFWriteConfig, atom_array_to_file
+  from biotite.structure.info import residue
+
+  atoms = struc.AtomArray(2)
+  atoms.res_name[:] = code
+  atoms.atom_name[:] = 'P'
+  atoms.element[:] = 'P'
+  atoms.chain_id[:] = 'R'
+  atoms.res_id[:] = [1, 2]
+  atoms.coord[:] = [[0, 0, 0], [6, 0, 0]]
+  atoms.bonds = struc.BondList(2)
+  if other_chain:
+    protein = residue('ALA')
+    protein = protein[protein.element != 'H']
+    protein.chain_id[:] = 'A'
+    atoms = struc.concatenate([atoms, protein])
+  path = tmp_path / 'unknown.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
+  with pytest.raises(ValueError, match='Entirely unknown nucleic sequence in chains.*R'):
+    annotated_cif_to_input(path, model=model)
+
+
+@pytest.mark.parametrize('codes', [('N', 'A'), ('DN', 'DA'), ('PSU',)])
+def test_identified_or_modified_nucleic_chain_is_retained(tmp_path, codes):
+  from atomworks.io import CIFWriteConfig, atom_array_to_file
+  from biotite.structure.info import residue
+
+  parts = []
+  for number, code in enumerate(codes, 1):
+    if code in ('N', 'DN'):
+      atoms = struc.AtomArray(1)
+      atoms.res_name[:] = code
+      atoms.atom_name[:] = 'P'
+      atoms.element[:] = 'P'
+      atoms.bonds = struc.BondList(1)
+    else:
+      atoms = residue(code)
+      atoms = atoms[~np.isin(atoms.element, ['H', 'D'])]
+    atoms.chain_id[:] = 'R'
+    atoms.res_id[:] = number
+    atoms.coord += number * 8
+    parts.append(atoms)
+  path = tmp_path / 'identified.cif'
+  atom_array_to_file(struc.concatenate(parts), path, config=CIFWriteConfig(include_entity_categories=True))
+  inp = annotated_cif_to_input(path, model='alphafold3')
+  assert len(inp.chains) == 1
+  assert inp.chains[0].id == 'R'
+
+
+def test_amide_leaving_atom_skips_backbone_carbon():
+  from biotite.structure.info import residue
+
+  asn = residue('ASN')
+  asn = asn[(asn.element != 'H') & ~np.isin(asn.atom_name, ('OXT', 'ND2'))]
+  asn.chain_id[:] = 'A'
+  asn.res_id[:] = 1
+  lys = residue('LYS')
+  lys = lys[(lys.element != 'H') & (lys.atom_name != 'OXT')]
+  lys.chain_id[:] = 'A'
+  lys.res_id[:] = 2
+  atoms = struc.concatenate([asn, lys])
+  cg = int(np.flatnonzero((atoms.res_id == 1) & (atoms.atom_name == 'CG'))[0])
+  c = int(np.flatnonzero((atoms.res_id == 1) & (atoms.atom_name == 'C'))[0])
+  n = int(np.flatnonzero((atoms.res_id == 2) & (atoms.atom_name == 'N'))[0])
+  nz = int(np.flatnonzero((atoms.res_id == 2) & (atoms.atom_name == 'NZ'))[0])
+  atoms.bonds.add_bond(c, n, struc.BondType.SINGLE)
+  atoms.bonds.add_bond(cg, nz, struc.BondType.SINGLE)
+  # Backbone carbonyl C never produces a leaving amide nitrogen, whereas reacted ASN CG detects ND2.
+  assert annotated_cif._amide_leaving_atom(atoms, c, n) is None
+  assert annotated_cif._amide_leaving_atom(atoms, cg, nz) == 'ND2'
+
+
+def test_aromatic_kekule_guard_rolls_back_partial_or_invalid_orders(monkeypatch):
+  from biotite.structure.info import residue
+
+  phe = residue('PHE')
+  phe = phe[phe.element != 'H']
+  phe.res_name[:] = 'ZPH'
+  phe.chain_id[:] = 'A'
+  phe.res_id[:] = 1
+  cif = annotated_cif._build_user_ccd_string(phe, {'ZPH': 'PHE'})
+  assert 'data_ZPH' in cif
+  # If a malformed Kekulé rewrite drops bond sanitization, _build_user_ccd_string must roll back rather than emit invalid CCD.
+  from alphafold3.data.tools import rdkit_utils
+  orig_mol = rdkit_utils.mol_from_ccd_cif
+  calls = []
+
+  def fail_first_rewritten(cif_obj, *args, **kwargs):
+    calls.append(list(cif_obj.get('_chem_comp_bond.value_order', ())))
+    if len(calls) == 1:
+      raise ValueError('bad kekule')
+    return orig_mol(cif_obj, *args, **kwargs)
+
+  monkeypatch.setattr(rdkit_utils, 'mol_from_ccd_cif', fail_first_rewritten)
+  rolled_back = annotated_cif._build_user_ccd_string(phe, {'ZPH': 'PHE'})
+  assert 'data_ZPH' in rolled_back
+  assert len(calls) >= 1

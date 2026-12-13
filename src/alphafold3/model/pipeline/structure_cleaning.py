@@ -372,26 +372,29 @@ def create_empty_output_struc_and_layout(
   )
 
   if ccd_leaving is None and polymer_bond_source is not None:
-    pairs = [
-        ((a['chain_id'], int(a['res_id']), a['atom_name']),
-         (b['chain_id'], int(b['res_id']), b['atom_name']))
-        for a, b, _ in polymer_bond_source.iter_bonds()
-    ]
-    names = dict(zip(
-        zip(polymer_bond_source.chain_id, polymer_bond_source.res_id),
-        polymer_bond_source.res_name,
-    ))
-    leaving = (declared_bond_leaving_atoms(pairs, names, ccd)
-               if bond_leaving_atoms is None else bond_leaving_atoms)
-    keep = np.array([
-        chain_type not in mmcif_names.POLYMER_CHAIN_TYPES
-        or name not in leaving.get((str(chain), int(residue)), ())
-        for chain, residue, name, chain_type in zip(
-            flat_output_layout.chain_id, flat_output_layout.res_id,
-            flat_output_layout.atom_name, flat_output_layout.chain_type, strict=True,
-        )
-    ])
-    flat_output_layout = flat_output_layout[keep]
+    if bond_leaving_atoms is None:
+      pairs = [
+          ((a['chain_id'], int(a['res_id']), a['atom_name']),
+           (b['chain_id'], int(b['res_id']), b['atom_name']))
+          for a, b, _ in polymer_bond_source.iter_bonds()
+      ]
+      names = dict(zip(
+          zip(polymer_bond_source.chain_id, polymer_bond_source.res_id),
+          polymer_bond_source.res_name,
+      ))
+      leaving = declared_bond_leaving_atoms(pairs, names, ccd)
+    else:
+      leaving = bond_leaving_atoms
+    if leaving:
+      keep = np.array([
+          chain_type not in mmcif_names.POLYMER_CHAIN_TYPES
+          or name not in leaving.get((str(chain), int(residue)), ())
+          for chain, residue, name, chain_type in zip(
+              flat_output_layout.chain_id, flat_output_layout.res_id,
+              flat_output_layout.atom_name, flat_output_layout.chain_type, strict=True,
+          )
+      ])
+      flat_output_layout = flat_output_layout[keep]
 
   empty_output_struc = atom_layout.make_structure(
       flat_layout=flat_output_layout,

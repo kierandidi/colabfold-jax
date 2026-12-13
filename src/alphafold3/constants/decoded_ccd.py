@@ -8,6 +8,7 @@ dictionary.
 from __future__ import annotations
 
 import functools
+import threading
 
 from alphafold3.constants import chemical_components
 
@@ -61,17 +62,19 @@ class _DecodedCcd:
   and the upstream file stays a clean copy of upstream.
   '''
 
-  __slots__ = ('_ccd', '_cache')
+  __slots__ = ('_ccd', '_cache', '_lock')
 
   def __init__(self, ccd):
     self._ccd = ccd
     self._cache = {}
+    self._lock = threading.Lock()
 
   def __getitem__(self, key):
     component = self._cache.get(key)
     if component is None:
-      component = _ccd_decoded(self._ccd[key])
-      self._cache[key] = component
+      decoded = _ccd_decoded(self._ccd[key])
+      with self._lock:
+        component = self._cache.setdefault(key, decoded)
     return component
 
   def get(self, key, default=None):
@@ -99,7 +102,7 @@ class _DecodedCcd:
     return (self[key] for key in self._ccd)
 
 
-@functools.lru_cache(maxsize=1)
+@functools.lru_cache(maxsize=16)
 def get_ccd(user_ccd=None):
   '''the chemical component dictionary, loaded once (it is large and slow)
 

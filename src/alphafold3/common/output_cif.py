@@ -10,43 +10,72 @@ if TYPE_CHECKING:
   from alphafold3.common import folding_input
 
 
-def finalize_prediction_cif(cif_text: str, fold_input: folding_input.Input) -> str:
+def finalize_prediction_cif_dict(
+    cif_mapping: cif_dict.CifDict | dict[str, list[str]],
+    fold_input: folding_input.Input,
+) -> cif_dict.CifDict:
   """Fill unspecified metadata on emitted edges and include their reference CCDs.
 
-  Atom sites, coordinates, and the emitted edge set are never added or removed.
-  A supplied bond order that disagrees with known output metadata is an error.
-  This operates on CIF text so native CUDA and JAX use exactly the same boundary.
+  Operates directly on a CifDict mapping so JAX post-processing avoids an extra
+  multi-MB CIF serialize/parse round-trip per sample.
   """
-  cif = dict(cif_dict.from_string(cif_text))
+  cif = dict(cif_mapping)
 
-  def endpoints(prefix):
+  def norm_seq(raw: str) -> str:
+    if raw in ('', '.', '?'):
+      return raw
+    try:
+      return str(int(raw))
+    except ValueError:
+      return raw
+
+  def endpoints(prefix: str, ins_col: str, *, use_label_fallback: bool = False):
     chains = cif[prefix + 'label_asym_id']
     residues = cif[prefix + 'label_seq_id']
-    authors = cif.get(prefix + 'auth_seq_id', residues)
+    authors = cif.get(prefix + 'auth_seq_id')
+    ins_codes = cif.get(ins_col, ('?',) * len(chains))
     atoms = cif[prefix + 'label_atom_id']
-    return [(chain, int(residue if author in ('', '.', '?') else author), atom)
-            for chain, residue, author, atom in zip(chains, residues, authors, atoms, strict=True)]
+    result = []
+    for i, (chain, residue, ins, atom) in enumerate(zip(chains, residues, ins_codes, atoms, strict=True)):
+      author = authors[i] if authors is not None else '?'
+      raw_seq = residue if (use_label_fallback or author in ('', '.', '?')) else author
+      ins_norm = '' if ins in ('', '.', '?') else ins
+      result.append((chain, norm_seq(raw_seq), ins_norm, atom))
+    return result
 
   ids = cif['_atom_site.id']
   if len(set(ids)) != len(ids):
     raise ValueError('Duplicate predicted atom IDs')
-  sites = endpoints('_atom_site.')
+  sites = endpoints('_atom_site.', '_atom_site.pdbx_PDB_ins_code')
   if len(set(sites)) != len(sites):
     raise ValueError('Ambiguous predicted atom identities while resolving link metadata')
   if '_struct_conn.id' in cif:
     emitted_atoms = set(sites)
+    # Also allow _struct_conn rows that omit ptnr*_auth_seq_id to resolve via label_seq_id.
+    label_to_site = dict(zip(
+        endpoints('_atom_site.', '_atom_site.pdbx_PDB_ins_code', use_label_fallback=True),
+        sites,
+        strict=True,
+    ))
     pairs = fold_input.bonded_atom_pairs or ()
     types = fold_input.bonded_atom_types or ('covale',) * len(pairs)
     orders = fold_input.bonded_atom_orders or ('?',) * len(pairs)
     declared = {}
     for pair, kind, order in zip(pairs, types, orders, strict=True):
-      key = tuple(sorted(pair))
+      key = tuple(sorted((str(c), norm_seq(str(r)), '', str(a)) for c, r, a in pair))
       if key in declared and declared[key] != (kind, order):
         raise ValueError(f'Conflicting input bond metadata for {key}')
       declared[key] = (kind, order)
     output_types = list(cif['_struct_conn.conn_type_id'])
     output_orders = list(cif.get('_struct_conn.pdbx_value_order', ['?'] * len(output_types)))
-    for index, pair in enumerate(zip(endpoints('_struct_conn.ptnr1_'), endpoints('_struct_conn.ptnr2_'), strict=True)):
+    ptnr1 = endpoints('_struct_conn.ptnr1_', '_struct_conn.pdbx_ptnr1_PDB_ins_code')
+    ptnr2 = endpoints('_struct_conn.ptnr2_', '_struct_conn.pdbx_ptnr2_PDB_ins_code')
+    for index, (left, right) in enumerate(zip(ptnr1, ptnr2, strict=True)):
+      if left not in emitted_atoms:
+        left = label_to_site.get(left, left)
+      if right not in emitted_atoms:
+        right = label_to_site.get(right, right)
+      pair = (left, right)
       if not set(pair) <= emitted_atoms:
         raise ValueError(f'Emitted bond refers to absent atoms: {pair}')
       metadata = declared.get(tuple(sorted(pair)))
@@ -93,4 +122,14 @@ def finalize_prediction_cif(cif_text: str, fold_input: folding_input.Input) -> s
           del cif[key]
       for key in keys:
         cif[key] = [value for part in parts for value in part.get(key, ['?'] * len(part[category + id_field]))]
-  return cif_dict.CifDict(cif).to_string()
+  return cif_dict.CifDict(cif)
+
+
+def finalize_prediction_cif(cif_text: str, fold_input: folding_input.Input) -> str:
+  """Fill unspecified metadata on emitted edges and include their reference CCDs.
+
+  Atom sites, coordinates, and the emitted edge set are never added or removed.
+  A supplied bond order that disagrees with known output metadata is an error.
+  This operates on CIF text so native CUDA and JAX use exactly the same boundary.
+  """
+  return finalize_prediction_cif_dict(cif_dict.from_string(cif_text), fold_input).to_string()

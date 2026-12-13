@@ -125,7 +125,6 @@ def _validate_stereochemistry(block):
 def _validate_coordinate_categories(block):
   """Check indexed targets before generic annotation deserialization scatters."""
   sites = block['atom_site']
-  selected = np.zeros(sites.row_count, dtype=bool)
   for name in ('condition_coordinate_1_atom', 'condition_CoordinateGroup_1_atom',
                'condition_InternalCoordinate_1_atom'):
     category = block.get(name)
@@ -140,12 +139,9 @@ def _validate_coordinate_categories(block):
       finite = np.isfinite(values).all(axis=1)
       if not np.all(finite | np.isnan(values).all(axis=1)):
         raise ValueError('Partially defined coordinate annotation')
-      selected[indices[finite]] = True
-    elif name == 'condition_CoordinateGroup_1_atom':
-      selected[indices[category['val'].as_array(int) > 0]] = True
 
 
-def read_annotated_structure(path: str | Path) -> AnnotatedStructure:
+def read_annotated_structure(path: str | Path, *, raw=None) -> AnnotatedStructure:
   """Read a single materialized CIF model or the first model of a PDB file.
 
   Multi-model CIF inputs require selecting and saving one model before reading.
@@ -153,7 +149,7 @@ def read_annotated_structure(path: str | Path) -> AnnotatedStructure:
   are resolved relative to the input before parsing can consume their categories.
   """
   path = Path(path)
-  raw = read_any(path)
+  raw = read_any(path) if raw is None else raw
   block = getattr(raw, 'block', None)
   references = {}
   if block is not None:
@@ -269,24 +265,34 @@ def _partial_stereo_centers(
   return centers
 
 
+def atom_array_to_rdkit_with_dative(
+    array: AtomArray, *, set_coord: bool = False, hydrogen_policy: str | None = None
+) -> Chem.RWMol:
+  """Convert an AtomArray to an unsanitized RDKit RWMol with donor -> metal dative bonds."""
+  kwargs = {'set_coord': set_coord, 'sanitize': False, 'attempt_fixing_corrupted_molecules': False}
+  if hydrogen_policy is not None:
+    kwargs['hydrogen_policy'] = hydrogen_policy
+  mol = Chem.RWMol(atom_array_to_rdkit(array, **kwargs))
+  # AtomWorks coordination edges are undirected; RDKit requires donor -> metal.
+  if array.bonds is not None:
+    for left, right, order in array.bonds.as_array():
+      if (
+          order == BondType.COORDINATION
+          and array.element[left].upper() in METAL_ELEMENTS
+          and array.element[right].upper() not in METAL_ELEMENTS
+      ):
+        mol.RemoveBond(int(left), int(right))
+        mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
+  return mol
+
+
 def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | None:
   """Read named-atom reference stereochemistry, or None when no coordinates were supplied."""
   if array.bonds is None or not len(array.bonds.as_array()):
     return {}
   array = array[np.argsort(array.atom_name)]
   array.bonds = BondList(len(array), np.asarray(sorted(array.bonds.as_set()), dtype=np.uint32).reshape(-1, 3))
-  mol = Chem.RWMol(
-    atom_array_to_rdkit(array, set_coord=False, sanitize=False, attempt_fixing_corrupted_molecules=False)
-  )
-  # AtomWorks coordination edges are undirected; RDKit requires donor -> metal.
-  for left, right, order in array.bonds.as_array():
-    if (
-      order == BondType.COORDINATION
-      and array.element[left].upper() in METAL_ELEMENTS
-      and array.element[right].upper() not in METAL_ELEMENTS
-    ):
-      mol.RemoveBond(int(left), int(right))
-      mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
+  mol = atom_array_to_rdkit_with_dative(array, set_coord=False)
   Chem.SanitizeMol(mol)
   potential = Chem.FindPotentialStereo(mol)
   if not potential:

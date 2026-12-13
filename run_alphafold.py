@@ -53,6 +53,7 @@ logging.getLogger('tokamax').setLevel(logging.CRITICAL)
 import shutil
 import string
 import textwrap
+import threading
 import time
 from typing import overload
 import warnings
@@ -77,7 +78,7 @@ from alphafold3.model import model_registry
 from alphafold3.model.pipeline import model_features
 from alphafold3.model.components import platform as _platform
 from alphafold3.model import params
-from alphafold3.common.output_cif import finalize_prediction_cif
+from alphafold3.common.output_cif import finalize_prediction_cif, finalize_prediction_cif_dict
 from alphafold3.model import post_processing
 from alphafold3.model import weights
 from alphafold3.model.components import utils
@@ -957,7 +958,7 @@ class ModelRunner:
               for x in jax.tree_util.tree_leaves(tree)]
     material = repr([
         jax.__version__, getattr(jaxlib, '__version__', '?'),
-        str(getattr(jax.devices()[0], 'device_kind', '?')),
+        str(getattr(self._device or jax.devices()[0], 'device_kind', '?')),
         os.environ.get('XLA_FLAGS', ''),
         os.environ.get('AF3_SAMPLER_BF16', ''),
         self.model_name, repr(self._model_config), self._use_dropout,
@@ -1128,9 +1129,9 @@ def make_model_runner(
     num_msa: int | None = None,
     num_extra_msa: int | None = None,
     bfloat16: str | None = None,
-    flash_attention_implementation: str = 'triton',
+    flash_attention_implementation: str = 'auto',
     glu_kernel: str = 'auto',
-    weights_precision: str = 'fp32',
+    weights_precision: str = 'int8',
     download_weights: bool = True,
     return_embeddings: bool = False,
     return_distogram: bool = False,
@@ -1160,6 +1161,21 @@ def make_model_runner(
         spec, device=device, model_dir=model_dir,
         num_recycles=3 if num_recycles is None else num_recycles,
         use_templates=use_templates, use_dropout=use_dropout, **kwargs)
+  if flash_attention_implementation == 'auto':
+    device_platform = getattr(device, 'platform', None)
+    if device_platform in ('cpu', 'mps'):
+      flash_attention_implementation = 'xla'
+      if glu_kernel == 'auto':
+        glu_kernel = 'xla'
+    else:
+      cap_str = getattr(device, 'compute_capability', None)
+      _picked = _platform.attention_config(
+          device_platform if device_platform in ('gpu', 'tpu') else None,
+          float(cap_str) if cap_str else None,
+      )
+      flash_attention_implementation = _picked['attention']
+      if glu_kernel == 'auto' and _picked.get('glu'):
+        glu_kernel = _picked['glu']
   model_dir = weights.ensure_weights(
       model_name, model_dir, download=download_weights,
       precision=weights_precision)
@@ -1314,7 +1330,24 @@ def _resolve_esm(use_esm, fold_input, model_runner):
   return None, (rows, esm.load_shim_params(model_runner.model_dir, model_name))
 
 
-def predict_structure(
+_FEATURISE_LOCK = threading.RLock()
+
+
+def _snapshot_model_feature_globals() -> dict[str, object]:
+  return {
+      'ATOMIZED_RESIDUES': features.ATOMIZED_RESIDUES,
+      'INPUT_HAD_TEMPLATES': model_features.INPUT_HAD_TEMPLATES,
+      'FREE_RESIDUE_CHAINS': model_features.FREE_RESIDUE_CHAINS,
+  }
+
+
+def _restore_model_feature_globals(snapshot: dict[str, object]) -> None:
+  features.ATOMIZED_RESIDUES = snapshot['ATOMIZED_RESIDUES']
+  model_features.INPUT_HAD_TEMPLATES = snapshot['INPUT_HAD_TEMPLATES']
+  model_features.FREE_RESIDUE_CHAINS = snapshot['FREE_RESIDUE_CHAINS']
+
+
+def prepare_structure_examples(
     fold_input: folding_input.Input,
     model_runner: ModelRunner,
     *,
@@ -1326,99 +1359,157 @@ def predict_structure(
     use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
-) -> Sequence[ResultsForSeed]:
-  """Runs the full inference pipeline to predict structures for each seed."""
+    defer_esm: bool = False,
+) -> tuple[folding_input.Input, list[features.BatchDict], dict[str, object] | None]:
+  """CPU-side featurisation and pre-forward output validation.
 
-  fold_input, dropped = fold_input.expand_crosslinks()
+  Returns ``(prepared_fold_input, featurised_examples, deferred_apply_ctx)``.
+  When ``defer_esm=True`` and the model uses a GPU language tower (Chai-1 or
+  ESMFold2), ``model_features.apply`` is deferred to ``run_prepared_structure``
+  so a background CPU producer thread never contends with GPU inference.
+  """
+  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
+  original_user_ccd = fold_input.user_ccd
+  fold_input, dropped = fold_input.expand_crosslinks(ccd=ccd)
+  if fold_input.user_ccd != original_user_ccd:
+    ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   for linker, a, b in dropped:
     logging.warning('Dropped overlapping crosslink %s %s-%s', linker, a, b)
   print(f'Featurising data with {len(fold_input.rng_seeds)} seed(s)...')
   featurisation_start_time = time.time()
-  # Decoded: the CCD stores every primed nucleic-acid atom name mmCIF-quoted
-  # ("O5'"), and five characters do not fit AF3's four-character atom-name
-  # field -- so DNA and RNA fail to featurise with an error that names
-  # neither the component nor the atom. A no-op where nothing is quoted.
-  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
-  # A model that keeps a modified residue as ONE token needs that decided at
-  # featurisation time, not after: it changes how many tokens there are.
   spec = model_registry.get(model_runner.model_name)
   if featurise_off:
     spec = spec.without(featurise_off)
   model_features.check_constraints_supported(fold_input, spec)
-  fold_input = model_features.prepare_input(fold_input, spec)
-  featurise = functools.partial(
-      featurisation.featurise_input,
-      fold_input=fold_input,
-      buckets=buckets,
-      ccd=ccd,
-      **model_registry.featurise_kwargs(spec),
-      ref_max_modified_date=ref_max_modified_date,
-      conformer_max_iterations=conformer_max_iterations,
-      resolve_msa_overlaps=resolve_msa_overlaps,
-      fix_standalone_glycans=fix_standalone_glycans,
-  )
-  featurised_examples = featurise(verbose=True)
-  for example in featurised_examples:
-    model_features.check_template_features_supported(fold_input, example)
-  # Some families need the INPUT built their way as well as the forward graph;
-  # spec.featurise says which, and this is where those conventions land. Stock
-  # AlphaFold 3, OpenFold3 and IntelliFold-2 declare none, so for them this runs
-  # only if something not tied to a model was asked for -- cyclic chains.
-  if featurise_off:
-    print(f'Featurisation conventions switched OFF: {", ".join(featurise_off)}')
-  if spec.featurise or cyclic:
-    has_msa = model_features.input_has_msa(fold_input)
-    # Once, not once per seed: the examples below differ only by rng seed, and
-    # `auto` runs a multi-billion-parameter tower.
-    esm_embeddings, lm_hidden = _resolve_esm(
-        use_esm, fold_input, model_runner)
-    featurised_examples = [
-        model_features.apply(
-            example, spec,
-            refeaturise=lambda: featurise(verbose=False),
-            model_dir=model_runner.model_dir,
-            esm=esm_embeddings,
-            lm_hidden=lm_hidden,
-            has_msa=has_msa,
-            fold_input=fold_input,
-            cyclic=cyclic,
-            # featurise_input returns one example per rng seed, in order. The
-            # seed has to come along: protenix's replay of its own inference
-            # randomness (MC dropout, per-pass MSA subsets; 2136ec2) runs only
-            # when it is given one, and no caller passed it -- the replay was
-            # dead code in every shipped fold.
-            seed=seed,
-            # protenix/mol1's sample_cutoff: an explicit --num_msa caps the rows each pass draws
-            num_msa=_runtime_flag(_NUM_MSA),
-        )
-        for example, seed in zip(featurised_examples, fold_input.rng_seeds,
-                                 strict=True)
-    ]
+  with _FEATURISE_LOCK:
+    fold_input = model_features.prepare_input(fold_input, spec, ccd=ccd)
+    featurise = functools.partial(
+        featurisation.featurise_input,
+        fold_input=fold_input,
+        buckets=buckets,
+        ccd=ccd,
+        **model_registry.featurise_kwargs(spec),
+        ref_max_modified_date=ref_max_modified_date,
+        conformer_max_iterations=conformer_max_iterations,
+        resolve_msa_overlaps=resolve_msa_overlaps,
+        fix_standalone_glycans=fix_standalone_glycans,
+    )
+    featurised_examples = list(featurise(verbose=True))
+    for example in featurised_examples:
+      model_features.check_template_features_supported(fold_input, example)
+    if featurise_off:
+      print(f'Featurisation conventions switched OFF: {", ".join(featurise_off)}')
+    deferred = None
+    needs_gpu_esm = bool(
+        defer_esm
+        and (spec.featurise or cyclic)
+        and use_esm is not False
+        and spec.language_model is not None
+    )
+    if (spec.featurise or cyclic) and needs_gpu_esm:
+      deferred = {
+          'spec': spec,
+          'featurise': featurise,
+          'use_esm': use_esm,
+          'cyclic': cyclic,
+          'globals': _snapshot_model_feature_globals(),
+      }
+    elif spec.featurise or cyclic:
+      featurised_examples = _apply_model_features(
+          featurised_examples, fold_input, model_runner, spec, featurise,
+          use_esm=use_esm, cyclic=cyclic,
+      )
+  if featurised_examples and deferred is None:
+    # Validate identities, declared links and CCD publication once before any forward.
+    _validate_output_layout(featurised_examples[0], fold_input)
   print(
       f'Featurising data with {len(fold_input.rng_seeds)} seed(s) took'
       f' {time.time() - featurisation_start_time:.2f} seconds.'
   )
+  return fold_input, featurised_examples, deferred
+
+
+def _validate_output_layout(
+    example: features.BatchDict, fold_input: folding_input.Input
+) -> None:
+  layout = features.ConvertModelOutput.from_data_dict(example)
+  empty = layout.empty_output_struc
+  if hasattr(empty, 'to_mmcif_dict'):
+    finalize_prediction_cif_dict(empty.to_mmcif_dict(), fold_input)
+  else:
+    finalize_prediction_cif(empty.to_mmcif(), fold_input)
+
+
+def _apply_model_features(
+    featurised_examples: Sequence[features.BatchDict],
+    fold_input: folding_input.Input,
+    model_runner: ModelRunner,
+    spec: model_registry.ModelSpec,
+    featurise,
+    *,
+    use_esm: bool | None,
+    cyclic: bool | Sequence[str],
+) -> list[features.BatchDict]:
+  has_msa = model_features.input_has_msa(fold_input)
+  esm_embeddings, lm_hidden = _resolve_esm(use_esm, fold_input, model_runner)
+  applied = []
+  cached_lm_pair = None
+  cached_tokens = None
+  for example, seed in zip(featurised_examples, fold_input.rng_seeds, strict=True):
+    reuse_lm = (
+        cached_lm_pair is not None
+        and cached_tokens is not None
+        and np.array_equal(example['token_index'], cached_tokens)
+    )
+    out = model_features.apply(
+        example, spec,
+        refeaturise=lambda: featurise(verbose=False),
+        model_dir=model_runner.model_dir,
+        esm=esm_embeddings,
+        lm_hidden=None if reuse_lm else lm_hidden,
+        lm_pair=cached_lm_pair if reuse_lm else None,
+        has_msa=has_msa,
+        fold_input=fold_input,
+        cyclic=cyclic,
+        seed=seed,
+        num_msa=_runtime_flag(_NUM_MSA),
+    )
+    if cached_lm_pair is None and lm_hidden is not None and 'lm_pair' in out:
+      cached_lm_pair = out['lm_pair']
+      cached_tokens = np.array(example['token_index'], copy=True)
+    applied.append(out)
+  return applied
+
+
+def run_prepared_structure(
+    fold_input: folding_input.Input,
+    featurised_examples: Sequence[features.BatchDict],
+    model_runner: ModelRunner,
+    *,
+    deferred: dict[str, object] | None = None,
+) -> Sequence[ResultsForSeed]:
+  """Run GPU inference and extraction on examples prepared by prepare_structure_examples."""
+  if deferred is not None:
+    with _FEATURISE_LOCK:
+      saved = _snapshot_model_feature_globals()
+      try:
+        if 'globals' in deferred:
+          _restore_model_feature_globals(deferred['globals'])
+        featurised_examples = _apply_model_features(
+            featurised_examples, fold_input, model_runner,
+            deferred['spec'], deferred['featurise'],
+            use_esm=deferred['use_esm'], cyclic=deferred['cyclic'],
+        )
+      finally:
+        _restore_model_feature_globals(saved)
+    if featurised_examples:
+      _validate_output_layout(featurised_examples[0], fold_input)
   print(
       'Running model inference and extracting output structure samples with'
       f' {len(fold_input.rng_seeds)} seed(s)...'
   )
   all_inference_start_time = time.time()
   all_inference_results = []
-  # AlphaFold 2's five parameter sets are five trained models, so for af2_* the
-  # iteration is over (seed, model) pairs rather than seeds alone. One set is
-  # the default and reproduces the old behaviour exactly; the AF3 family has a
-  # single set of weights and always takes the 1-element path.
-  # AlphaFold 2 ships FIVE parameter sets -- five separately trained models,
-  # not five seeds -- and until now inference used the first and ignored the
-  # rest. With --af2_num_models > 1 they become the SAMPLES of a seed, which is
-  # what the existing ranking already sorts and what keeps the output layout
-  # (`seed-N_sample-M`) unchanged; giving each model its own ResultsForSeed
-  # would have five entries claiming one seed and colliding on the directory.
-  # getattr, because an AF3 runner genuinely has no such property -- one set of
-  # weights -- and 1 is the right answer for it. But if af2_num_models was
-  # ASKED for and the property is missing, that is a stale library rather than
-  # a model with one set, and it must not be silently answered with 1: that is
-  # how --af2_num_models=5 ran a single model and said nothing.
   n_sets = getattr(model_runner, 'num_param_sets', 1)
   if int(_runtime_flag(_AF2_NUM_MODELS)) > 1 and not hasattr(model_runner,
                                                     'num_param_sets'):
@@ -1430,10 +1521,6 @@ def predict_structure(
   if n_models > 1:
     print(f'Using {n_models} of {n_sets} AlphaFold 2 parameter sets; each is a '
           'sample of the seed.')
-  for example in featurised_examples:
-    # Validate identities, declared links and CCD publication before any forward.
-    layout = features.ConvertModelOutput.from_data_dict(example)
-    finalize_prediction_cif(layout.empty_output_struc.to_mmcif(), fold_input)
   for seed, example in zip(fold_input.rng_seeds, featurised_examples):
     inference_start_time = time.time()
     rng_key = jax.random.PRNGKey(seed)
@@ -1451,15 +1538,12 @@ def predict_structure(
           batch=example, result=result, target_name=fold_input.name)
       inference_results.extend(part)
       if embeddings is None:
-        # From the first model only: these describe the input as one model saw
-        # it, and five copies of an embedding nothing ranks is just weight.
         num_tokens = len(part[0].metadata['token_chain_ids'])
         embeddings = model_runner.extract_embeddings(
             result=result, num_tokens=num_tokens)
         distogram = model_runner.extract_distogram(
             result=result, num_tokens=num_tokens)
     if model_runner.model_name == 'bioemu2':
-      # BioEmu2 reports each sample's protein physicality (bioemu2.physicality)
       from alphafold3.model.pipeline import bioemu2_physicality
       bioemu2_physicality.annotate(inference_results, fold_input)
     print(f'Extracting inference results with seed {seed} took'
@@ -1479,6 +1563,35 @@ def predict_structure(
       f' {time.time() - all_inference_start_time:.2f} seconds.'
   )
   return all_inference_results
+
+
+def predict_structure(
+    fold_input: folding_input.Input,
+    model_runner: ModelRunner,
+    *,
+    buckets: Sequence[int] | None = None,
+    ref_max_modified_date: datetime.date | None = None,
+    conformer_max_iterations: int | None = None,
+    resolve_msa_overlaps: bool = True,
+    fix_standalone_glycans: bool = False,
+    use_esm: bool | None = None,
+    featurise_off: Sequence[str] = (),
+    cyclic: bool | Sequence[str] = False,
+) -> Sequence[ResultsForSeed]:
+  """Runs the full inference pipeline to predict structures for each seed."""
+  prepared, examples, deferred = prepare_structure_examples(
+      fold_input,
+      model_runner,
+      buckets=buckets,
+      ref_max_modified_date=ref_max_modified_date,
+      conformer_max_iterations=conformer_max_iterations,
+      resolve_msa_overlaps=resolve_msa_overlaps,
+      fix_standalone_glycans=fix_standalone_glycans,
+      use_esm=use_esm,
+      featurise_off=featurise_off,
+      cyclic=cyclic,
+  )
+  return run_prepared_structure(prepared, examples, model_runner, deferred=deferred)
 
 
 def write_fold_input_json(
@@ -1764,7 +1877,7 @@ def process_fold_input(
     print('Running data pipeline...')
     fold_input = pipeline.DataPipeline(data_pipeline_config).process(fold_input)
 
-  if _USE_MSA_SERVER.value:
+  if _runtime_flag(_USE_MSA_SERVER):
     from alphafold3.data import msa_server as _msa_server
     _msa_server.save_msas(fold_input, output_dir)
 
@@ -1864,7 +1977,7 @@ def main(_):
                                          max_template_date=datetime.date.fromisoformat(_MAX_TEMPLATE_DATE.value))]
   else:
     raise AssertionError(
-        'Exactly one of --json_path or --input_dir must be specified.'
+        'Exactly one of --json_path, --cif_path or --input_dir must be specified.'
     )
   # MATERIALISED so the inputs can be inspected before the model is built:
   # AlphaFold 2 has to know whether any input carries a template, because that
@@ -2143,7 +2256,7 @@ def main(_):
     if _NUM_SEEDS.value is not None:
       print(f'Expanding fold job {fold_input.name} to {_NUM_SEEDS.value} seeds')
       fold_input = fold_input.with_multiple_seeds(_NUM_SEEDS.value)
-    if _USE_MSA_SERVER.value:
+    if _runtime_flag(_USE_MSA_SERVER):
       from alphafold3.data import msa_server as _msa_server
       fold_input = _msa_server.fill_missing_msas(
           fold_input,

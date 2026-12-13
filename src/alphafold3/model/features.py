@@ -142,7 +142,7 @@ def equivalent_residue_aliases(
   for alias, parent in aliases:
     if parent not in residue_names.PROTEIN_TYPES:
       continue
-    mol = rdkit_utils.mol_from_ccd_cif(ccd[alias])
+    mol = rdkit_utils.mol_from_ccd_cif(ccd[alias], use_coordination_flags=False)
     names = tuple(sorted(atom.GetProp('atom_name') for atom in mol.GetAtoms()))
     indices = {name: index + 1 for index, name in enumerate(names)}
     for atom in mol.GetAtoms():

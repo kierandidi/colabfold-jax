@@ -1159,6 +1159,7 @@ class Input:
   residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
   model_residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
   _model_residue_ids: Mapping[tuple[str, int], int] = dataclasses.field(init=False, repr=False, compare=False, hash=False)
+  _residue_to_seq_idx: Mapping[tuple[str, int], int] = dataclasses.field(init=False, repr=False, compare=False, hash=False)
   coordinate_template_chains: tuple[str, ...] = ()
   # Search results supplement retained coordinate targets on these chains.
   template_search_chains: tuple[str, ...] = ()
@@ -1210,6 +1211,11 @@ class Input:
         for chain, numbers in (self.model_residue_numbering or {}).items()
         for authored, model in zip(self.residue_numbering[chain], numbers, strict=True)
     })
+    seq_idx: dict[tuple[str, int], int] = {}
+    for chain, numbers in (self.residue_numbering or {}).items():
+      for idx, authored in enumerate(numbers):
+        seq_idx.setdefault((chain, authored), idx)
+    object.__setattr__(self, '_residue_to_seq_idx', seq_idx)
     if self.bonded_atom_types is not None:
       object.__setattr__(self, 'bonded_atom_types', tuple(self.bonded_atom_types))
     if self.bonded_atom_orders is not None:
@@ -1696,6 +1702,11 @@ class Input:
         pair for pair, kind in zip(pairs, self.bonded_atom_types, strict=True)
         if kind != 'metalc')
 
+  def authored_residue_id(self, chain: str, position: int) -> int:
+    """Map a 1-based polymer sequence position to its authored residue ID."""
+    numbers = (self.residue_numbering or {}).get(chain)
+    return int(numbers[position - 1]) if numbers is not None else int(position)
+
   def model_residue_id(self, chain: str, residue: int) -> int:
     """Map an authored residue ID to its model position, retaining crop gaps."""
     return self._model_residue_ids.get((chain, residue), residue)
@@ -1756,8 +1767,12 @@ class Input:
     # carries gaps; in that case map through the numbering rather than assuming
     # res_id - 1 == position.
     def _res_position(chain_id: str, res_id: int) -> int:
-      numbering = None if self.residue_numbering is None else self.residue_numbering.get(chain_id)
-      return res_id - 1 if numbering is None else list(numbering).index(res_id)
+      if self.residue_numbering is None or chain_id not in self.residue_numbering:
+        return res_id - 1
+      pos = self._residue_to_seq_idx.get((chain_id, res_id))
+      if pos is None:
+        raise ValueError(f'{res_id} is not in residue_numbering for chain {chain_id}')
+      return pos
 
     # Remap bond chain IDs from chain IDs to chain indices and convert to
     # 0-based residue indexing.
@@ -1816,9 +1831,11 @@ class Input:
 
     def json_atom(atom: BondAtomId) -> BondAtomId:
       chain_id, res_id, atom_name = atom
-      numbering = (self.residue_numbering or {}).get(chain_id)
-      if numbering is not None:
-        res_id = numbering.index(res_id) + 1
+      if self.residue_numbering is not None and chain_id in self.residue_numbering:
+        pos = self._residue_to_seq_idx.get((chain_id, res_id))
+        if pos is None:
+          raise ValueError(f'{res_id} is not in residue_numbering for chain {chain_id}')
+        res_id = pos + 1
       return chain_id, res_id, atom_name
 
     bonded_atom_pairs = self.bonded_atom_pairs

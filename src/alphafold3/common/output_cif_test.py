@@ -84,3 +84,32 @@ def test_native_dense_labels_resolve_authored_bond_metadata():
   for key in source:
     if key.startswith('_atom_site.'):
       assert result[key] == source[key]
+
+
+def test_finalize_prediction_cif_dict_handles_ins_code_and_dot_seq():
+  from alphafold3.common.output_cif import finalize_prediction_cif_dict
+
+  source = _output(emitted=True, order='?', kind='covale')
+  # Duplicate numeric auth_seq_id on chain A distinguished by ins_code, plus nonpolymer '.' seq_id.
+  source['_atom_site.id'] = ['1', '2', '3']
+  source['_atom_site.label_asym_id'] = ['A', 'A', 'B']
+  source['_atom_site.label_seq_id'] = ['3', '4', '.']
+  source['_atom_site.auth_seq_id'] = ['3', '3', '.']
+  source['_atom_site.pdbx_PDB_ins_code'] = ['?', 'A', '?']
+  source['_atom_site.label_comp_id'] = ['ALA', 'ALA', 'MG']
+  source['_atom_site.label_atom_id'] = ['N', 'N', 'MG']
+  source['_atom_site.Cartn_x'] = ['1.25', '2.0', '2.5']
+  source['_struct_conn.ptnr1_label_asym_id'] = ['A']
+  source['_struct_conn.ptnr1_label_seq_id'] = ['4']
+  source['_struct_conn.ptnr1_auth_seq_id'] = ['3']
+  source['_struct_conn.pdbx_ptnr1_PDB_ins_code'] = ['A']
+  source['_struct_conn.ptnr1_label_atom_id'] = ['N']
+  source['_struct_conn.ptnr2_label_asym_id'] = ['B']
+  source['_struct_conn.ptnr2_label_seq_id'] = ['.']
+  source['_struct_conn.ptnr2_auth_seq_id'] = ['.']
+  source['_struct_conn.pdbx_ptnr2_PDB_ins_code'] = ['?']
+  source['_struct_conn.ptnr2_label_atom_id'] = ['MG']
+  inp = SimpleNamespace(bonded_atom_pairs=(), bonded_atom_types=None, bonded_atom_orders=None, user_ccd=None)
+  out = finalize_prediction_cif_dict(cif_dict.CifDict(source), inp)
+  assert out['_atom_site.id'] == ['1', '2', '3']
+  assert out['_struct_conn.id'] == ['link1']

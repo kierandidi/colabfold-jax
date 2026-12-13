@@ -605,15 +605,24 @@ class WholePdbPipeline:
     """Takes requests from in_queue, adds (key, serialized ex) to out_queue."""
     ccd_coordination.validate_model_input(fold_input, ccd)
     struct = fold_input.to_structure(ccd=ccd)
-    res_name_of = dict(zip(zip(struct.chain_id, struct.res_id), struct.res_name))
-    bond_leaving_atoms = structure_cleaning.declared_bond_leaving_atoms(
-        fold_input.covalent_bond_pairs, res_name_of, ccd
+    need_bond_leaving = bool(
+        fold_input.covalent_bond_pairs
+        and (self._config.ccd_leaving_atoms or fold_input.bonds_are_topology)
     )
+    if need_bond_leaving:
+      # Read before cleaning, which drops polymer-polymer bonds. Compute once.
+      res_name_of = dict(zip(
+          zip(struct.chain_id.tolist(), struct.res_id.tolist()),
+          struct.res_name.tolist(),
+      ))
+      bond_leaving_atoms = structure_cleaning.declared_bond_leaving_atoms(
+          fold_input.covalent_bond_pairs, res_name_of, ccd
+      )
+    else:
+      bond_leaving_atoms = {}
     ccd_leaving = None
     if self._config.ccd_leaving_atoms:
-      # read before cleaning, which drops the polymer-polymer bonds
-      res_name_of = dict(zip(zip(struct.chain_id.tolist(), struct.res_id.tolist()), struct.res_name.tolist()))
-      ccd_leaving = structure_cleaning.declared_bond_leaving_atoms(fold_input.covalent_bond_pairs, res_name_of, ccd)
+      ccd_leaving = bond_leaving_atoms
       if self._config.ccd_leaving_atoms == 'polymer':
         # boltz parses a ligand whole: its side of a declared bond keeps the CCD leaving atoms
         ligand = set(struct.chain_id[np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))].tolist())
@@ -632,7 +641,8 @@ class WholePdbPipeline:
           elements = entry.get('_chem_comp_atom.type_symbol', ())
           leaving = {n for n, f, e in zip(names, flags, elements) if f == 'Y' and e not in ('H', 'D')}
           if leaving:
-            ccd_leaving.setdefault((str(chain.id), int(position)), set()).update(leaving)
+            authored = fold_input.authored_residue_id(chain.id, int(position))
+            ccd_leaving.setdefault((str(chain.id), authored), set()).update(leaving)
     if INNER_TERMINAL_ATOMS:
       ccd_leaving = dict(ccd_leaving or {})
       polymer = ~np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))

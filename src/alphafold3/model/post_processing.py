@@ -27,7 +27,7 @@ import numpy as np
 import zstandard
 from alphafold3 import version
 from alphafold3.common import folding_input
-from alphafold3.common.output_cif import finalize_prediction_cif
+from alphafold3.common.output_cif import finalize_prediction_cif_dict
 from alphafold3.model import confidence_types, mmcif_metadata, model
 from etils import epath
 
@@ -74,9 +74,9 @@ def post_process_inference_result(
       has_confidence=has_confidence,
       keep_license=keep_license,
   )
-  cif = cif_with_metadata.to_string()
   if fold_input is not None:
-    cif = finalize_prediction_cif(cif, fold_input)
+    cif_with_metadata = finalize_prediction_cif_dict(cif_with_metadata, fold_input)
+  cif = cif_with_metadata.to_string()
   if keep_license:
     cif = mmcif_metadata.add_legal_comment(cif)
   cif = cif.encode('utf-8')

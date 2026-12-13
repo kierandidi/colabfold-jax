@@ -2145,10 +2145,15 @@ def _entity_keys(fold_input, rule):
 def _unknown_residues(fold_input):
   """(chain_id, res_id) of every unknown amino acid (X) in a protein chain."""
   from alphafold3.common import folding_input as fi
+  numbering = fold_input.residue_numbering or {}
   out = set()
   for chain in fold_input.chains:
     if isinstance(chain, fi.ProteinChain):
-      out.update((str(chain.id), i + 1) for i, c in enumerate(chain.sequence) if c == 'X')
+      nums = numbering.get(chain.id)
+      out.update(
+          (str(chain.id), int(nums[i]) if nums is not None else i + 1)
+          for i, c in enumerate(chain.sequence) if c == 'X'
+      )
   return frozenset(out)
 
 
@@ -2382,7 +2387,7 @@ def _check_input_conditioning(fold_input, spec):
       warnings.warn(f'{spec.name} ignores supplied protein MSAs on JSON inputs', UserWarning, stacklevel=3)
 
 
-def prepare_input(fold_input, spec):
+def prepare_input(fold_input, spec, *, ccd=None):
   """The input-side conventions, applied before featurisation: a copy of `fold_input` as the model's featuriser sees it.
 
   dedupe_unpaired_msa: the protenix featuriser deduplicates each protein chain's unpaired MSA, ignoring insertions,
@@ -2403,7 +2408,9 @@ def prepare_input(fold_input, spec):
   process-wide like ccd_unk, applied by the pipeline before tokenising.
   """
   ccd_coordination.validate_model_input(
-      fold_input, decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd))
+      fold_input,
+      ccd if ccd is not None else decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd),
+  )
   _check_input_conditioning(fold_input, spec)
   knobs = spec.featurise
   from alphafold3.model import features as af3_features

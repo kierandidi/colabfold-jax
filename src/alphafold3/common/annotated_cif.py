@@ -12,16 +12,22 @@ import logging
 import os
 from collections.abc import Mapping, Sequence
 from datetime import date
+from functools import cache
 from pathlib import Path
 
 import biotite.structure as struc
 import numpy as np
 from alphafold3.common import folding_input, input_controls
 from alphafold3.common.structure_io import AnnotatedStructure as AnnotatedStructure
-from alphafold3.common.structure_io import component_stereochemistry, read_annotated_structure
+from alphafold3.common.structure_io import (
+    atom_array_to_rdkit_with_dative,
+    component_stereochemistry,
+    read_annotated_structure,
+)
 from alphafold3.constants import (
     atom_types,
     chemical_components,
+    decoded_ccd,
     mmcif_names,
     residue_names,
 )
@@ -34,7 +40,6 @@ from atomworks.constants import METAL_ELEMENTS, STANDARD_AA, STANDARD_DNA, STAND
 from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file
 from atomworks.io._pipeline import _retype_metal_bonds_to_coordination
-from atomworks.io.tools.rdkit import atom_array_to_rdkit
 from atomworks.io.transforms.atom_array import add_pn_unit_id_annotation
 from atomworks.io.transforms.atomize import compute_standard_atomize_mask
 from atomworks.io.utils.annotator import ensure_annotations
@@ -154,37 +159,70 @@ def _rename_residues_for_af3(atom_array: AtomArray) -> AtomArray:
             use_md5=True,
         )
         if graph_hash not in code_by_graph:
-            code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
-            next_index += 1
-            while code in existing_codes:
-                code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
-                next_index += 1
+            code, next_index = _next_atomized_code(existing_codes, next_index)
             code_by_graph[graph_hash] = code
-            existing_codes.add(code)
         res_names[start:stop] = code_by_graph[graph_hash]
 
     renamed.set_annotation("res_name", res_names.astype(str))
-    for name in ("is_standard_aa", "is_standard_dna", "is_standard_rna"):
-        if name in renamed.get_annotation_categories():
-            renamed.del_annotation(name)
+    _strip_standard_polymer_flags(renamed)
     return renamed
 
 
-def _amide_leaving_atom(atoms: AtomArray, carbon: int, nitrogen: int) -> str | None:
+def _next_atomized_code(existing_codes: set[str], next_index: int) -> tuple[str, int]:
+    while True:
+        code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+        next_index += 1
+        if code not in existing_codes:
+            existing_codes.add(code)
+            return code, next_index
+
+
+def _strip_standard_polymer_flags(atoms: AtomArray) -> None:
+    for name in ("is_standard_aa", "is_standard_dna", "is_standard_rna"):
+        if name in atoms.get_annotation_categories():
+            atoms.del_annotation(name)
+
+
+def _is_adjacent_backbone(
+    atoms: AtomArray, positions: np.ndarray, i: int, j: int, order: int, pair: tuple[str, str]
+) -> bool:
+    if order != struc.BondType.SINGLE:
+        return False
+    left, right = (i, j) if positions[i] <= positions[j] else (j, i)
+    return (
+        atoms.chain_id[left] == atoms.chain_id[right]
+        and positions[right] == positions[left] + 1
+        and (atoms.atom_name[left], atoms.atom_name[right]) == pair
+    )
+
+
+@cache
+def _bundled_heavy_ccd(code: str) -> AtomArray:
+    """Cached heavy-atom reference for a bundled standard CCD code."""
+    template = atom_array_from_bundled_ccd_code(code)
+    return template[~np.isin(template.element, ("H", "D", "T"))]
+
+
+def _amide_leaving_atom(
+    atoms: AtomArray, carbon: int, nitrogen: int, positions: np.ndarray | None = None
+) -> str | None:
     """Identify a parent amide nitrogen replaced in the supplied covalent product."""
-    if atoms.res_name[carbon] not in STANDARD_AA or (atoms.element[carbon], atoms.element[nitrogen]) != ("C", "N"):
+    # Backbone carbonyl 'C' has oxygen leaving atom OXT, never a leaving nitrogen.
+    if (atoms.atom_name[carbon] == "C"
+            or atoms.res_name[carbon] not in STANDARD_AA
+            or (atoms.element[carbon], atoms.element[nitrogen]) != ("C", "N")):
         return None
     neighbors, orders = atoms.bonds.get_bonds(carbon)
     if orders.sum() != 4 or not ((atoms.element[neighbors] == "O") & (orders == 2)).any():
         return None
-    template = atom_array_from_bundled_ccd_code(str(atoms.res_name[carbon]))
-    template = template[~np.isin(template.element, ("H", "D", "T"))]
+    template = _bundled_heavy_ccd(str(atoms.res_name[carbon]))
     center = np.flatnonzero(template.atom_name == atoms.atom_name[carbon])
     if len(center) != 1:
         return None
     neighbors, orders = template.bonds.get_bonds(int(center[0]))
-    same_residue = (atoms.chain_id == atoms.chain_id[carbon]) & (atoms.res_id == atoms.res_id[carbon])
-    present = set(atoms.atom_name[same_residue])
+    if positions is None:
+        positions = get_all_residue_positions(atoms)
+    present = set(atoms.atom_name[positions == positions[carbon]])
     missing = [str(template.atom_name[i]) for i, order in zip(neighbors, orders, strict=True)
                if order == 1 and template.element[i] == "N" and len(template.bonds.get_bonds(int(i))[0]) == 1
                and template.atom_name[i] not in present]
@@ -204,26 +242,20 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
     is_polymer = atom_array.is_protein | atom_array.is_nucleic_acid
     standard_nucleic = {"A", "C", "G", "U", "DA", "DC", "DG", "DT"}
 
-    targets: set[tuple[str, int]] = set()
+    targets: set[int] = set()
     positions = get_all_residue_positions(atom_array)
     for i, j, bond_type in atom_array.bonds.as_array():
         if positions[i] == positions[j] or bond_type == struc.BondType.COORDINATION:
             continue
         if bond_type == 1 and (
-            _amide_leaving_atom(atom_array, int(i), int(j)) or _amide_leaving_atom(atom_array, int(j), int(i))
+            _amide_leaving_atom(atom_array, int(i), int(j), positions)
+            or _amide_leaving_atom(atom_array, int(j), int(i), positions)
         ):
-            targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
-                           for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
-        if ligand_bonds and bond_type == 1:
-            left, right = sorted((i, j), key=positions.__getitem__)
-            peptide = (
-                atom_array.chain_id[left] == atom_array.chain_id[right]
-                and positions[right] == positions[left] + 1
-                and (atom_array.atom_name[left], atom_array.atom_name[right]) == ("C", "N")
-            )
-            if not peptide:
-                targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
-                               for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
+            targets.update(int(positions[k]) for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
+        if ligand_bonds and bond_type == 1 and not _is_adjacent_backbone(
+            atom_array, positions, int(i), int(j), int(bond_type), ("C", "N")
+        ):
+            targets.update(int(positions[k]) for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
         if (ligand_bonds and bond_type != struc.BondType.COORDINATION
                 and not any(atom_array.element[k].upper() in METAL_ELEMENTS for k in (i, j))):
             # OF3 0.4.5/0.5.0 find_modified_residue_atom_ids also atomizes
@@ -231,18 +263,15 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
             # for example). Its native phosphodiester atom set includes O5'.
             names = {str(atom_array.atom_name[k]) for k in (i, j)}
             if not names <= {"N", "C"} and not names <= {"P", "O3'", "O5'"}:
-                targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
-                               for k in (i, j) if atom_array.is_nucleic_acid[k]
-                               and atom_array.res_name[k] in standard_nucleic)
+                targets.update(int(positions[k]) for k in (i, j)
+                               if atom_array.is_nucleic_acid[k] and atom_array.res_name[k] in standard_nucleic)
         if not ligand_bonds or is_polymer[i] == is_polymer[j]:
             continue
         polymer_idx = i if is_polymer[i] else j
         # Non-standard residues are already atomized by AF3, so leave their identity alone.
         if str(atom_array.res_name[polymer_idx]) not in STANDARD_AA:
             continue
-        targets.add(
-            (str(atom_array.chain_id[polymer_idx]), int(atom_array.res_id[polymer_idx]))
-        )
+        targets.add(int(positions[polymer_idx]))
 
     if not targets:
         return atom_array
@@ -251,18 +280,10 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
     # so two structurally different residues never share one custom CCD code.
     existing_codes = set(np.unique(renamed.res_name).astype(str).tolist())
     next_index = 1
-    for chain_id, res_id in sorted(targets):
-        code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
-        next_index += 1
-        while code in existing_codes:
-            code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
-            next_index += 1
-        existing_codes.add(code)
-        mask = (renamed.chain_id == chain_id) & (renamed.res_id == res_id)
-        renamed.res_name[mask] = code
-    for name in ("is_standard_aa", "is_standard_dna", "is_standard_rna"):
-        if name in renamed.get_annotation_categories():
-            renamed.del_annotation(name)
+    for pos in sorted(targets):
+        code, next_index = _next_atomized_code(existing_codes, next_index)
+        renamed.res_name[positions == pos] = code
+    _strip_standard_polymer_flags(renamed)
     return renamed
 
 
@@ -277,12 +298,10 @@ def _validate_openbind_nucleic_links(atoms: AtomArray) -> None:
         if (positions[i] == positions[j] or order == struc.BondType.COORDINATION
                 or not (atoms.is_nucleic_acid[i] and atoms.is_nucleic_acid[j])):
             continue
-        left, right = sorted((i, j), key=positions.__getitem__)
-        implicit = (order == struc.BondType.SINGLE
-                    and atoms.chain_id[left] == atoms.chain_id[right]
-                    and positions[right] == positions[left] + 1
-                    and (atoms.atom_name[left], atoms.atom_name[right]) == ("O3'", "P"))
-        if implicit or all(atoms.res_name[k] not in standard for k in (i, j)):
+        if (
+            _is_adjacent_backbone(atoms, positions, int(i), int(j), int(order), ("O3'", "P"))
+            or all(atoms.res_name[k] not in standard for k in (i, j))
+        ):
             continue
         # create_token_bonds filters to bonds with BOTH endpoints atomized.
         # Renaming an additional residue here would change native tokenization.
@@ -552,19 +571,7 @@ def _alias_reference_ccd(
             if ((int(left) in context or int(right) in context)
                     and left_name in indices and right_name in indices):
                 residue.bonds.add_bond(indices[left_name], indices[right_name], int(order))
-    mol = Chem.RWMol(atom_array_to_rdkit(
-        residue, hydrogen_policy="keep", sanitize=False,
-        attempt_fixing_corrupted_molecules=False, set_coord=True,
-    ))
-    # AtomWorks coordination edges are undirected; RDKit counts donor -> metal.
-    for left, right, order in residue.bonds.as_array():
-        if (
-            order == struc.BondType.COORDINATION
-            and residue.element[left].upper() in METAL_ELEMENTS
-            and residue.element[right].upper() not in METAL_ELEMENTS
-        ):
-            mol.RemoveBond(int(left), int(right))
-            mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
+    mol = atom_array_to_rdkit_with_dative(residue, hydrogen_policy="keep", set_coord=True)
     for atom in mol.GetAtoms():
         name = atom.GetProp("atom_name")
         matches = np.flatnonzero(template.atom_name == name)
@@ -633,13 +640,29 @@ def _alias_reference_ccd(
     }
     if authored:
         bonds = reference["chem_comp_bond"]
-        orders = bonds["value_order"].as_array(str)
-        for index, (left, right, aromatic) in enumerate(zip(
-            *(bonds[key].as_array(str) for key in ("atom_id_1", "atom_id_2", "pdbx_aromatic_flag")), strict=True,
-        )):
-            if aromatic == "Y" and (order := authored.get(tuple(sorted((left, right))))) is not None:
-                orders[index] = order
-        bonds["value_order"] = orders
+        left_names = bonds["atom_id_1"].as_array(str)
+        right_names = bonds["atom_id_2"].as_array(str)
+        aromatics = bonds["pdbx_aromatic_flag"].as_array(str)
+        orders = list(bonds["value_order"].as_array(str))
+        matched = [
+            (index, authored[edge])
+            for index, aromatic in enumerate(aromatics)
+            if aromatic == "Y" and (edge := tuple(sorted((left_names[index], right_names[index])))) in authored
+        ]
+        # Retain authored Kekulé orders whenever the rewritten CCD still parses
+        # cleanly through the production RDKit reader; roll back otherwise.
+        if matched:
+            candidate_orders = list(orders)
+            for index, value in matched:
+                candidate_orders[index] = value
+            previous_orders = bonds["value_order"]
+            bonds["value_order"] = candidate_orders
+            try:
+                rdkit_utils.mol_from_ccd_cif(
+                    cif_dict.from_string(CIFFile({str(residue.res_name[0]): reference}).serialize()),
+                )
+            except Exception:
+                bonds["value_order"] = previous_orders
     if context:
         flags = dict(zip(template.atom_name, template.is_leaving_atom, strict=True))
         reference["chem_comp_atom"]["pdbx_leaving_atom_flag"] = [
@@ -802,7 +825,7 @@ def _build_user_ccd_string(
             bond_order=True, cast_aromatic_bonds_to_same_type=True,
         )
 
-    bundled_ccd = chemical_components.Ccd()
+    bundled_ccd = decoded_ccd.get_ccd()
     for name, block in user_ccd_cif_blocks.items():
         if name in authored_letters:
             block["chem_comp"]["one_letter_code"] = [authored_letters[name]]
@@ -895,11 +918,10 @@ def _build_user_ccd_string(
     return CIFFile(user_ccd_cif_blocks).serialize()
 
 
-def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> None:
+def _validate_openbind_polymer_atoms(atoms: AtomArray, ccd: chemical_components.Ccd) -> None:
     """Reject requested atoms removed by the OpenFold3/OpenBind polymer policy."""
     ensure_annotations(atoms, "is_protein", "is_nucleic_acid")
     standard = {*residue_names.PROTEIN_TYPES_WITH_UNKNOWN, *residue_names.NUCLEIC_TYPES_WITH_2_UNKS}
-    ccd = chemical_components.Ccd(user_ccd=user_ccd)
     for residue in residue_iter(atoms[atoms.is_protein | atoms.is_nucleic_acid]):
         code = str(residue.res_name[0])
         leaving = {"OXT"} if residue.is_protein[0] else {"OP3", "O3P"}
@@ -1135,6 +1157,7 @@ def annotated_cif_to_input(
     model: str = "alphafold3",
     prepared_path: str | Path | None = None,
     max_template_date: date = date(2021, 9, 30),
+    pdb_mirror_path: str | Path | None = None,
 ) -> folding_input.Input:
     """Read one materialized assembly and its per-chain MSA paths.
 
@@ -1162,7 +1185,7 @@ def annotated_cif_to_input(
         return result
     if raw_block is not None and 'atom_site' not in raw_block:
         raise ValueError('A sequence-only CIF requires folding_input mode=json')
-    parsed = read_annotated_structure(path)
+    parsed = read_annotated_structure(path, raw=raw)
     atoms = parsed.atom_array
     authored_charges = None if parsed.authored_charges is None else {
         (str(chain), int(res_id), str(ins_code), str(atom)): charge
@@ -1197,11 +1220,11 @@ def annotated_cif_to_input(
     if not spec.msa_chain_types and "msa_paths_by_chain_id" in block:
         raise ValueError(f"{model} has no encoder for supplied MSAs")
     msas = {}
-    if "msa_paths_by_chain_id" in block:
-        for chain, column in block["msa_paths_by_chain_id"].items():
+    if "msa_paths_by_chain_id" in parsed.references:
+        for chain, ref_path in parsed.references["msa_paths_by_chain_id"].items():
             if chain not in atoms.chain_id:
                 raise ValueError(f"MSA refers to absent chain {chain}")
-            msas[chain] = folding_input._read_file(path=column.as_item(), json_path=path)
+            msas[chain] = ref_path.read_text(encoding="utf-8")
     # Template chemistry belongs to the supplied structure. Model-only aliases
     # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
     resolved = np.isfinite(atoms.coord).all(axis=1)
@@ -1226,8 +1249,9 @@ def annotated_cif_to_input(
     user_ccd = _build_user_ccd_string(
         atoms, parents, block.get("chem_comp"), authored_charges=authored_charges,
         source_ccd=block)
+    ccd_with_user = decoded_ccd.get_ccd(user_ccd=user_ccd)
     if of3_polymer_policy:
-        _validate_openbind_polymer_atoms(atoms, user_ccd)
+        _validate_openbind_polymer_atoms(atoms, ccd_with_user)
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
@@ -1283,7 +1307,7 @@ def annotated_cif_to_input(
             requested_bonds = declared_bonds
             del cif.block["struct_conn"]
     fold_input = folding_input.Input.from_mmcif(
-        cif.serialize(), ccd=chemical_components.Ccd(user_ccd=user_ccd),
+        cif.serialize(), ccd=ccd_with_user,
         strict_polymer_types=True, fix_mse_residues=False,
     )
     unknown_nucleic = [chain.id for chain in (*fold_input.rna_chains, *fold_input.dna_chains)
@@ -1308,21 +1332,27 @@ def annotated_cif_to_input(
         chain._unpaired_msa = msas.get(chain.id, "")
     for chain in fold_input.rna_chains:
         chain._unpaired_msa = msas.get(chain.id, "")
-    for chain_id, column in block.get("template_hits_by_chain_id", {}).items():
+    for chain_id, ref_path in parsed.references.get("template_hits_by_chain_id", {}).items():
         chain = next((c for c in fold_input.protein_chains if c.id == chain_id), None)
         if chain is None:
             raise ValueError(f"Template hits refer to absent protein chain {chain_id}")
-        a3m = folding_input._read_file(path=column.as_item(), json_path=path)
-        mirror = Path(os.environ["PDB_MIRROR_PATH"])
+        a3m = ref_path.read_text(encoding="utf-8")
+        mirror_value = pdb_mirror_path or os.environ.get("PDB_MIRROR_PATH")
+        if not mirror_value:
+            raise ValueError("Pass pdb_mirror_path or set PDB_MIRROR_PATH to resolve template_hits_by_chain_id")
+        mirror = Path(mirror_value)
         structures = {}
         for _, description in parsers.lazy_parse_fasta_string(a3m):
             code = description.split("_", 1)[0].lower()
+            if code in structures:
+                continue
             candidates = [d / f"{code}{suffix}" for d in (mirror / code[1:3], mirror)
                           for suffix in (".cif.zst", ".cif.gz", ".cif")]
             source = next((p for p in candidates if p.is_file()), None)
             if source is None:
                 raise FileNotFoundError(f"Template {code} not found in {mirror}")
-            structures[code] = read_any(source).serialize()
+            with open_compressed(source, "rt") as handle:
+                structures[code] = handle.read()
         hits = template_search.Templates.from_hmmsearch_a3m(
             query_sequence=chain.sequence, a3m=a3m, max_template_date=max_template_date,
             structure_store=structure_stores.StructureStore(structures),
@@ -1337,13 +1367,15 @@ def annotated_cif_to_input(
     missing_chains = set(atoms.chain_id) - {chain.id for chain in fold_input.chains}
     if missing_chains:
         raise ValueError(f"CIF conversion cannot represent chains with unsupported types: {sorted(map(str, missing_chains))}")
-    if requested_bonds is not None or coordination_bonds:
+    ligand_numbering = None
+    if requested_bonds is not None or coordination_bonds or bond_orders:
         # Native ligand residues use 1..N even when source author IDs differ.
         ligand_numbering = {
             chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
                 atoms.res_id[atoms.chain_id == chain.id]
             ))} for chain in fold_input.ligands
         }
+    if requested_bonds is not None or coordination_bonds:
         def native_pair(pair: tuple[folding_input.BondAtomId, folding_input.BondAtomId]) -> tuple[folding_input.BondAtomId, ...]:
             """Translate source ligand numbering into native sequence positions."""
             return tuple((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
@@ -1368,11 +1400,6 @@ def annotated_cif_to_input(
                 ]
         chain._sequence = "".join(sequence)
     if bond_orders:
-        ligand_numbering = {
-            chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
-                atoms.res_id[atoms.chain_id == chain.id]
-            ))} for chain in fold_input.ligands
-        }
         orders = {tuple(sorted((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
                                for chain, res_id, atom in pair)): value
                   for pair, value in bond_orders.items()}

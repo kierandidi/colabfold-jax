@@ -205,22 +205,22 @@ def mol_from_ccd_cif(
     MolFromMmcifError: If conversion from mmcif to rdkit Mol fails. More detailed
       error is available as this error's cause.
   """
-  if not use_coordination_flags:
-    mol_cif = {k: v for k, v in mol_cif.items() if k not in (
-        '_chem_comp_bond.pdbx_metal_coordination_flag',
-        '_chem_comp_bond.pdbx_metal_pi_flag')}
   # Explicit unsupported chemistry must not enter the legacy conformer fallback.
-  try:
-    declared_coordination = ccd_coordination.declared_bonds(mol_cif)
-  except ValueError as e:
-    raise ExplicitCcdChemistryError(str(e)) from e
+  if use_coordination_flags:
+    try:
+      declared_coordination = ccd_coordination.declared_bonds(mol_cif)
+    except ValueError as e:
+      raise ExplicitCcdChemistryError(str(e)) from e
+  else:
+    declared_coordination = {}
   # Read data fields.
   try:
     atom_names, atom_types, atom_charges, atom_leaving_flags = parse_atom_data(
         mol_cif, force_parse
     )
     bond_begins, bond_ends, bond_orders, bond_is_aromatics = parse_bond_data(
-        mol_cif, force_parse
+        mol_cif, force_parse, use_coordination_flags=use_coordination_flags,
+        declared_coordination=declared_coordination,
     )
     lig_name = mol_cif['_chem_comp.id'][0].rjust(3)
   except (KeyError, ValueError) as e:
@@ -488,7 +488,11 @@ def parse_atom_data(
 
 
 def parse_bond_data(
-    mol_cif: cif_dict.CifDict | Mapping[str, Sequence[str]], force_parse: bool
+    mol_cif: cif_dict.CifDict | Mapping[str, Sequence[str]],
+    force_parse: bool,
+    *,
+    use_coordination_flags: bool = True,
+    declared_coordination: Mapping[int, tuple[str, str]] | None = None,
 ) -> tuple[
     Sequence[str], Sequence[str], Sequence[rd_chem.BondType], Sequence[bool]
 ]:
@@ -499,7 +503,10 @@ def parse_bond_data(
   orders = mol_cif.get('_chem_comp_bond.value_order', [])
   bond_types = [_RDKIT_MMCIF_TO_BOND_TYPE[order] for order in orders]
 
-  declared = ccd_coordination.declared_bonds(mol_cif)
+  declared = (
+      declared_coordination if declared_coordination is not None
+      else (ccd_coordination.declared_bonds(mol_cif) if use_coordination_flags else {})
+  )
   if declared:
     begin_atoms, end_atoms = list(begin_atoms), list(end_atoms)
     for index, (donor, metal) in declared.items():
@@ -615,7 +622,8 @@ def assign_atom_names_from_graph(
 
 
 # Include molecular geometry, stereochemistry and atom order; CCD names can be reused.
-_PREFETCHED = {}
+_PREFETCHED_MAX = 512
+_PREFETCHED: collections.OrderedDict = collections.OrderedDict()
 
 
 def prefetch_conformers(jobs, max_workers: int) -> None:
@@ -627,7 +635,11 @@ def prefetch_conformers(jobs, max_workers: int) -> None:
     return (mol.ToBinary(), seed, max_iterations), _embed(mol, seed, max_iterations, name)
 
   with concurrent.futures.ThreadPoolExecutor(max_workers) as pool:
-    _PREFETCHED.update(pool.map(embed, jobs))
+    for key, conformer in pool.map(embed, jobs):
+      _PREFETCHED[key] = conformer
+      _PREFETCHED.move_to_end(key)
+      while len(_PREFETCHED) > _PREFETCHED_MAX:
+        _PREFETCHED.popitem(last=False)
 
 
 def clear_prefetched_conformers() -> None:
