@@ -209,7 +209,6 @@ def test_external_msa_alignment_contract(tmp_path, codes, a3m, error):
 
 
 def test_annotated_cif_reads_gzipped_msa(tmp_path):
-  import gzip
   atoms = residue('ALA')
   atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
   atoms.chain_id[:] = 'A'
@@ -921,9 +920,7 @@ def test_generated_ccd_and_coordinate_templates_ignore_writer_clock(tmp_path, mo
 ])
 def test_alias_charge_requires_source_provenance(tmp_path, case):
   from atomworks.enums import ChainType
-  from atomworks.io import CIFWriteConfig, atom_array_to_file
   from atomworks.io.utils.ccd import get_ccd_component_from_biotite
-  from biotite.structure.io.pdbx import CIFCategory
   from rdkit import Chem
   from alphafold3.data.tools import rdkit_utils
 
@@ -999,8 +996,6 @@ def test_alias_charge_requires_source_provenance(tmp_path, case):
     ('EDO', 'C2', struc.BondType.COORDINATION), ('ZN', 'ZN', struc.BondType.COORDINATION)])
 @pytest.mark.parametrize('reverse', [False, True])
 def test_annotated_coordination_does_not_atomize_protein(tmp_path, model, code, atom, kind, reverse):
-  from atomworks.io import CIFWriteConfig, atom_array_to_file
-  from biotite.structure.info import residue
   from alphafold3.model.pipeline.typed_bond_features_test import _features
 
   parts = []
@@ -1036,8 +1031,6 @@ def test_annotated_coordination_does_not_atomize_protein(tmp_path, model, code, 
 @pytest.mark.parametrize('numbers,reverse', [((1, 2), False), ((5, 19), True)])
 @pytest.mark.parametrize('link', ['backbone', 'base', 'five_prime'])
 def test_of3_nucleic_links_follow_native_atomization(tmp_path, model, code, numbers, reverse, link):
-  from atomworks.io import CIFWriteConfig, atom_array_to_file
-  from biotite.structure.info import residue
   from alphafold3.model.pipeline.typed_bond_features_test import _features
 
   parts = []
@@ -1077,8 +1070,6 @@ def test_of3_nucleic_links_follow_native_atomization(tmp_path, model, code, numb
 
 @pytest.mark.parametrize('order', [struc.BondType.SINGLE, struc.BondType.DOUBLE, struc.BondType.COORDINATION])
 def test_nucleic_atomization_uses_covalent_links_only(order):
-  from biotite.structure.info import residue
-
   parts = []
   for number in (1, 2):
     atoms = residue('DT')
@@ -1095,8 +1086,6 @@ def test_nucleic_atomization_uses_covalent_links_only(order):
 
 @pytest.mark.parametrize('custom', [0, 1, 2])
 def test_noncanonical_backbone_link_needs_both_atomized_endpoints(custom):
-  from biotite.structure.info import residue
-
   parts = []
   for number in (1, 2):
     atoms = residue('G')
@@ -1121,9 +1110,6 @@ def test_noncanonical_backbone_link_needs_both_atomized_endpoints(custom):
 @pytest.mark.parametrize('code', ['N', 'DN'])
 @pytest.mark.parametrize('other_chain', [False, True])
 def test_entirely_unknown_nucleic_chain_is_refused(tmp_path, model, code, other_chain):
-  from atomworks.io import CIFWriteConfig, atom_array_to_file
-  from biotite.structure.info import residue
-
   atoms = struc.AtomArray(2)
   atoms.res_name[:] = code
   atoms.atom_name[:] = 'P'
@@ -1145,9 +1131,6 @@ def test_entirely_unknown_nucleic_chain_is_refused(tmp_path, model, code, other_
 
 @pytest.mark.parametrize('codes', [('N', 'A'), ('DN', 'DA'), ('PSU',)])
 def test_identified_or_modified_nucleic_chain_is_retained(tmp_path, codes):
-  from atomworks.io import CIFWriteConfig, atom_array_to_file
-  from biotite.structure.info import residue
-
   parts = []
   for number, code in enumerate(codes, 1):
     if code in ('N', 'DN'):
@@ -1171,8 +1154,6 @@ def test_identified_or_modified_nucleic_chain_is_retained(tmp_path, codes):
 
 
 def test_amide_leaving_atom_skips_backbone_carbon():
-  from biotite.structure.info import residue
-
   asn = residue('ASN')
   asn = asn[(asn.element != 'H') & ~np.isin(asn.atom_name, ('OXT', 'ND2'))]
   asn.chain_id[:] = 'A'
@@ -1194,8 +1175,6 @@ def test_amide_leaving_atom_skips_backbone_carbon():
 
 
 def test_aromatic_kekule_guard_rolls_back_partial_or_invalid_orders(monkeypatch):
-  from biotite.structure.info import residue
-
   phe = residue('PHE')
   phe = phe[phe.element != 'H']
   phe.res_name[:] = 'ZPH'
