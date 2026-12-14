@@ -1224,7 +1224,7 @@ def annotated_cif_to_input(
         for chain, ref_path in parsed.references["msa_paths_by_chain_id"].items():
             if chain not in atoms.chain_id:
                 raise ValueError(f"MSA refers to absent chain {chain}")
-            msas[chain] = ref_path.read_text(encoding="utf-8")
+            msas[chain] = folding_input._read_file(path=ref_path, json_path=path)
     # Template chemistry belongs to the supplied structure. Model-only aliases
     # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
     resolved = np.isfinite(atoms.coord).all(axis=1)
@@ -1336,7 +1336,7 @@ def annotated_cif_to_input(
         chain = next((c for c in fold_input.protein_chains if c.id == chain_id), None)
         if chain is None:
             raise ValueError(f"Template hits refer to absent protein chain {chain_id}")
-        a3m = ref_path.read_text(encoding="utf-8")
+        a3m = folding_input._read_file(path=ref_path, json_path=path)
         mirror_value = pdb_mirror_path or os.environ.get("PDB_MIRROR_PATH")
         if not mirror_value:
             raise ValueError("Pass pdb_mirror_path or set PDB_MIRROR_PATH to resolve template_hits_by_chain_id")

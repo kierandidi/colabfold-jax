@@ -208,6 +208,23 @@ def test_external_msa_alignment_contract(tmp_path, codes, a3m, error):
     assert result.residue_numbering['A'] == (3, 6, 9)
 
 
+def test_annotated_cif_reads_gzipped_msa(tmp_path):
+  import gzip
+  atoms = residue('ALA')
+  atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+  atoms.chain_id[:] = 'A'
+  atoms.res_id[:] = 1
+  a3m = '>query\nA\n>hit\nA\n'
+  (tmp_path / 'chain.a3m.gz').write_bytes(gzip.compress(a3m.encode('utf-8')))
+  path = tmp_path / 'input.cif'
+  atom_array_to_file(atoms, path, config=CIFWriteConfig(
+      include_entity_categories=True,
+      extra_categories={'msa_paths_by_chain_id': {'A': 'chain.a3m.gz'}},
+  ))
+  result = annotated_cif_to_input(path, model='alphafold3', rng_seeds=(1,))
+  assert result.protein_chains[0].unpaired_msa == a3m
+
+
 @pytest.mark.parametrize('order', [struc.BondType.SINGLE, struc.BondType.DOUBLE, struc.BondType.COORDINATION])
 @pytest.mark.parametrize('kind', ['protein', 'dna', 'rna'])
 def test_model_positions_preserve_unlinked_gaps(order, kind):
