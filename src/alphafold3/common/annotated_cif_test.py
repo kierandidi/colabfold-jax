@@ -57,15 +57,16 @@ def test_authored_stereo_survives_full_adapter_and_prepared_cif(tmp_path, code, 
     result = annotated_cif_to_input(path, rng_seeds=(1,), prepared_path=prepared)
     outputs = (CIFFile.deserialize(result.user_ccd)['ZSTQ'], CIFFile.read(prepared).block)
     assert 'pdbx_audit_revision_history' not in outputs[0]
+
+    def rows(table):
+      # Ignore ordering, but keep duplicate rows and compare every named column.
+      keys = sorted(table)
+      return keys, sorted(zip(*(table[key].as_array(str) for key in keys), strict=True))
+
     for category in ('chem_comp_atom', 'chem_comp_bond'):
-      def rows(block):
-        table = block[category]
-        fields = ('atom_id',) if category == 'chem_comp_atom' else ('atom_id_1', 'atom_id_2')
-        return {tuple(sorted(table[field].as_array(str)[i] for field in fields)):
-                {key: str(column.as_array(str)[i]) for key, column in table.items()}
-                for i in range(table.row_count)}
+      expected = rows(cif.block[category])
       for output in outputs:
-        assert rows(output) == rows(cif.block)
+        assert rows(output[category]) == expected
         assert ('pdbx_stereo_config' in output[category]) == (case != 'absent')
   assert path.read_bytes() == original
 
