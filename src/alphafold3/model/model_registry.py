@@ -710,7 +710,7 @@ _FEATURISE = {
                atomized_backbone_bonds=not os.environ.get('AF3_NO_ESM_BACKBONE_BONDS') and 'esm',
                # ...and adds every declared bond, two polymer residues' too (disulfides, head-to-tail): esm 3.4.3
                # prepare_input.py compute_token_bonds, input.covalent_bonds
-               declared_polymer_bonds=True,
+               declared_polymer_bonds='esm',
                # esm prepare_input atomises a modified residue or nucleotide from its CCD minus the CCD leaving atoms
                # unless it ends the chain (FGA: OE2 off, OXT kept), and drops nothing from an unbonded glycan (O1 kept)
                ccd_leaving_atoms=not os.environ.get('AF3_NO_ESM_LEAVING'),

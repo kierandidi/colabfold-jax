@@ -3621,31 +3621,38 @@ def _filter_continuous_polymer_bonds(batch, fold_input):
     batch[f'{prefix}:gather_mask'] = mask
 
 
-def _restraint_bond_pairs(fold_input):
+def _restraint_bond_pairs(fold_input, *, implicit_nucleic=False):
   """Project annotated topology to added restraints without changing the graph."""
   pairs = getattr(fold_input, 'bonded_atom_pairs', None) or ()
   kinds = getattr(fold_input, 'bonded_atom_types', None) or ('covale',) * len(pairs)
   if not pairs or not fold_input.bonds_are_topology:
     return tuple(pair for pair, kind in zip(pairs, kinds, strict=True) if kind == 'covale')
-  positions, standard = {}, set()
-  for chain in fold_input.protein_chains:
+  positions, standard = {}, {}
+  chains = tuple(fold_input.protein_chains)
+  if implicit_nucleic:
+    chains += (*fold_input.rna_chains, *fold_input.dna_chains)
+  for chain in chains:
+    protein = isinstance(chain, input_lib.ProteinChain)
+    letters = (residue_names.PROTEIN_TYPES_ONE_LETTER if protein else
+               'ACGU' if isinstance(chain, input_lib.RnaChain) else 'ACGT')
     numbers = (fold_input.residue_numbering or {}).get(chain.id, range(1, len(chain.sequence) + 1))
-    modified = {position for _, position in chain.ptms}
+    modified = {position for _, position in (chain.ptms if protein else chain.modifications)}
     for position, (number, letter) in enumerate(zip(numbers, chain.sequence, strict=True), 1):
       key = (chain.id, int(number))
       positions[key] = position
-      if position not in modified and letter in residue_names.PROTEIN_TYPES_ONE_LETTER:
-        standard.add(key)
+      if position not in modified and letter in letters:
+        standard[key] = ('C', 'N') if protein else ("O3'", 'P')
   orders = fold_input.bonded_atom_orders or ('?',) * len(pairs)
   retained = []
   for (a, b), order, kind in zip(pairs, orders, kinds, strict=True):
     if kind != 'covale':
       continue
     ka, kb = tuple(a[:2]), tuple(b[:2])
-    if ka in standard and kb in standard and input_lib.is_implicit_peptide_bond(
-        (a[0], positions[ka], a[2]), (b[0], positions[kb], b[2]),
-        single=order == 'sing' and kind == 'covale', standard=True):
-      continue
+    if ka in standard and kb in standard and a[0] == b[0] and order == 'sing':
+      left, right = sorted((a, b), key=lambda atom: positions[tuple(atom[:2])])
+      if (standard[ka] == standard[kb] == (left[2], right[2])
+          and positions[tuple(right[:2])] == positions[tuple(left[:2])] + 1):
+        continue
     retained.append((a, b))
   return tuple(retained)
 
@@ -3669,8 +3676,10 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   rule = 'all' if rule is True else rule
   if rule == 'discontinuous' and fold_input is not None:
     _filter_continuous_polymer_bonds(batch, fold_input)
-  if rule == 'all':
-    pairs_in = _restraint_bond_pairs(fold_input)
+  if rule in ('all', 'esm'):
+    # ESM's sequence builder leaves ordinary RNA/DNA connectivity implicit.
+    # Serializing a structure's topology must not add those bonds as restraints.
+    pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=rule == 'esm')
   elif rule == 'discontinuous':
     # Protenix/Mol1/OpenDDE explicitly exclude struct_conn metalc in their parsers.
     pairs_in = getattr(fold_input, 'covalent_bond_pairs',

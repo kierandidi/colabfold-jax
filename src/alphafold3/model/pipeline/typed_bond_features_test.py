@@ -1,4 +1,6 @@
 """Typed declared chemistry reaches model-consumed bond features without coercion."""
+import dataclasses
+
 import numpy as np
 import pytest
 from alphafold3.common import folding_input as fi
@@ -230,4 +232,34 @@ def test_mse_tokens_and_backbone_follow_authored_numbering(model, topology, ids)
     for left, right in pairs:
       a, b = tokens[left], tokens[right]
       assert bool(matrix[a, b] or matrix[b, a]) == (model != 'openfold3')
+  assert inp.to_json() == original
+
+
+@pytest.mark.parametrize('model', ['esmfold2', 'esmfold2_fast'])
+@pytest.mark.parametrize('dna', [False, True])
+@pytest.mark.parametrize('ids', [(1, 2, 3), (4, 8, 12)])
+@pytest.mark.parametrize('topology', [False, True])
+@pytest.mark.parametrize('modified', [False, True])
+def test_esm_nucleic_backbone_projection(model, dna, ids, topology, modified):
+  mods = (('5HC' if dna else 'PSU', 2),) if modified else ()
+  chain = (fi.DnaChain(id='A', sequence='TCT', modifications=mods) if dna else
+           fi.RnaChain(id='A', sequence='UUU', modifications=mods, unpaired_msa=''))
+  pairs = ((('A', ids[1], 'P'), ('A', ids[0], "O3'")),
+           (('A', ids[1], "O3'"), ('A', ids[2], 'P')),
+           (('A', ids[0], 'C5'), ('A', ids[2], 'C5')))
+  inp = fi.Input(name='nucleic_topology', rng_seeds=(7,), chains=(chain,),
+      bonded_atom_pairs=pairs, bonded_atom_orders=('sing',) * 3,
+      bonds_are_topology=topology, residue_numbering={'A': ids},
+      model_residue_numbering={'A': (1, 2, 3)})
+  original = inp.to_json()
+  _, _, tokens, matrix = _features(inp, model)
+  for index, (left, right) in enumerate(pairs):
+    a, b = tokens[left], tokens[right]
+    assert bool(matrix[a, b]) == (index == 2 or not topology or modified)
+    assert matrix[a, b] == matrix[b, a]
+  # Native sequence input plus the real crosslink has the same model features.
+  if topology and not modified:
+    control = dataclasses.replace(inp, bonded_atom_pairs=pairs[2:],
+        bonded_atom_orders=('sing',), bonds_are_topology=False)
+    np.testing.assert_array_equal(matrix, _features(control, model)[3])
   assert inp.to_json() == original
