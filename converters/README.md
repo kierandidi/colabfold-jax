@@ -54,6 +54,11 @@ which also records why each one was chosen.
 | `esmfold2_1_fast` | `esmfold2.py` | ESMFold2.1-Fast | `esmfold2_fast`'s, with the head from `biohub/ESMFold2.1-Fast`; as above |
 | `esmfold2_lm600m` | `esmfold2.py` | ESMFold2 on ESM-C 600M | HF repo `Synthyra/ESMFold2-600`; as above |
 | `esmfold2_lm300m` | `esmfold2.py` | ESMFold2 on ESM-C 300M | HF repo `Synthyra/ESMFold2-300`; as above |
+
+AlphaFold 2 is not a `--model`: its ten checkpoints (`model_1..5_ptm`, `model_1..5_multimer_v3`) are already haiku
+trees, so `python -m converters.alphafold2 --params <dir of DeepMind's params_model_*.npz> --out <dir>` writes each
+`.npz` as records verbatim, float32 plus fp16 and int8 (published as af3-any-model's `alphafold2/`, read by the native
+ports; this library loads AF2 through `alphafold3/af2/`).
 | `esmc` | `esm_lm.py` | ESM-C 6B, the tower ESMFold2 reads | HF repo `biohub/ESMC-6B`; as above |
 | `esm2` | `esm_lm.py` | ESM2 3B, the tower chai-1 reads | not downloaded alone: it ships with chai-1's assets as `traced_sdpa_esm2_t36_3B_UR50D_fp16.pt`; pass it as `--checkpoint` |
 
