@@ -55,12 +55,18 @@ which also records why each one was chosen.
 | `esmfold2_lm600m` | `esmfold2.py` | ESMFold2 on ESM-C 600M | HF repo `Synthyra/ESMFold2-600`; as above |
 | `esmfold2_lm300m` | `esmfold2.py` | ESMFold2 on ESM-C 300M | HF repo `Synthyra/ESMFold2-300`; as above |
 
+| `esmc` | `esm_lm.py` | ESM-C 6B, the tower ESMFold2 reads | HF repo `biohub/ESMC-6B`; as above |
+| `esm2` | `esm_lm.py` | ESM2 3B, the tower chai-1 reads | not downloaded alone: it ships with chai-1's assets as `traced_sdpa_esm2_t36_3B_UR50D_fp16.pt`; pass it as `--checkpoint` |
+
 AlphaFold 2 is not a `--model`: its ten checkpoints (`model_1..5_ptm`, `model_1..5_multimer_v3`) are already haiku
 trees, so `python -m converters.alphafold2 --params <dir of DeepMind's params_model_*.npz> --out <dir>` writes each
 `.npz` as records verbatim, float32 plus fp16 and int8 (published as af3-any-model's `alphafold2/`, read by the native
 ports; this library loads AF2 through `alphafold3/af2/`).
-| `esmc` | `esm_lm.py` | ESM-C 6B, the tower ESMFold2 reads | HF repo `biohub/ESMC-6B`; as above |
-| `esm2` | `esm_lm.py` | ESM2 3B, the tower chai-1 reads | not downloaded alone: it ships with chai-1's assets as `traced_sdpa_esm2_t36_3B_UR50D_fp16.pt`; pass it as `--checkpoint` |
+
+RFD4-Proteina is not a `--model` either, nor run by this library: `python -m converters.rfd4p --checkpoint <dir with
+NVIDIA's model.safetensors and config.json> --out <dir>` writes its state dict as records (`a.b.weight` as scope
+`a.b`, name `weight`), float32 plus fp16 and int8, with the checkpoint's `config.json` beside them (published as
+af3-any-model's `rfd4p/`, read by colabfold-cuda's `cf-rfd4p`).
 
 **The ESM rows download whole Hugging Face snapshots.** `sources.py` records
 the ESMFold2 and ESM-C sources as repos (`repo=`), which `convert.fetch_checkpoint`
