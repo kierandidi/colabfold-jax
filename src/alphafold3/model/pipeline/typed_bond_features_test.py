@@ -62,12 +62,36 @@ def test_coordination_is_not_a_covalent_feature(model, modified, metadata, topol
       bonded_atom_types=None if metadata == 'default' else types,
       bonded_atom_orders=orders, bonds_are_topology=topology)
   original = inp.to_json()
-  _, _, tokens, matrix = _features(inp, model)
+  batch, _, tokens, matrix = _features(inp, model)
   a, b = (tokens[atom] for atom in target)
   assert bool(matrix[a, b] or matrix[b, a]) == (metadata != 'metalc')
   a, b = (tokens[atom] for atom in control)
   assert matrix[a, b] or matrix[b, a]
+  if topology:
+    output = batch['empty_output_struc'].item()
+    links = {frozenset((a['chain_id'], int(a['res_id']), a['atom_name']) for a in (left, right)): info['type']
+             for left, right, info in output.iter_bonds()}
+    assert links[frozenset(target)] == ('covale' if metadata == 'default' else metadata)
   assert inp.to_json() == original
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'helixfold3', 'intellifold2'])
+@pytest.mark.parametrize('polymer', [False, True])
+def test_annotated_output_preserves_coordination(model, polymer):
+  chain = (fi.ProteinChain(id='L', sequence='CA', ptms=(),
+                          unpaired_msa='', paired_msa='', templates=()) if polymer
+           else fi.Ligand(id='L', ccd_ids=('EDO',)))
+  pair = (('L', 1, 'SG' if polymer else 'O1'), ('Z', 1, 'ZN'))
+  inp = fi.Input(name='output_coordination', rng_seeds=(7,),
+      chains=(chain, fi.Ligand(id='Z', ccd_ids=('ZN',))),
+      bonded_atom_pairs=(pair,), bonded_atom_types=('metalc',), bonds_are_topology=True)
+  batch, _, tokens, matrix = _features(inp, model)
+  left, right = (tokens[e] for e in pair)
+  assert not matrix[left, right] and not matrix[right, left]
+  output = batch['empty_output_struc'].item()
+  links = list(output.iter_bonds())
+  assert len(links) == 1 and links[0].bond_info['type'] == 'metalc'
+  assert tuple((a['chain_id'], int(a['res_id']), a['atom_name']) for a in links[0][:2]) == pair
 
 
 @pytest.mark.parametrize('model', ['openfold3', 'openbind0', 'rosettafold3'])

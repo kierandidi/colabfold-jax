@@ -307,7 +307,7 @@ def create_empty_output_struc_and_layout(
     drop_ligand_leaving_atoms: bool = False,
     fix_standalone_glycans: bool = False,
     ccd_leaving: dict[tuple[str, int], set[str]] | None = None,
-    polymer_bond_source: structure.Structure | None = None,
+    output_bond_source: structure.Structure | None = None,
     bond_leaving_atoms: dict[tuple[str, int], set[str]] | None = None,
     keep_modified_nucleotide_op3: bool = False,
 ) -> tuple[structure.Structure, atom_layout.AtomLayout]:
@@ -324,7 +324,7 @@ def create_empty_output_struc_and_layout(
     fix_standalone_glycans: If True, standalone glycans are preserved when
       drop_ligand_leaving_atoms is True.
     ccd_leaving: see atom_layout.make_flat_atom_layout.
-    polymer_bond_source: Input structure carrying declared polymer links.
+    output_bond_source: Input structure carrying declared polymer and coordination links.
     bond_leaving_atoms: Covalent leaving groups, excluding coordination.
 
   Returns:
@@ -371,16 +371,16 @@ def create_empty_output_struc_and_layout(
       keep_modified_nucleotide_op3=keep_modified_nucleotide_op3,
   )
 
-  if ccd_leaving is None and polymer_bond_source is not None:
+  if ccd_leaving is None and output_bond_source is not None:
     if bond_leaving_atoms is None:
       pairs = [
           ((a['chain_id'], int(a['res_id']), a['atom_name']),
            (b['chain_id'], int(b['res_id']), b['atom_name']))
-          for a, b, _ in polymer_bond_source.iter_bonds()
+          for a, b, _ in output_bond_source.iter_bonds()
       ]
       names = dict(zip(
-          zip(polymer_bond_source.chain_id, polymer_bond_source.res_id),
-          polymer_bond_source.res_name,
+          zip(output_bond_source.chain_id, output_bond_source.res_id),
+          output_bond_source.res_name,
       ))
       leaving = declared_bond_leaving_atoms(pairs, names, ccd)
     else:
@@ -408,7 +408,7 @@ def create_empty_output_struc_and_layout(
         bonded_atom_pairs, bond_type=mmcif_names.COVALENT_BOND
     )
 
-  if polymer_bond_source is not None:
+  if output_bond_source is not None:
     # Output chemistry is independent of token-bond policy and input distances.
     # Match actual output atoms; source atom keys can change during rebuilding.
     output_keys = dict(zip(
@@ -418,21 +418,23 @@ def create_empty_output_struc_and_layout(
     ))
     key_map = {
         key: output_keys[atom_id]
-        for atom_id, key, chain_type in zip(
-            polymer_bond_source.atom_ids,
-            polymer_bond_source.atoms_table.key,
-            polymer_bond_source.chain_type,
-            strict=True,
+        for atom_id, key in zip(
+            output_bond_source.atom_ids, output_bond_source.atoms_table.key, strict=True
         )
-        if chain_type in mmcif_names.POLYMER_CHAIN_TYPES
-        and atom_id in output_keys
+        if atom_id in output_keys
     }
-    bonds = polymer_bond_source.bonds.restrict_to_atoms(
+    bonds = output_bond_source.bonds.restrict_to_atoms(
         np.asarray(list(key_map), dtype=np.int64)
     )
-    bonds = bonds[np.isin(
-        bonds.type, [mmcif_names.COVALENT_BOND, mmcif_names.DISULFIDE_BRIDGE]
-    )]
+    polymer_keys = output_bond_source.atoms_table.key[
+        np.isin(output_bond_source.chain_type, list(mmcif_names.POLYMER_CHAIN_TYPES))
+    ]
+    bonds = bonds[
+        (bonds.type == mmcif_names.METAL_COORDINATION)
+        | (np.isin(bonds.type, [mmcif_names.COVALENT_BOND, mmcif_names.DISULFIDE_BRIDGE])
+           & np.isin(bonds.from_atom_key, polymer_keys)
+           & np.isin(bonds.dest_atom_key, polymer_keys))
+    ]
     if bonds.size:
       bonds = bonds.copy_and_remap(from_atom_key=key_map, dest_atom_key=key_map)
       existing = empty_output_struc.bonds

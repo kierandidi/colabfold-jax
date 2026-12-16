@@ -368,7 +368,7 @@ class WholePdbPipeline:
             drop_ligand_leaving_atoms=self._config.drop_ligand_leaving_atoms,
             fix_standalone_glycans=self._config.fix_standalone_glycans,
             ccd_leaving=ccd_leaving,
-            polymer_bond_source=struct if bonds_are_topology else None,
+            output_bond_source=struct if bonds_are_topology else None,
             bond_leaving_atoms=bond_leaving_atoms,
             keep_modified_nucleotide_op3=(
                 self._config.keep_modified_nucleotide_op3),
