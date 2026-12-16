@@ -230,12 +230,12 @@
     ],
     "pair_transition_shard_spec": [
       [
-        2048,
+        1024,
         null
       ],
       [
         null,
-        1024
+        128
       ]
     ]
   },
