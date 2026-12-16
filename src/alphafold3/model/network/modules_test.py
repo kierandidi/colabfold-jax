@@ -24,6 +24,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from alphafold3.model import model_config
+from alphafold3.model.components import mapping
 from alphafold3.model.network import diffusion_transformer
 from alphafold3.model.network import modules
 import haiku as hk
@@ -164,6 +165,33 @@ class BlockedTriangleMultiplicationTest(parameterized.TestCase):
     blocked_params, blocked = self._run(equation, blocked=True)
     self.assertEqual(stock_params, blocked_params)
     np.testing.assert_allclose(blocked, stock, rtol=1e-5, atol=1e-5)
+
+
+class PairTransitionChunkTest(parameterized.TestCase):
+
+  @parameterized.product(channels=(128, 384, 448), expansion=(2, 4))
+  def test_large_model_chunks_match_full_transition(self, channels, expansion):
+    gc = model_config.GlobalConfig(final_init='linear')
+    shard = modules.get_shard_size(2048, gc.pair_transition_shard_spec)
+    shapes = []
+
+    def forward(x, chunk):
+      block = modules.TransitionBlock(modules.TransitionBlock.Config(
+          use_glu_kernel=False, num_intermediate_factor=expansion), gc, name='transition')
+      def apply(slab):
+        shapes.append(slab.shape)
+        return block(slab)
+      return mapping.sharded_apply(apply, chunk)(x)
+
+    run = hk.transform(forward)
+    x = jax.random.normal(jax.random.PRNGKey(0), (131, 7, channels))
+    params = run.init(jax.random.PRNGKey(1), x, None)
+    with jax.default_matmul_precision('highest'):
+      expected = run.apply(params, None, x, None)
+      shapes.clear()
+      actual = run.apply(params, None, x, shard)
+    self.assertLessEqual(max(shape[0] for shape in shapes), 128)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
 
 class GluKernelSelectionTest(parameterized.TestCase):

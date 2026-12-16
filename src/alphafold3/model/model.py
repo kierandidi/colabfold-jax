@@ -1001,7 +1001,6 @@ class Model(hk.Module):
         single_attention=diffusion_transformer.SelfAttentionConfig(num_head=8),
         pair_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=2),
         single_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=4))
-    ref_cfg.shard_transition_blocks = False
     seq_mask = struct_mask.astype(jnp.float32)
     pair_mask = seq_mask[:, None] * seq_mask[None, :]
 
