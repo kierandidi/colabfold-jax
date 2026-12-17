@@ -605,8 +605,14 @@ class WholePdbPipeline:
     """Takes requests from in_queue, adds (key, serialized ex) to out_queue."""
     ccd_coordination.validate_model_input(fold_input, ccd)
     struct = fold_input.to_structure(ccd=ccd)
+    leaving_bonds = fold_input.covalent_bond_pairs
+    if fold_input.bonds_are_topology and INNER_TERMINAL_ATOMS == 'keep_all':
+      from alphafold3.model.pipeline.model_features import _restraint_bond_pairs
+      # HelixFold predicts internal OXT/OP3 atoms. Ordinary backbone topology
+      # must not remove them from its features; retain explicit crosslinks.
+      leaving_bonds = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
     need_bond_leaving = bool(
-        fold_input.covalent_bond_pairs
+        leaving_bonds
         and (self._config.ccd_leaving_atoms or fold_input.bonds_are_topology)
     )
     if need_bond_leaving:
@@ -616,7 +622,7 @@ class WholePdbPipeline:
           struct.res_name.tolist(),
       ))
       bond_leaving_atoms = structure_cleaning.declared_bond_leaving_atoms(
-          fold_input.covalent_bond_pairs, res_name_of, ccd
+          leaving_bonds, res_name_of, ccd
       )
     else:
       bond_leaving_atoms = {}

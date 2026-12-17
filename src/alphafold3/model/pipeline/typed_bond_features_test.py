@@ -287,3 +287,21 @@ def test_esm_nucleic_backbone_projection(model, dna, ids, topology, modified):
         bonded_atom_orders=('sing',), bonds_are_topology=False)
     np.testing.assert_array_equal(matrix, _features(control, model)[3])
   assert inp.to_json() == original
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'intellifold2', 'helixfold3'])
+@pytest.mark.parametrize('kind', ['protein', 'rna', 'dna'])
+def test_annotated_backbone_keeps_plain_sequence_atom_features(model, kind):
+  chain = (fi.ProteinChain(id='A', sequence='GIVT', ptms=(), unpaired_msa='', paired_msa='', templates=())
+           if kind == 'protein' else fi.RnaChain(id='A', sequence='ACGU', modifications=(), unpaired_msa='')
+           if kind == 'rna' else fi.DnaChain(id='A', sequence='ACGT', modifications=()))
+  names = ('C', 'N') if kind == 'protein' else ("O3'", 'P')
+  plain = fi.Input(name='backbone', chains=(chain,), rng_seeds=(7,))
+  annotated = dataclasses.replace(plain, bonds_are_topology=True,
+      bonded_atom_pairs=tuple((('A', i, names[0]), ('A', i+1, names[1])) for i in range(1,4)),
+      bonded_atom_orders=('sing',)*3)
+  before, *_ = _features(plain, model)
+  after, *_ = _features(annotated, model)
+  for key, value in before.items():
+    if hasattr(value, 'dtype') and value.dtype.kind != 'O':
+      np.testing.assert_array_equal(after[key], value, err_msg=key)
