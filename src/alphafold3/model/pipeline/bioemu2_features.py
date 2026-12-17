@@ -422,15 +422,23 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   centre = np.array(tok['centre'], np.int64)
   model_residue_indices = np.concatenate(model_residue_indices)
 
-  # declared covalent bonds (System.bonds -> _add_extra_covalent_bonds)
+  # Sequence backbone links are implicit in the vendor's neural features.
+  # Keep the complete declared topology separately for physicality/steering.
+  from alphafold3.model.pipeline.model_features import _restraint_bond_pairs
+  neural_pairs = set(_restraint_bond_pairs(fold_input, implicit_nucleic=True))
+  neural_bonds = list(bond_index)
   key_index = {k: i for i, k in enumerate(atom_keys)}
-  for (c1, r1, a1), (c2, r2, a2) in bonds:
-    bond_index.append(np.array([[key_index[(c1, r1, a1)]], [key_index[(c2, r2, a2)]]], np.int64))
+  for a, b in bonds:
+    edge = np.array([[key_index[a]], [key_index[b]]], np.int64)
+    bond_index.append(edge)
+    if (a, b) in neural_pairs:
+      neural_bonds.append(edge)
   bond_index = np.concatenate(bond_index, 1) if bond_index else np.zeros((2, 0), np.int64)
+  neural_bonds = np.concatenate(neural_bonds, 1) if neural_bonds else np.zeros((2, 0), np.int64)
 
   T = n_tokens
   token_bonds = np.zeros((T, T), np.float32)
-  tb = f['token_idx_at_atom'][bond_index]
+  tb = f['token_idx_at_atom'][neural_bonds]
   token_bonds[tb[0], tb[1]] = 1
   token_bonds = np.clip(token_bonds + token_bonds.T, 0, 1)
 

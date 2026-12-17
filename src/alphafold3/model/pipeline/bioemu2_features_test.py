@@ -4,6 +4,7 @@ import dataclasses
 import json
 
 import numpy as np
+import pytest
 
 from absl.testing import absltest
 from alphafold3.common import folding_input
@@ -96,3 +97,24 @@ class BioEmu2FeaturesTest(absltest.TestCase):
 
 if __name__ == '__main__':
   absltest.main()
+
+
+@pytest.mark.parametrize('kind,modified', [('protein', False), ('protein', True), ('rna', False), ('dna', False)])
+@pytest.mark.parametrize('topology', [False, True])
+def test_backbone_projection_preserves_chemical_topology(kind, modified, topology):
+  payload = {'id': 'A', 'sequence': 'SA' if kind == 'protein' else 'AC'}
+  if kind == 'protein':
+    payload.update(unpairedMsa='', pairedMsa='', templates=[])
+    if modified:
+      payload['modifications'] = [{'ptmType': 'SEP', 'ptmPosition': 1}]
+  atoms = ('C', 'N') if kind == 'protein' else ("O3'", 'P')
+  pair = (('A', 1, atoms[0]), ('A', 2, atoms[1]))
+  inp = dataclasses.replace(_input([{kind: payload}], [pair]),
+      bonded_atom_types=('covale',), bonded_atom_orders=('sing',), bonds_are_topology=topology)
+  before = inp.to_json()
+  features, keys, chemical = bf.featurise(inp, chemical_components.Ccd(), return_topology=True)
+  left, right = (int(features['token_idx_at_atom'][keys.index(atom)]) for atom in pair)
+  assert bool(features['token_bonds'][left, right, 0]) == (not topology or modified)
+  assert bool(features['token_bonds'][right, left, 0]) == (not topology or modified)
+  assert (keys.index(pair[0]), keys.index(pair[1])) in set(map(tuple, chemical['bond_index'].T))
+  assert inp.to_json() == before

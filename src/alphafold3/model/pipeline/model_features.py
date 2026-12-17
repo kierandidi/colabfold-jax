@@ -3680,9 +3680,9 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   if rule == 'discontinuous' and fold_input is not None:
     _filter_continuous_polymer_bonds(batch, fold_input)
   if rule in ('all', 'esm'):
-    # ESM's sequence builder leaves ordinary RNA/DNA connectivity implicit.
+    # Sequence builders leave ordinary RNA/DNA connectivity implicit.
     # Serializing a structure's topology must not add those bonds as restraints.
-    pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=rule == 'esm')
+    pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
   elif rule == 'discontinuous':
     # Protenix/Mol1/OpenDDE explicitly exclude struct_conn metalc in their parsers.
     pairs_in = getattr(fold_input, 'covalent_bond_pairs',
@@ -3769,11 +3769,11 @@ def _declared_bond_feature(batch, fold_input):
   kind (polymer-polymer, residue-ligand, ligand-ligand), in its declared direction only; nothing else, not even a
   ligand's own bonds. chai-lab fills it from its covalent restraints and glycan strings (chai1.py,
   get_atom_covalent_bond_pairs_from_constraints) and projects it into both its trunk and its structure pair inputs.
-  Annotated structures carry topology instead of added restraints: only their known standard peptide links are
+  Annotated structures carry topology instead of added restraints: only their known standard backbone links are
   intrinsic. Keep the complete graph for chemistry/output and omit those links from this projection alone."""
   num = np.asarray(batch['ref_mask']).shape[0]
   out = np.zeros((num, num), np.float32)
-  pairs_in = _restraint_bond_pairs(fold_input)
+  pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
   layout = batch.get('token_atoms_layout')
   if pairs_in and layout is not None:
     layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout

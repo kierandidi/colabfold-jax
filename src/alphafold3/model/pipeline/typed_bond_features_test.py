@@ -259,12 +259,12 @@ def test_mse_tokens_and_backbone_follow_authored_numbering(model, topology, ids)
   assert inp.to_json() == original
 
 
-@pytest.mark.parametrize('model', ['esmfold2', 'esmfold2_fast'])
+@pytest.mark.parametrize('model', ['esmfold2', 'esmfold2_fast', 'boltz2', 'chai1'])
 @pytest.mark.parametrize('dna', [False, True])
 @pytest.mark.parametrize('ids', [(1, 2, 3), (4, 8, 12)])
 @pytest.mark.parametrize('topology', [False, True])
 @pytest.mark.parametrize('modified', [False, True])
-def test_esm_nucleic_backbone_projection(model, dna, ids, topology, modified):
+def test_nucleic_backbone_projection(model, dna, ids, topology, modified):
   mods = (('5HC' if dna else 'PSU', 2),) if modified else ()
   chain = (fi.DnaChain(id='A', sequence='TCT', modifications=mods) if dna else
            fi.RnaChain(id='A', sequence='UUU', modifications=mods, unpaired_msa=''))
@@ -280,7 +280,7 @@ def test_esm_nucleic_backbone_projection(model, dna, ids, topology, modified):
   for index, (left, right) in enumerate(pairs):
     a, b = tokens[left], tokens[right]
     assert bool(matrix[a, b]) == (index == 2 or not topology or modified)
-    assert matrix[a, b] == matrix[b, a]
+    assert matrix[b, a] == (0 if model == 'chai1' else matrix[a, b])
   # Native sequence input plus the real crosslink has the same model features.
   if topology and not modified:
     control = dataclasses.replace(inp, bonded_atom_pairs=pairs[2:],
@@ -289,7 +289,7 @@ def test_esm_nucleic_backbone_projection(model, dna, ids, topology, modified):
   assert inp.to_json() == original
 
 
-@pytest.mark.parametrize('model', ['alphafold3', 'intellifold2', 'helixfold3'])
+@pytest.mark.parametrize('model', ['alphafold3', 'intellifold2', 'helixfold3', 'boltz2', 'chai1'])
 @pytest.mark.parametrize('kind', ['protein', 'rna', 'dna'])
 def test_annotated_backbone_keeps_plain_sequence_atom_features(model, kind, monkeypatch):
   from absl import logging
