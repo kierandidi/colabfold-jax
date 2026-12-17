@@ -3496,9 +3496,11 @@ def _ligand_bonded_units(batch, fold_input):
   asym, entity, sym = (np.array(batch[k]) for k in ('asym_id', 'entity_id', 'sym_id'))
   asym_of = {c: int(asym[np.flatnonzero(chain == c)[0]]) for c in set(chain) if c}
   new_sym = {}
+  ligands = {str(c.id) for c in fold_input.chains if isinstance(c, input_lib.Ligand)}
   for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
     poly, lig = (a, b) if (str(a[0]), int(a[1])) in atomized else (b, a)
-    if (str(poly[0]), int(poly[1])) not in atomized or str(lig[0]) not in asym_of:
+    # Backbone neighbors do not move an atomized residue into a ligand unit.
+    if (str(poly[0]), int(poly[1])) not in atomized or str(lig[0]) not in ligands or str(lig[0]) not in asym_of:
       continue
     toks = np.flatnonzero((chain == str(poly[0])) & (res == int(poly[1])))
     if not len(toks):

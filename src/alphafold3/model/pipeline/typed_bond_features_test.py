@@ -309,3 +309,25 @@ def test_annotated_backbone_keeps_plain_sequence_atom_features(model, kind, monk
     if hasattr(value, 'dtype') and value.dtype.kind != 'O':
       np.testing.assert_array_equal(after[key], value, err_msg=key)
   assert not any('declared-bond leaving atoms still present' in warning for warning in warnings)
+
+
+@pytest.mark.parametrize('kind', ['covale', 'metalc'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_rf3_backbone_declarations_do_not_reassign_ligand_units(kind, reverse):
+  link = (('A', 2, 'SG'), ('L', 1, 'C2'))
+  inp = fi.Input(name='rf3_backbone_units', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='ACA', ptms=(),
+                      unpaired_msa='', paired_msa='', templates=()),
+      fi.Ligand(id='L', ccd_ids=('EDO',))), bonded_atom_pairs=(link,),
+      bonded_atom_types=(kind,), bonded_atom_orders=('sing',), bonds_are_topology=True)
+  baseline, _, _, bonds = _features(inp, 'rosettafold3')
+  pairs = ((('A', 1, 'C'), ('A', 2, 'N')), (('A', 2, 'C'), ('A', 3, 'N')), link)
+  types = ('covale', 'covale', kind)
+  if reverse:
+    pairs, types = tuple(pair[::-1] for pair in pairs[::-1]), types[::-1]
+  annotated = dataclasses.replace(inp, bonded_atom_pairs=pairs,
+      bonded_atom_types=types, bonded_atom_orders=('sing',) * len(pairs))
+  actual, _, _, actual_bonds = _features(annotated, 'rosettafold3')
+  for key in ('asym_id', 'sym_id', 'entity_id'):
+    np.testing.assert_array_equal(actual[key], baseline[key], err_msg=key)
+  np.testing.assert_array_equal(actual_bonds, bonds)
