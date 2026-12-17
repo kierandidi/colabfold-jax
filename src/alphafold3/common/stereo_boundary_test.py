@@ -157,10 +157,9 @@ def test_single_atom_and_bondless_custom_components(tmp_path, atom_count):
 
 
 def test_square_planar_center_does_not_claim_tetrahedral_r_s(tmp_path):
-  # The bundled HEM has protons on formally negative carboxyl oxygens.
-  # RDKit 2025.9.4 correctly rejects that valence; the heavy-atom reference
-  # isolates the square-planar metal geometry without changing its charge.
-  reference = atom_array_from_ccd_code('HEM')
+  # Use a fixed bundled definition, independent of the configured CCD mirror.
+  # Heavy atoms isolate the square-planar geometry from acid protonation.
+  reference = get_ccd_component_from_biotite('HEM')
   from alphafold3.common.structure_io import _retype_metal_bonds_to_coordination
   reference = _retype_metal_bonds_to_coordination(reference[reference.element != 'H'])
   path, expected = _custom(tmp_path, reference=reference)
@@ -179,9 +178,9 @@ def test_square_planar_center_does_not_claim_tetrahedral_r_s(tmp_path):
     read_annotated_structure(path)
 
 
-def test_invalid_protonated_carboxylate_reference_refuses():
-  # Do not upgrade RDKit or silently repair a supplied invalid reference graph.
-  reference = atom_array_from_ccd_code('HEM')
+def test_invalid_protonated_oxygen_reference_refuses():
+  reference = get_ccd_component_from_biotite('GOL').copy()
+  reference.charge[reference.atom_name == 'O1'] = -1  # Retain its C and H bonds.
   with pytest.raises(ValueError, match='Explicit valence'):
     component_stereochemistry(reference)
 
