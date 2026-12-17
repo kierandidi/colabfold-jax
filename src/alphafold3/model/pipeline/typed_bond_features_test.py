@@ -291,7 +291,10 @@ def test_esm_nucleic_backbone_projection(model, dna, ids, topology, modified):
 
 @pytest.mark.parametrize('model', ['alphafold3', 'intellifold2', 'helixfold3'])
 @pytest.mark.parametrize('kind', ['protein', 'rna', 'dna'])
-def test_annotated_backbone_keeps_plain_sequence_atom_features(model, kind):
+def test_annotated_backbone_keeps_plain_sequence_atom_features(model, kind, monkeypatch):
+  from absl import logging
+  warnings = []
+  monkeypatch.setattr(logging, 'warning', lambda message, *args: warnings.append(message))
   chain = (fi.ProteinChain(id='A', sequence='GIVT', ptms=(), unpaired_msa='', paired_msa='', templates=())
            if kind == 'protein' else fi.RnaChain(id='A', sequence='ACGU', modifications=(), unpaired_msa='')
            if kind == 'rna' else fi.DnaChain(id='A', sequence='ACGT', modifications=()))
@@ -305,3 +308,4 @@ def test_annotated_backbone_keeps_plain_sequence_atom_features(model, kind):
   for key, value in before.items():
     if hasattr(value, 'dtype') and value.dtype.kind != 'O':
       np.testing.assert_array_equal(after[key], value, err_msg=key)
+  assert not any('declared-bond leaving atoms still present' in warning for warning in warnings)

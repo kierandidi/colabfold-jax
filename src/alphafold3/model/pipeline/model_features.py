@@ -2725,7 +2725,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('drop_atoms'):
     _drop_atoms_by_name(batch, knobs['drop_atoms'])
   if knobs.get('ccd_leaving_atoms'):
-    _check_ccd_leaving(batch, fold_input, polymer_only=knobs['ccd_leaving_atoms'] == 'polymer')
+    _check_ccd_leaving(batch, fold_input, polymer_only=knobs['ccd_leaving_atoms'] == 'polymer',
+                       implicit_backbone=knobs.get('drop_inner_terminal_atoms') == 'keep_all')
   if knobs.get('std_conformers'):
     from alphafold3.constants import chai1_conformers
     _override_ref_conformers(batch, chai1_conformers.as_conformers())
@@ -3731,7 +3732,7 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   return _add_token_bonds(batch, pairs, features.BOND_ORDER_COVALENT)
 
 
-def _check_ccd_leaving(batch, fold_input, polymer_only=False):
+def _check_ccd_leaving(batch, fold_input, polymer_only=False, implicit_backbone=False):
   """Warn if a declared bond's CCD leaving atom is still in the layout: the featuriser has to drop it before
   tokenising (featurise_input's ccd_leaving_atoms, which an older caller does not pass)."""
   from absl import logging
@@ -3740,6 +3741,8 @@ def _check_ccd_leaving(batch, fold_input, polymer_only=False):
 
   pairs_in = (getattr(fold_input, 'covalent_bond_pairs', fold_input.bonded_atom_pairs)
               if fold_input is not None else None)
+  if pairs_in and implicit_backbone and fold_input.bonds_are_topology:
+    pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
   layout = batch.get('token_atoms_layout')
   if not pairs_in or layout is None:
     return
