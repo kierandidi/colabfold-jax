@@ -2678,6 +2678,9 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('std_conformers'):
     from alphafold3.constants import chai1_conformers
     _override_ref_conformers(batch, chai1_conformers.as_conformers())
+  if knobs.get('helixfold3_conformers'):
+    from alphafold3.constants import helixfold3_conformers
+    _override_ref_conformers(batch, helixfold3_conformers.as_conformers(), own_residue_only=True)
   if knobs.get('raw_last_conformer'):
     _raw_last_conformer(batch)
   if knobs.get('esmfold2_ref_pos'):
