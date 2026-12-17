@@ -369,6 +369,12 @@ def test_alias_uses_unchanged_reference_geometry(code, mirror_reference):
   kwargs = dict(authored_reference=code in ('NAG', 'FUM'))
   bonds = {(str(observed.chain_id[0]), int(observed.res_id[0]), 'C1'): 1} if code == 'NAG' else {}
   reference = annotated_cif._alias_reference_ccd(observed, template, bonds, **kwargs)
+  unlabelled = template.copy()
+  unlabelled.del_annotation('stereo')
+  inferred = annotated_cif._alias_reference_ccd(observed, unlabelled, bonds, **kwargs)
+  assert 'stereo' not in unlabelled.get_annotation_categories()
+  for category in ('chem_comp_atom', 'chem_comp_bond'):
+    assert inferred[category].serialize() == reference[category].serialize()
   observed.coord[:, 0] = np.arange(len(observed)) * 3 + 1000
   changed = annotated_cif._alias_reference_ccd(observed, template, bonds, **kwargs)
   for category in ('chem_comp_atom', 'chem_comp_bond'):

@@ -534,6 +534,11 @@ def _alias_reference_ccd(
     authored_charges: Mapping[tuple[str, int, str, str], int | None] | None = None,
 ) -> CIFBlock:
     """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
+    if "stereo" not in template.get_annotation_categories():
+        # Optional CCD labels may be absent; use validated reference geometry.
+        stereo = component_stereochemistry(template) or {}
+        template = template.copy()
+        template.set_annotation("stereo", np.array([stereo.get(("atom", str(name)), "N") for name in template.atom_name]))
     names = {str(name): i for i, name in enumerate(template.atom_name)}
     unchanged = authored_reference and _reference_graph(residue) == _reference_graph(
         template[np.isin(template.atom_name, residue.atom_name)])
