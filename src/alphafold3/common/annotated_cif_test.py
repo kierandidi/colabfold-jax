@@ -506,9 +506,10 @@ def test_supplied_rna_alignment_capability(tmp_path, model):
 
 @pytest.mark.parametrize('model', ['openfold3', 'openbind0'])
 @pytest.mark.parametrize('templated', [False, True])
-def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, model, templated):
+@pytest.mark.parametrize('parent,link_atom,sequence', [('CYS', 'SG', 'CAC'), ('GLY', 'N', 'GAG')])
+def test_of3_linked_residue_aliases_preserve_queries_and_templates(tmp_path, model, templated, parent, link_atom, sequence):
   residues = []
-  for number, code in enumerate(('CYS', 'ALA', 'CYS'), 1):
+  for number, code in enumerate((parent, 'ALA', parent), 1):
     atoms = residue(code)
     atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
     atoms.chain_id[:] = 'A'
@@ -516,11 +517,14 @@ def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, mod
     atoms.coord += number * 5
     residues.append(atoms)
   atoms = concatenate(residues)
-  for a, b in (((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N')), ((1, 'SG'), (3, 'SG'))):
+  for a, b in (((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N')), ((1, link_atom), (3, link_atom))):
     indices = [np.flatnonzero((atoms.res_id == n) & (atoms.atom_name == name))[0] for n, name in (a, b)]
     atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
   if templated:
-    atoms.set_annotation('condition_coordinate_1_atom', atoms.coord.copy())
+    targets = atoms.coord.copy()
+    if parent == 'GLY':
+      targets[~((atoms.res_name == parent) & (atoms.atom_name == 'CA'))] = np.nan
+    atoms.set_annotation('condition_coordinate_1_atom', targets)
   path = tmp_path / 'disulfide.cif'
   atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
       extra_categories=explicit_bond_categories(atoms)))
@@ -533,10 +537,10 @@ def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, mod
     assert reread.bonded_atom_pairs == inp.bonded_atom_pairs
     assert reread.protein_chains[0].templates == inp.protein_chains[0].templates
   chain, = inp.protein_chains
-  assert chain._sequence == 'CAC'  # Query sequence, before modifications become X.
+  assert chain._sequence == sequence  # Query sequence, before modifications become X.
   assert {pos for _, pos in chain.ptms} == {1, 3}
-  assert all(parent == 'CYS' for _, parent in inp.residue_type_aliases)
-  assert (('A', 1, 'SG'), ('A', 3, 'SG')) in inp.bonded_atom_pairs
+  assert all(code == parent for _, code in inp.residue_type_aliases)
+  assert (('A', 1, link_atom), ('A', 3, link_atom)) in inp.bonded_atom_pairs
   for field, value in [('model', 'alphafold3'), ('comp_id', 'absent'), ('parent_comp_id', '?')]:
     invalid = CIFFile.read(prepared)
     category = invalid.block['folding_residue_aliases']

@@ -1258,7 +1258,7 @@ def annotated_cif_to_input(
         template_atoms = atoms.copy()
         template_atoms.res_name = np.array([saved_aliases.get(str(code), str(code)) for code in atoms.res_name])
     templates = _coordinate_templates(template_atoms, selected)
-    _validate_coordinate_geometry(atoms, selected, model)
+    _validate_coordinate_geometry(template_atoms, selected, model)
     if model == 'rosettafold3':
         _validate_rf3_standard_links(atoms)
     original_names = atoms.res_name
