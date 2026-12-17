@@ -24,6 +24,20 @@ from alphafold3.model.components import utils
 from alphafold3.model.pipeline import model_features
 
 
+def _residues(codes, *, numbers=None, step=5):
+  """Heavy atoms on chain A, with explicit numbering and coordinate spacing."""
+  numbers = range(1, len(codes) + 1) if numbers is None else numbers
+  parts = []
+  for number, code in zip(numbers, codes, strict=True):
+    atoms = residue(code)
+    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
+    atoms.chain_id[:] = 'A'
+    atoms.res_id[:] = number
+    atoms.coord += number * np.asarray(step)
+    parts.append(atoms)
+  return concatenate(parts)
+
+
 @pytest.mark.parametrize('code', ['BTN', 'FUM'])
 @pytest.mark.parametrize('case', ['literal', 'absent', 'unknown', 'duplicate_atom',
                                   'duplicate_bond', 'conflict'])
@@ -77,17 +91,10 @@ def test_supplied_template_release_cutoff(tmp_path, monkeypatch, cutoff):
       ('GLY', '1abc.cif', {'pdbx_audit_revision_history': {'revision_date': ['2020-01-02']}}),
       ('ALA', 'query.cif', {'template_hits_by_chain_id': {'A': 'hits.a3m'}}),
   ]:
-    residues = []
-    for number in range(1, 13):
-      atoms = residue(code)
-      atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
-      atoms.chain_id[:] = 'A'
-      atoms.res_id[:] = number
-      atoms.coord += number * 5
-      atoms.set_annotation('occupancy', np.ones(len(atoms)))
-      atoms.set_annotation('b_factor', np.zeros(len(atoms)))
-      residues.append(atoms)
-    atom_array_to_file(concatenate(residues), tmp_path / filename,
+    atoms = _residues([code] * 12)
+    atoms.set_annotation('occupancy', np.ones(len(atoms)))
+    atoms.set_annotation('b_factor', np.zeros(len(atoms)))
+    atom_array_to_file(atoms, tmp_path / filename,
         config=CIFWriteConfig(id=filename.removesuffix('.cif'), include_entity_categories=True, extra_categories=extra))
   (tmp_path / 'hits.a3m').write_text('>1abc_A/1-12 [subseq from] mol:protein length:12\nGGGGGGGGGGGG\n')
   monkeypatch.setenv('PDB_MIRROR_PATH', str(tmp_path))
@@ -103,15 +110,7 @@ def test_supplied_template_release_cutoff(tmp_path, monkeypatch, cutoff):
 @pytest.mark.parametrize('model', [*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS])
 @pytest.mark.parametrize('conditioning', ['none', 'coordinates', 'msa'])
 def test_annotated_input(tmp_path, model, conditioning):
-  residues = []
-  for number, code in zip((3, 6, 9), ('ALA', 'GLY', 'ALA'), strict=True):
-    atoms = residue(code)
-    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
-    atoms.chain_id[:] = 'A'
-    atoms.res_id[:] = number
-    atoms.coord += number * 5
-    residues.append(atoms)
-  atoms = concatenate(residues)
+  atoms = _residues(('ALA', 'GLY', 'ALA'), numbers=(3, 6, 9))
   selected = (atoms.res_id != 6) & np.isin(atoms.atom_name, ['N', 'CA', 'C', 'O'])
   targets = atoms.coord[selected] + [13, -4, 2]
   extra = {}
@@ -177,15 +176,8 @@ def test_reject_msa_for_unsupported_chain(tmp_path, code):
     ('>query\nAGA\n' + '>hit\nAGA\n' * 1024 + '>late\nAG\n', 'aligned length 2; expected 3'),
 ], ids=['insertions', 'wrong_query', 'gapped_query', 'short_row', 'long_row', 'late_short_row'])
 def test_external_msa_alignment_contract(tmp_path, codes, a3m, error):
-  residues = []
-  for number, code in enumerate(codes, 1):
-    atoms = residue(code)
-    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
-    atoms.chain_id[:] = 'A'
-    atoms.res_id[:] = number * 3
-    atoms.coord += number * 5
-    residues.append(atoms)
-  atoms = concatenate(residues)
+  atoms = _residues(codes)
+  atoms.res_id *= 3
   atomized = codes[0] == 'CYS'
   if atomized:
     sulfurs = np.flatnonzero(atoms.atom_name == 'SG')
@@ -459,15 +451,7 @@ def test_authored_numbering_preserves_model_features(tmp_path, model):
 @pytest.mark.parametrize('model', list(model_registry.AF2_SPECS))
 @pytest.mark.parametrize('link', ['peptide', 'disulfide', 'cycle', 'double', 'absent'])
 def test_af2_preserves_explicit_chemistry(tmp_path, model, link):
-  residues = []
-  for number in (3, 6, 9):
-    atoms = residue('CYS')
-    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
-    atoms.chain_id[:] = 'A'
-    atoms.res_id[:] = number
-    atoms.coord += number * 5
-    residues.append(atoms)
-  atoms = concatenate(residues)
+  atoms = _residues(['CYS'] * 3, numbers=(3, 6, 9))
   endpoints = {'peptide': ((3, 'C'), (6, 'N')), 'double': ((3, 'C'), (6, 'N')),
                'disulfide': ((3, 'SG'), (9, 'SG')), 'cycle': ((9, 'C'), (3, 'N'))}
   if link != 'absent':
@@ -508,15 +492,7 @@ def test_supplied_rna_alignment_capability(tmp_path, model):
 @pytest.mark.parametrize('templated', [False, True])
 @pytest.mark.parametrize('parent,link_atom,sequence', [('CYS', 'SG', 'CAC'), ('GLY', 'N', 'GAG')])
 def test_of3_linked_residue_aliases_preserve_queries_and_templates(tmp_path, model, templated, parent, link_atom, sequence):
-  residues = []
-  for number, code in enumerate((parent, 'ALA', parent), 1):
-    atoms = residue(code)
-    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
-    atoms.chain_id[:] = 'A'
-    atoms.res_id[:] = number
-    atoms.coord += number * 5
-    residues.append(atoms)
-  atoms = concatenate(residues)
+  atoms = _residues((parent, 'ALA', parent))
   for a, b in (((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N')), ((1, link_atom), (3, link_atom))):
     indices = [np.flatnonzero((atoms.res_id == n) & (atoms.atom_name == name))[0] for n, name in (a, b)]
     atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
@@ -553,15 +529,7 @@ def test_of3_linked_residue_aliases_preserve_queries_and_templates(tmp_path, mod
 @pytest.mark.parametrize('model', ['boltz2', 'chai1', 'bioemu2'])
 @pytest.mark.parametrize('backbone,disulfide', [(True, None), (True, 2), (False, 2), (True, 3)])
 def test_reject_collapsed_residue_pair_links(tmp_path, model, backbone, disulfide):
-  residues = []
-  for number in range(1, 4):
-    atoms = residue('CYS')
-    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
-    atoms.chain_id[:] = 'A'
-    atoms.res_id[:] = number
-    atoms.coord += number * 8
-    residues.append(atoms)
-  atoms = concatenate(residues)
+  atoms = _residues(['CYS'] * 3, step=8)
   links = [((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N'))] if backbone else []
   if disulfide:
     links.append(((1, 'SG'), (disulfide, 'SG')))
@@ -584,15 +552,7 @@ def test_reject_collapsed_residue_pair_links(tmp_path, model, backbone, disulfid
 @pytest.mark.parametrize('model', [name for name in (*model_registry.MODEL_SPECS, *model_registry.AF2_SPECS)
                                   if model_registry.get(name).supports_templates])
 def test_short_coordinate_templates_keep_upstream_skip_and_refuse_prediction(tmp_path, model):
-  residues = []
-  for number in range(1, 4):
-    atoms = residue('ALA')
-    atoms = atoms[(atoms.element != 'H') & (atoms.atom_name != 'OXT')]
-    atoms.chain_id[:] = 'A'
-    atoms.res_id[:] = number
-    atoms.coord += [number * 8, number * 3, 0]
-    residues.append(atoms)
-  atoms = concatenate(residues)
+  atoms = _residues(['ALA'] * 3, step=(8, 3, 0))
   targets = atoms.coord + [13, -4, 2]
   path = tmp_path / 'short_template.cif'
   atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
