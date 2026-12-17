@@ -514,6 +514,17 @@ def _complete_reference_geometry(residue: AtomArray, template: AtomArray) -> Ato
     return completed
 
 
+def _reference_graph(atoms: AtomArray) -> str:
+    """Named heavy-atom chemistry, independent of coordinates and atom order."""
+    atoms = atoms[~np.isin(atoms.element, ("H", "D", "T"))]
+    if atoms.bonds is None:
+        atoms.bonds = struc.BondList(len(atoms))
+    return hash_atom_array(
+        atoms, annotations=("element", "atom_name", "charge"),
+        bond_order=True, cast_aromatic_bonds_to_same_type=True,
+    )
+
+
 def _alias_reference_ccd(
     residue: AtomArray,
     template: AtomArray,
@@ -524,9 +535,11 @@ def _alias_reference_ccd(
 ) -> CIFBlock:
     """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
     names = {str(name): i for i, name in enumerate(template.atom_name)}
-    if str(template.res_name[0]) in STANDARD_AA and np.isfinite(template.coord).all():
-        # The validated named reference specifies amino-acid stereochemistry;
-        # unconditioned atom-site geometry must not alter model references.
+    unchanged = authored_reference and _reference_graph(residue) == _reference_graph(
+        template[np.isin(template.atom_name, residue.atom_name)])
+    if np.isfinite(template.coord).all() and (str(template.res_name[0]) in STANDARD_AA or unchanged):
+        # Retained named chemistry uses its validated reference. Reaction caps
+        # are still rebuilt below; unconditioned atom sites cannot invert it.
         residue = residue.copy()
         residue.coord = template.coord[[names[str(name)] for name in residue.atom_name]].copy()
     elif authored_reference:
@@ -815,16 +828,6 @@ def _build_user_ccd_string(
     if source_chem_comp is not None and "one_letter_code" in source_chem_comp:
         authored_letters = dict(zip(source_chem_comp["id"].as_array(str),
                                     source_chem_comp["one_letter_code"].as_array(str), strict=True))
-    def graph(atoms):
-        atoms = atoms[~np.isin(atoms.element, ("H", "D", "T"))]
-        if atoms.bonds is None:
-            atoms.bonds = struc.BondList(len(atoms))
-        return hash_atom_array(
-            atoms,
-            annotations=("element", "atom_name", "charge"),
-            bond_order=True, cast_aromatic_bonds_to_same_type=True,
-        )
-
     bundled_ccd = decoded_ccd.get_ccd()
     for name, block in user_ccd_cif_blocks.items():
         if name in authored_letters:
@@ -836,7 +839,7 @@ def _build_user_ccd_string(
         if name in registry:
             supplied = registry[name]
             bundled = atom_array_from_bundled_ccd_code(name)
-            if graph(supplied) != graph(bundled):
+            if _reference_graph(supplied) != _reference_graph(bundled):
                 continue
         block["chem_comp"]["one_letter_code"] = list(entry["_chem_comp.one_letter_code"])
     with custom_ccd_residues(registry):
@@ -849,8 +852,8 @@ def _build_user_ccd_string(
             authored = registry.get(parent)
             if (authored is not None and alias not in reacted_aliases
                     and np.isfinite(authored.coord).all()
-                    and (graph(residue) == graph(authored)
-                         or graph(residue) == graph(_retype_metal_bonds_to_coordination(authored.copy())))):
+                    and (_reference_graph(residue) == _reference_graph(authored)
+                         or _reference_graph(residue) == _reference_graph(_retype_metal_bonds_to_coordination(authored.copy())))):
                 # An unchanged alias retains the authored reference, independent
                 # of unconditioned atom-site geometry. Check every alias instance
                 # for reaction bonds before taking this shortcut.
@@ -888,7 +891,7 @@ def _build_user_ccd_string(
             generated = build_ccd_entries_from_cif_block(block, on_mismatch="ignore")[name]
             # CIP labels are comparable only when the named heavy-atom graph
             # is unchanged; reaction/capping changes need their own policy.
-            if graph(source) == graph(generated):
+            if _reference_graph(source) == _reference_graph(generated):
                 expected = component_stereochemistry(source)
                 if expected:
                     encoded = rdkit_utils.mol_from_ccd_cif(
