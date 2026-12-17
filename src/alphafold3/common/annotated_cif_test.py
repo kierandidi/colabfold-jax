@@ -297,6 +297,7 @@ def test_custom_shadow_does_not_inherit_named_ccd_one_letter_code():
     ('HOH', 'authored'), ('HOH', 'heavy'), ('GOL', 'rows'),
     ('BTN', 'authored'), ('FUM', 'authored'), ('BTN', 'heavy'),
     ('HOH', 'linked_first'), ('HOH', 'linked_second'),
+    ('HOH', 'linked_heavy_first'), ('HOH', 'linked_heavy_second'),
     ('HOH', 'missing'), ('HOH', 'bundled'),
     ('GOL', 'charge'), ('GOL', 'bond'),
 ])
@@ -305,7 +306,7 @@ def test_alias_reference_authority(monkeypatch, code, case):
   from atomworks.io.utils.atom_array_plus import as_atom_array
   from atomworks.io.utils.ccd import atom_array_from_ccd_code, build_ccd_entries_from_cif_block
   template = atom_array_from_ccd_code(code).copy()
-  if case == 'heavy':
+  if case == 'heavy' or case.startswith('linked_heavy'):
     template = template[~np.isin(template.element, ('H', 'D'))]
   observed = template[~np.isin(template.element, ('H', 'D'))].copy()
   observed.coord[:, 0] *= -1
@@ -324,7 +325,7 @@ def test_alias_reference_authority(monkeypatch, code, case):
     copies.append(spectator)
   atoms = as_atom_array(concatenate(copies))
   if case.startswith('linked'):
-    atoms.bonds.add_bond(0 if case == 'linked_first' else len(observed), len(atoms) - 1, 1)
+    atoms.bonds.add_bond(0 if case.endswith('first') else len(observed), len(atoms) - 1, 1)
   if case == 'charge':
     atoms.charge[0] += 1
   if case == 'bond':

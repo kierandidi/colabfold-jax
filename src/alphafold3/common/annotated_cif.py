@@ -850,13 +850,14 @@ def _build_user_ccd_string(
             template = atom_array_from_ccd_code(parent)
             residue = user_ccd_arrays[alias]
             authored = registry.get(parent)
-            if (authored is not None and alias not in reacted_aliases
+            if (authored is not None
+                    and (alias not in reacted_aliases or not np.isin(authored.element, ("H", "D", "T")).any())
                     and np.isfinite(authored.coord).all()
                     and (_reference_graph(residue) == _reference_graph(authored)
                          or _reference_graph(residue) == _reference_graph(_retype_metal_bonds_to_coordination(authored.copy())))):
                 # An unchanged alias retains the authored reference, independent
                 # of unconditioned atom-site geometry. Check every alias instance
-                # for reaction bonds before taking this shortcut.
+                # for reaction bonds: only H-free references need no new caps.
                 # Parsing retypes metal bonds; retain the authored reference's
                 # valence/aromaticity rather than rebuilding it from dative edges.
                 reference = CIFFile.deserialize(atom_array_to_file(
