@@ -353,6 +353,34 @@ def test_alias_reference_authority(monkeypatch, code, case):
   np.testing.assert_allclose(encoded.coord, template.coord[[indices[str(name)] for name in encoded.atom_name]])
 
 
+@pytest.mark.parametrize('code', ['CYS', 'ASN', 'LYS'])
+@pytest.mark.parametrize('mirror_reference', [False, True])
+def test_amino_acid_alias_uses_reference_geometry(code, mirror_reference):
+  from atomworks.io.utils.ccd import get_ccd_component_from_biotite
+
+  template = get_ccd_component_from_biotite(code).copy()
+  if mirror_reference:
+    template.coord[:, 0] *= -1  # Preserve an authored shadow rather than catalogue L chemistry.
+    template.stereo = np.where(template.stereo == "R", "S", np.where(template.stereo == "S", "R", template.stereo))
+  observed = template[(template.element != 'H') & (template.atom_name != 'OXT')].copy()
+  observed.res_name[:] = 'ZAL'
+  reference = annotated_cif._alias_reference_ccd(observed, template, {})
+  observed.coord[:, 0] = np.arange(len(observed)) * 3 + 1000
+  changed = annotated_cif._alias_reference_ccd(observed, template, {})
+  for category in ('chem_comp_atom', 'chem_comp_bond'):
+    assert set(reference[category]) == set(changed[category])
+    for key in reference[category]:
+      np.testing.assert_array_equal(reference[category][key].as_array(str),
+                                    changed[category][key].as_array(str))
+  atoms = reference['chem_comp_atom']
+  names = atoms['atom_id'].as_array(str)
+  for name in observed.atom_name:
+    expected = template.coord[template.atom_name == name][0]
+    actual = [atoms[f'pdbx_model_Cartn_{axis}_ideal'].as_array(float)[names == name][0]
+              for axis in 'xyz']
+    np.testing.assert_allclose(actual, expected, atol=.001)
+
+
 @pytest.mark.parametrize('code', ['TYR', 'PHE'])
 @pytest.mark.parametrize('alternate', [False, True])
 def test_alias_preserves_aromatic_bond_orders(code, alternate):

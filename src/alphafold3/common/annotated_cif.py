@@ -524,9 +524,9 @@ def _alias_reference_ccd(
 ) -> CIFBlock:
     """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
     names = {str(name): i for i, name in enumerate(template.atom_name)}
-    if str(template.res_name[0]) in STANDARD_AA and not np.isfinite(residue.coord).all():
-        # Standard amino-acid identity specifies its reference stereochemistry.
-        _validate_reference_stereochemistry(residue, template)
+    if str(template.res_name[0]) in STANDARD_AA and np.isfinite(template.coord).all():
+        # The validated named reference specifies amino-acid stereochemistry;
+        # unconditioned atom-site geometry must not alter model references.
         residue = residue.copy()
         residue.coord = template.coord[[names[str(name)] for name in residue.atom_name]].copy()
     elif authored_reference:
