@@ -114,6 +114,17 @@ def test_structural_controls_match_json_conditioning(tmp_path, request_files, mo
     np.testing.assert_array_equal(a[key], b[key], err_msg=key)
 
 
+@pytest.mark.parametrize('seeds', [[1.5], [True], [1, 1], [], [-1], [2**32], ['1'], '12', None, [0, 2**32-1]])
+def test_structural_control_seeds_are_unique_integers(tmp_path, seeds):
+  path = tmp_path / 'input.cif'
+  ac.write_annotated_cif(_atoms(), path, folding_controls={'modelSeeds': seeds})
+  if seeds == [0, 2**32-1]:
+    assert ac.annotated_cif_to_input(path).rng_seeds == tuple(seeds)
+  else:
+    with pytest.raises(ValueError, match='modelSeeds'):
+      ac.annotated_cif_to_input(path)
+
+
 def test_coordinate_and_external_template_policy_and_prepared_roundtrip(tmp_path, request_files):
   atoms = _atoms()
   atoms.set_annotation('condition_coordinate_1_atom', atoms.coord.copy())

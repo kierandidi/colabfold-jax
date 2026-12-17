@@ -100,9 +100,14 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
     else:
       parsed = type(chain).from_dict(entry)
     chains.append(parsed)
+  seeds = controls.get('modelSeeds', fold_input.rng_seeds)
+  if (not isinstance(seeds, (list, tuple)) or not seeds
+      or any(type(seed) is not int or not 0 <= seed <= 2**32 - 1 for seed in seeds)
+      or len(set(seeds)) != len(seeds)):
+    raise ValueError('folding_input modelSeeds must be unique 32-bit unsigned integers')
   result = dataclasses.replace(
       fold_input, chains=chains, name=controls.get('name', fold_input.name),
-      rng_seeds=tuple(int(seed) for seed in controls.get('modelSeeds', fold_input.rng_seeds)),
+      rng_seeds=tuple(seeds),
       constraints=tuple(fi._parse_constraint(c, i) for i, c in enumerate(controls.get('constraints') or ())),
       crosslinks=tuple(crosslinks.flat(controls.get('crosslinks') or ())),
       template_search_chains=tuple(sorted(template_search)),
