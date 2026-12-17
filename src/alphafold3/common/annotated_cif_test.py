@@ -505,7 +505,8 @@ def test_supplied_rna_alignment_capability(tmp_path, model):
 
 
 @pytest.mark.parametrize('model', ['openfold3', 'openbind0'])
-def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, model):
+@pytest.mark.parametrize('templated', [False, True])
+def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, model, templated):
   residues = []
   for number, code in enumerate(('CYS', 'ALA', 'CYS'), 1):
     atoms = residue(code)
@@ -518,15 +519,31 @@ def test_of3_disulfide_uses_atom_tokens_without_atomizing_peptides(tmp_path, mod
   for a, b in (((1, 'C'), (2, 'N')), ((2, 'C'), (3, 'N')), ((1, 'SG'), (3, 'SG'))):
     indices = [np.flatnonzero((atoms.res_id == n) & (atoms.atom_name == name))[0] for n, name in (a, b)]
     atoms.bonds.add_bond(*indices, struc.BondType.SINGLE)
+  if templated:
+    atoms.set_annotation('condition_coordinate_1_atom', atoms.coord.copy())
   path = tmp_path / 'disulfide.cif'
   atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
       extra_categories=explicit_bond_categories(atoms)))
-  inp = annotated_cif_to_input(path, model=model)
+  prepared = tmp_path / 'prepared.cif'
+  inp = annotated_cif_to_input(path, model=model, prepared_path=prepared)
+  for _ in range(2):
+    reread = annotated_cif_to_input(prepared, model=model, prepared_path=prepared)
+    assert reread.protein_chains[0]._sequence == inp.protein_chains[0]._sequence
+    assert reread.residue_type_aliases == inp.residue_type_aliases
+    assert reread.bonded_atom_pairs == inp.bonded_atom_pairs
+    assert reread.protein_chains[0].templates == inp.protein_chains[0].templates
   chain, = inp.protein_chains
   assert chain._sequence == 'CAC'  # Query sequence, before modifications become X.
   assert {pos for _, pos in chain.ptms} == {1, 3}
   assert all(parent == 'CYS' for _, parent in inp.residue_type_aliases)
   assert (('A', 1, 'SG'), ('A', 3, 'SG')) in inp.bonded_atom_pairs
+  for field, value in [('model', 'alphafold3'), ('comp_id', 'absent'), ('parent_comp_id', '?')]:
+    invalid = CIFFile.read(prepared)
+    category = invalid.block['folding_residue_aliases']
+    category[field] = [value] * category.row_count
+    invalid.write(tmp_path / 'invalid.cif')
+    with pytest.raises(ValueError, match='residue alias'):
+      annotated_cif_to_input(tmp_path / 'invalid.cif', model=model)
 
 
 @pytest.mark.parametrize('model', ['boltz2', 'chai1', 'bioemu2'])

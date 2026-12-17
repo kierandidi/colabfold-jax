@@ -1208,6 +1208,19 @@ def annotated_cif_to_input(
         raise ValueError('annotated_cif_to_input requires CIF; use write_annotated_cif for a parsed PDB')
     if "template_hits_by_chain_id" in block and not spec.supports_templates:
         raise ValueError(f"{model} does not accept template search hits through this adapter")
+    saved_aliases = {}
+    if "folding_residue_aliases" in block:
+        aliases = block["folding_residue_aliases"]
+        if set(aliases) != {"model", "comp_id", "parent_comp_id"}:
+            raise ValueError("folding_residue_aliases requires model, comp_id and parent_comp_id")
+        if set(aliases["model"].as_array(str)) != {model}:
+            raise ValueError("Prepared residue aliases belong to another model; use the original input")
+        saved_aliases = dict(zip(aliases["comp_id"].as_array(str),
+                                 aliases["parent_comp_id"].as_array(str), strict=True))
+        if (len(saved_aliases) != aliases.row_count
+                or saved_aliases.keys() - set(atoms.res_name)
+                or set(saved_aliases.values()) & (set(saved_aliases) | {"", ".", "?"})):
+            raise ValueError("Ambiguous or absent folding residue alias")
     targets = _template_targets(atoms, block)
     for annotation in ('condition_CoordinateGroup_1_atom', 'condition_InternalCoordinate_1_atom'):
         if annotation in atoms.get_annotation_categories():
@@ -1240,7 +1253,11 @@ def annotated_cif_to_input(
     if not resolved.any():
         raise ValueError("The fully unresolved input has no atom sites for the CIF parser")
     # Query indices include unresolved residues; only selected atoms enter templates.
-    templates = _coordinate_templates(atoms, selected)
+    template_atoms = atoms
+    if saved_aliases:
+        template_atoms = atoms.copy()
+        template_atoms.res_name = np.array([saved_aliases.get(str(code), str(code)) for code in atoms.res_name])
+    templates = _coordinate_templates(template_atoms, selected)
     _validate_coordinate_geometry(atoms, selected, model)
     if model == 'rosettafold3':
         _validate_rf3_standard_links(atoms)
@@ -1399,6 +1416,9 @@ def annotated_cif_to_input(
             if types.count("metalc") != len(coordination):
                 raise ValueError("Native input cannot retain every declared coordination bond")
             fold_input = dataclasses.replace(fold_input, bonded_atom_types=types)
+    # Saved model aliases retain their source identity across preparation.
+    parents = {str(code): saved_aliases.get(parents.get(code, code), parents.get(code, code))
+               for code in dict.fromkeys(atoms.res_name) if code in parents or code in saved_aliases}
     # Atomization changes token chemistry, not the query's amino-acid sequence.
     for chain in fold_input.protein_chains:
         sequence = list(chain._sequence)
@@ -1443,6 +1463,9 @@ def annotated_cif_to_input(
     if prepared_path is not None:
         prepared_path = Path(prepared_path)
         prepared_path.parent.mkdir(parents=True, exist_ok=True)
+        alias_category = {"folding_residue_aliases": {"model": [model] * len(parents), "comp_id": list(parents),
+                          "parent_comp_id": list(parents.values())}} if parents else {}
         write_annotated_cif(atoms, prepared_path, user_ccd=user_ccd,
-                            folding_controls=input_controls.resolved(fold_input))
+                            folding_controls=input_controls.resolved(fold_input),
+                            extra_categories=alias_category)
     return fold_input
