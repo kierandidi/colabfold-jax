@@ -3008,7 +3008,7 @@ def _modified_restype_protein_letter(batch, fold_input):
   dna_mod).
   """
   from alphafold3.constants import decoded_ccd
-  ccd = decoded_ccd.get_ccd()
+  ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   letters = 'ARNDCQEGHILKMFPSTWYV'
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
@@ -3025,7 +3025,7 @@ def _modified_restype_protein_letter(batch, fold_input):
     for code, residue in mods:
       entry = ccd.get(code) or {}
       one = (entry.get('_chem_comp.one_letter_code') or ['X'])[0].upper()
-      restype = letters.index(one) if one in letters else 20   # protein UNK
+      restype = letters.index(one) if len(one) == 1 and one in letters else 20   # protein UNK
       toks = np.flatnonzero((asym == grp) & (resi == _authored_residue_id(fold_input, chain, residue)))
       aatype[toks] = restype
       if msa is not None:
@@ -3051,7 +3051,7 @@ def _modified_self_bonds(batch, fold_input):
   that pair until this.
   """
   from alphafold3.constants import decoded_ccd
-  ccd = decoded_ccd.get_ccd()
+  ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   asym_of = _chain_asym_ids(batch, fold_input)
   code_of = {}
   for chain in fold_input.chains:
