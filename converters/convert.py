@@ -91,7 +91,11 @@ def main(argv: list[str] | None = None) -> int:
                       'of TorchScript archives). Downloaded into --out if omitted.')
   p.add_argument('--out', type=pathlib.Path, required=True,
                  help='directory to write <model>.bin.zst into')
+  p.add_argument('--affinity-checkpoint', type=pathlib.Path, default=None,
+                 help='boltz2 only: boltz2_aff.ckpt, whose affinity head is appended to the blob')
   args = p.parse_args(argv)
+  if args.affinity_checkpoint is not None and args.model != 'boltz2':
+    p.error('--affinity-checkpoint is boltz2\'s (its affinity head)')
 
   out_dir = str(args.out.expanduser())
   os.makedirs(out_dir, exist_ok=True)
@@ -100,7 +104,10 @@ def main(argv: list[str] | None = None) -> int:
 
   t0 = time.time()
   print(f'converting {args.model}: {ckpt}', flush=True)
-  CONVERTERS[args.model](ckpt, out_dir)
+  if args.affinity_checkpoint is not None:
+    CONVERTERS[args.model](ckpt, out_dir, affinity_checkpoint=str(args.affinity_checkpoint.expanduser()))
+  else:
+    CONVERTERS[args.model](ckpt, out_dir)
   blobs = sorted(pathlib.Path(out_dir).glob('*.bin.zst'))
   if not blobs:
     raise SystemExit(f'conversion produced no *.bin.zst in {out_dir}')

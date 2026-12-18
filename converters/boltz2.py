@@ -215,16 +215,93 @@ DEAD_TENSORS = (
 )
 
 
-def convert_boltz2_weights(checkpoint, output_dir):
-  """Convert a Boltz-2 .ckpt to an AF3-haiku dir (boltz2.bin.zst). Writes the full structure
-  path (map_boltz2_to_af3); the affinity head is not ported and stays at the
-  model's init values (they aren't needed for coordinates). The fold path (AF3Runner /
-  test_boltz2_fold) uses init+overlay so the unported heads are init-filled."""
-  import torch
+AFFINITY_MODULES = (('affinity', 'affinity_module1'), ('affinity2', 'affinity_module2'))
+
+
+def map_affinity(sd, params):
+  """Boltz-2's affinity head (boltz2_aff.ckpt: affinity_module1 and affinity_module2) -> two scopes.
+
+  boltz2_aff.ckpt is the structure checkpoint plus these two modules: every input-embedder, trunk,
+  diffusion and confidence tensor is byte-identical to boltz2_conf.ckpt, and it has no template
+  module (use_templates=False). So the affinity head is appended to the structure blob rather than
+  converted as a second model.
+
+  Each module is a pair-only pairformer (8 blocks in module 1, 4 in module 2) with the trunk's
+  own Boltz names, so pair_block maps it exactly as it maps the trunk's - the incoming triangle's
+  a/b swap included, which is what a port's shared pair kernels read. Around it:
+    * the conditioner: LayerNorm over cat[z, distogram] (2C), a 2C->C projection, two transitions;
+    * z_norm / z_linear on the trunk pair, and s_to_z_prod_in1/in2 from the affinity pass's s_inputs;
+    * the distogram: 63 bin edges and a 64-row embedding (nn.Embedding: already (in, out));
+    * the readout: out_mlp (C -> C -> 384), then pred_value and pred_score (384 -> 384 -> 384 -> 1)
+      and the 1x1 logits_binary on the score. affinity_mw_correction is off in this checkpoint.
+  """
+  for scope_name, module in AFFINITY_MODULES:
+    n_blocks = len({k.split('.layers.')[1].split('.')[0]
+                    for k in sd if k.startswith(f'{module}.pairformer_stack.layers.')})
+    root = f'diffuser/{scope_name}'
+    C.populate(params, f'{root}/__layer_stack_no_per_layer',
+               C.stack_blocks(lambda i, m=module: C.nest(
+                   'affinity_pairformer', pair_block(sd, f'{m}.pairformer_stack.layers.{i}')),
+                   n_blocks))
+    sc = f'{root}/{module}'
+    g = lambda leaf, m=module: sd[f'{m}.{leaf}']
+    params[sc] = dict(params.get(sc, {}), boundaries=C._arr(g('boundaries')))
+    params[f'{sc}/dist_bin_pairwise_embed'] = {'weights': C._arr(g('dist_bin_pairwise_embed.weight'))}
+    for k in ('s_to_z_prod_in1', 's_to_z_prod_in2', 'z_linear'):
+      params[f'{sc}/{k}'] = {'weights': C.t(g(f'{k}.weight'))}
+    params[f'{sc}/z_norm'] = C.ln(sd, f'{module}.z_norm')
+    pc = 'pairwise_conditioner'
+    params[f'{sc}/{pc}/init_norm'] = C.ln(sd, f'{module}.{pc}.dim_pairwise_init_proj.0')
+    params[f'{sc}/{pc}/init_proj'] = {'weights': C.t(g(f'{pc}.dim_pairwise_init_proj.1.weight'))}
+    for t in (0, 1):
+      C.populate(params, f'{sc}/{pc}/transitions.{t}',
+                 C.transition(sd, f'{module}.{pc}.transitions.{t}', D))
+    heads = f'{module}.affinity_heads'
+    def linear(scope, torch_name):
+      params[f'{sc}/affinity_heads/{scope}'] = {
+          'weights': C.t(sd[f'{heads}.{torch_name}.weight']),
+          'bias': C._arr(sd[f'{heads}.{torch_name}.bias'])}
+    linear('out_mlp0', 'affinity_out_mlp.0')
+    linear('out_mlp2', 'affinity_out_mlp.2')
+    for layer in (0, 2, 4):
+      linear(f'pred_value_{layer}', f'to_affinity_pred_value.{layer}')
+      linear(f'pred_score_{layer}', f'to_affinity_pred_score.{layer}')
+    linear('logits_binary', 'to_affinity_logits_binary')
+  return params
+
+
+def _state_dict(checkpoint):
   import os
+  import torch
   ck = torch.load(os.path.expanduser(str(checkpoint)), map_location='cpu', weights_only=False)
-  sd = {k: v.numpy() for k, v in ck['state_dict'].items() if hasattr(v, 'numpy')}
-  C.write_params_blob(output_dir, 'boltz2.bin.zst', map_boltz2_to_af3(sd))
+  return ck, {k: v.numpy() for k, v in ck['state_dict'].items() if hasattr(v, 'numpy')}
+
+
+def convert_boltz2_weights(checkpoint, output_dir, affinity_checkpoint=None):
+  """Convert a Boltz-2 .ckpt to an AF3-haiku dir (boltz2.bin.zst). Writes the full structure
+  path (map_boltz2_to_af3); the fold path (AF3Runner / test_boltz2_fold) uses init+overlay so
+  the unported heads are init-filled.
+
+  With affinity_checkpoint (boltz2_aff.ckpt) the affinity head is appended (map_affinity). That
+  checkpoint must carry the same structure weights as `checkpoint` - it does for the released pair
+  - because a port runs the affinity pass on this blob's trunk; a mismatch is refused rather than
+  folded with the wrong trunk."""
+  _, sd = _state_dict(checkpoint)
+  params = map_boltz2_to_af3(sd)
+  if affinity_checkpoint is not None:
+    ck_aff, sd_aff = _state_dict(affinity_checkpoint)
+    hp = ck_aff.get('hyper_parameters', {})
+    if hp.get('affinity_mw_correction'):
+      raise SystemExit(f'{affinity_checkpoint}: affinity_mw_correction is set; only the plain value is mapped')
+    shared = [k for k in sd_aff if k in sd]
+    if not shared:
+      raise SystemExit(f'{affinity_checkpoint}: no tensor in common with {checkpoint}')
+    differ = [k for k in shared if sd_aff[k].shape != sd[k].shape or not np.array_equal(sd_aff[k], sd[k])]
+    if differ:
+      raise SystemExit(f'{affinity_checkpoint}: {len(differ)} structure tensors differ from {checkpoint} '
+                       f'(first: {differ[0]}) - the affinity pass would run a different trunk')
+    map_affinity(sd_aff, params)
+  C.write_params_blob(output_dir, 'boltz2.bin.zst', params)
   return output_dir
 
 
