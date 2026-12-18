@@ -70,6 +70,11 @@ class RegistryTest(parameterized.TestCase):
     self.assertEqual(config.evoformer.pair_channel, pair_channel)
     self.assertEqual(config.evoformer.msa_channel, msa_channel)
 
+  def test_opendde_v2_chunk_specs(self):
+    gc = model_registry.get('opendde_v2').configure(af3_model.Model.Config()).global_config
+    self.assertEqual(gc.pair_transition_shard_spec, ((2048, None), (None, 512)))
+    self.assertEqual(gc.pair_attention_chunk_size, ((1536, 128), (2048, 32), (None, 8)))
+
   def test_only_alphafold3_uses_af3s_hardcoded_fourier_embedding(self):
     """Every ported family carries a TRAINED Fourier noise embedding.
 
