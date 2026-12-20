@@ -22,6 +22,7 @@ import copy
 import dataclasses
 import datetime
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -144,6 +145,40 @@ class PipelineTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, 'set only partially'):
       data_pipeline.process_protein_chain(protein_chain)
+
+  @parameterized.named_parameters(('ordinary', False), ('annotated', True))
+  def test_msa_search_with_supplied_templates_is_annotated_only(self, annotated):
+    data_pipeline = pipeline.DataPipeline(self.data_pipeline_config)
+    targets = (
+        folding_input.Template(mmcif='target', query_to_template_map={},
+                               coordinate_target=annotated),
+        folding_input.Template(mmcif='supplied', query_to_template_map={}),
+    )
+    chain = folding_input.ProteinChain(
+        id='A', sequence='TST', ptms=[], templates=targets,
+        unpaired_msa=None, paired_msa=None)
+    fold_input = folding_input.Input(
+        name='template_search', chains=(chain,), rng_seeds=(1,),
+        bonds_are_topology=annotated)
+    empty_msa = msa.Msa.from_empty(
+        query_sequence=chain.sequence, chain_poly_type=mmcif_names.PROTEIN_CHAIN)
+    with mock.patch.object(
+        pipeline, '_get_protein_msa_and_templates',
+        return_value=(empty_msa, empty_msa, None),
+    ) as search:
+      if not annotated:
+        with self.assertRaisesRegex(ValueError, 'set only partially'):
+          data_pipeline.process(fold_input)
+        search.assert_not_called()
+        return
+      processed = data_pipeline.process(fold_input).protein_chains[0]
+    search.assert_called_once()
+    self.assertFalse(search.call_args.kwargs['run_template_search'])
+    self.assertEqual(processed.unpaired_msa, empty_msa.to_a3m())
+    self.assertEqual(processed.paired_msa, empty_msa.to_a3m())
+    self.assertLen(processed.templates, len(targets))
+    for supplied, preserved in zip(targets, processed.templates, strict=True):
+      self.assertIs(supplied, preserved)
 
   @parameterized.named_parameters(
       ('empty', ''), ('nonempty', '>query\nGGG\n>alignment1\nG-G\n')

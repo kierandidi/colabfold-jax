@@ -225,6 +225,46 @@ class ModifiedResidueTest(absltest.TestCase):
     np.testing.assert_array_equal(out['is_modified'], [0, 1])
 
 
+  def test_intellifold_modified_letters_use_the_authored_ccd(self):
+    for code in ('SEP', 'RFDCUSTOM'):
+      for letter, restype in ((None, 15 if code == 'SEP' else 20),
+                             ('A', 0), ('c', 4), ('?', 20), ('.', 20),
+                             ('X', 20), ('AR', 20), ("''", 20)):
+        with self.subTest(code=code, letter=letter):
+          fold = _FoldInput([_Chain('A', [(code, 2)]), _Chain('B')])
+          fold.user_ccd = (f'data_{code}\n_chem_comp.one_letter_code {letter}\n'
+                           if letter is not None else None)
+          batch = _token_batch([1, 1, 1, 2], [1, 2, 2, 1], [5, 6, 6, 8])
+          model_features._modified_restype_protein_letter(batch, fold)
+          expected = np.array([5, restype, restype, 8])
+          np.testing.assert_array_equal(batch['aatype'], expected)
+          np.testing.assert_array_equal(batch['msa'], expected[None])
+          np.testing.assert_array_equal(batch['profile'], np.eye(31)[expected])
+
+  def test_boltz_modified_bonds_use_the_authored_ccd(self):
+    for code in ('SEP', 'RFDCUSTOM'):
+      for order, aromatic, kind in ((None, 'N', 2 if code == 'SEP' else 0),
+                                    ('DOUB', 'N', 3), ('TRIP', 'N', 4),
+                                    ('SING', 'Y', 5)):
+        with self.subTest(code=code, order=order, aromatic=aromatic):
+          fold = _FoldInput([_Chain('A', [(code, 2)]), _Chain('B')])
+          fold.user_ccd = (f'data_{code}\n_chem_comp_bond.atom_id_1 N\n'
+                           f'_chem_comp_bond.atom_id_2 CA\n'
+                           f'_chem_comp_bond.value_order {order}\n'
+                           f'_chem_comp_bond.pdbx_aromatic_flag {aromatic}\n'
+                           if order is not None else None)
+          batch = _token_batch([1, 1, 2], [1, 2, 1])
+          batch['ref_mask'] = np.ones((3, 2), bool)
+          batch['ref_atom_name_chars'] = np.tile(
+              [[ord(c) - 32 for c in name.ljust(4)] for name in ('N', 'CA')],
+              (3, 1, 1))
+          key = 'token_atoms_to_pseudo_beta:gather_idxs'
+          batch[key] = np.array([1, 3, 5])
+          model_features._modified_self_bonds(batch, fold)
+          np.testing.assert_array_equal(batch['self_bond_type'], [0, kind, 0])
+          np.testing.assert_array_equal(batch[key], [1, 2 if kind else 3, 5])
+
+
 class EmptyTemplateGapTest(absltest.TestCase):
 
   def test_protenix_empty_slot_is_per_chain_before_template_padding(self):

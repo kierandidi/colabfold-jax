@@ -303,7 +303,7 @@ def _polymer_residues(ccd, kind, sequence, mods):
 
 def _entities(fold_input):
   """BioEmu2 entities from AF3 chains: [(kind, payload, [chain ids])], in order."""
-  bonds = fold_input.bonded_atom_pairs or []
+  bonds = fold_input.covalent_bond_pairs
   bonded = {a[0] for pair in bonds for a in pair}
   ents, index = [], {}
   for ch in fold_input.chains:
@@ -334,17 +334,18 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
 
   smiles_templates: {chain id: Template} to use instead of a fresh RDKit draw
   (the parity harness passes the vendor's own draw here). atom keys are
-  (chain id, 1-based residue index, atom name) for every real atom, in order --
+  (chain id, authored residue id, atom name) for every real atom, in order --
   how an output is mapped back onto the structure. return_topology adds a third
   value: the per-atom topology steering builds its tables from (see
   pipeline/bioemu2_steering.py).
   """
   smiles_templates = smiles_templates or {}
-  bonds = fold_input.bonded_atom_pairs or []
+  bonds = fold_input.covalent_bond_pairs
   feats = {k: [] for k in ('template_coords', 'element', 'charge', 'name_encoding',
                            'residue_idx', 'token_idx_at_atom', 'mol_type', 'residue_type')}
   tok = {k: [] for k in ('asym_id', 'entity_id', 'sym_id', 'centre')}
   bond_index, atom_keys, chain_info = [], [], []
+  model_residue_indices = []
   labels, ligand_ccd = [], {}
   n_atoms = n_tokens = n_res = 0
   chain_order = []
@@ -379,6 +380,9 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
       if kind == 'ccd':
         ligand_ccd[len(chain_order) - 1] = payload
       chain_tokens_start = n_tokens
+      numbering = (fold_input.residue_numbering or {}).get(ch.id, range(1, len(residues) + 1))
+      model_origin = fold_input.model_residue_id(ch.id, numbering[0])
+      residue_offset = n_res
       for r_local, res in enumerate(residues):
         labels.extend([res.label] * len(res.t.names))
         t = res.t
@@ -388,6 +392,9 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
         feats['charge'].append(t.charge)
         feats['name_encoding'].append(np.array([encode_atom_name(x) for x in t.names], np.int64))
         feats['residue_idx'].append(np.full(n, n_res, np.int64))
+        model_residue_indices.append(np.full(
+            n, residue_offset + fold_input.model_residue_id(ch.id, numbering[r_local]) - model_origin,
+            np.int64))
         feats['mol_type'].append(np.full(n, mol, np.int64))
         feats['residue_type'].append(np.full(n, res.restype, np.int64))
         # a standard residue is built with no bonds at all; only atom-token
@@ -402,7 +409,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
           feats['token_idx_at_atom'].append(np.full(n, n_tokens, np.int64))
           tok['centre'].append(n_atoms + t.names.index(res.centre))
           n_tokens += 1
-        atom_keys.extend((ch.id, r_local + 1, name) for name in t.names)
+        atom_keys.extend((ch.id, numbering[r_local], name) for name in t.names)
         n_atoms += n
         n_res += 1
       nt = n_tokens - chain_tokens_start
@@ -413,22 +420,31 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   f = {k: np.concatenate(v) for k, v in feats.items()}
   f['template_coords'] = f['template_coords'].astype(np.float32)
   centre = np.array(tok['centre'], np.int64)
+  model_residue_indices = np.concatenate(model_residue_indices)
 
-  # declared covalent bonds (System.bonds -> _add_extra_covalent_bonds)
+  # Sequence backbone links are implicit in the vendor's neural features.
+  # Keep the complete declared topology separately for physicality/steering.
+  from alphafold3.model.pipeline.model_features import _restraint_bond_pairs
+  neural_pairs = set(_restraint_bond_pairs(fold_input, implicit_nucleic=True))
+  neural_bonds = list(bond_index)
   key_index = {k: i for i, k in enumerate(atom_keys)}
-  for (c1, r1, a1), (c2, r2, a2) in bonds:
-    bond_index.append(np.array([[key_index[(c1, r1, a1)]], [key_index[(c2, r2, a2)]]], np.int64))
+  for a, b in bonds:
+    edge = np.array([[key_index[a]], [key_index[b]]], np.int64)
+    bond_index.append(edge)
+    if (a, b) in neural_pairs:
+      neural_bonds.append(edge)
   bond_index = np.concatenate(bond_index, 1) if bond_index else np.zeros((2, 0), np.int64)
+  neural_bonds = np.concatenate(neural_bonds, 1) if neural_bonds else np.zeros((2, 0), np.int64)
 
   T = n_tokens
   token_bonds = np.zeros((T, T), np.float32)
-  tb = f['token_idx_at_atom'][bond_index]
+  tb = f['token_idx_at_atom'][neural_bonds]
   token_bonds[tb[0], tb[1]] = 1
   token_bonds = np.clip(token_bonds + token_bonds.T, 0, 1)
 
   out = {
       'res_type': f['residue_type'][centre],
-      'residue_index': f['residue_idx'][centre],
+      'residue_index': model_residue_indices[centre],
       'asym_id': np.array(tok['asym_id'], np.int64),
       'entity_id': np.array(tok['entity_id'], np.int64),
       'sym_id': np.array(tok['sym_id'], np.int64),
@@ -468,6 +484,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   topology = {
       'names': [k[2] for k in atom_keys], 'labels': labels, 'element': f['element'],
       'residue_idx': f['residue_idx'], 'mol_type': f['mol_type'], 'residue_type': f['residue_type'],
+      'model_residue_idx': model_residue_indices,
       'token_idx_at_atom': f['token_idx_at_atom'], 'atom_asym': np.array(tok['asym_id'], np.int64)[
           f['token_idx_at_atom']], 'asym_id': out['asym_id'][:T], 'entity_id': out['entity_id'][:T],
       'bond_index': bond_index, 'ligand_ccd': ligand_ccd, 'n_pad': out['template_coords'].shape[0]}

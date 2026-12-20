@@ -20,8 +20,13 @@ stays untouched and stock AlphaFold 3 is byte-identical to before.
 from __future__ import annotations
 
 import os
+import warnings
 
 import numpy as np
+from alphafold3.common import ccd_coordination
+from alphafold3.common import folding_input as input_lib
+from alphafold3.constants import decoded_ccd
+from alphafold3.constants import residue_names
 
 
 def _key_window(batch, policy, k_size=None, prefix=''):
@@ -685,6 +690,20 @@ def _ligand_residue_restype(batch, fold_input):
   return batch
 
 
+def _chain_sequence_indices(fold_input, chain, residue_ids):
+  """Authored batch residue IDs -> zero-based query/MSA columns."""
+  numbering = (getattr(fold_input, 'residue_numbering', None) or {}).get(chain.id)
+  if numbering is None:
+    return np.asarray(residue_ids, dtype=np.int64) - 1
+  indices = {int(residue): i for i, residue in enumerate(numbering)}
+  return np.asarray([indices[int(residue)] for residue in residue_ids], dtype=np.int64)
+
+
+def _authored_residue_id(fold_input, chain, position):
+  numbering = (getattr(fold_input, 'residue_numbering', None) or {}).get(chain.id)
+  return int(position) if numbering is None else int(numbering[int(position) - 1])
+
+
 def _chai_msa(batch, fold_input):
   """chai-1's MSA inputs where AF3's differ, once any chain has an alignment.
 
@@ -721,7 +740,7 @@ def _chai_msa(batch, fold_input):
     sel = np.flatnonzero(asym == group) if group is not None else np.array([], int)
     if isinstance(chain, fi.Ligand) or not sel.size:
       continue
-    col = resi[sel] - 1
+    col = _chain_sequence_indices(fold_input, chain, resi[sel])
     rows, heads = [], []
     if isinstance(chain, fi.ProteinChain):
       for a3m in (chain.paired_msa, chain.unpaired_msa):
@@ -1224,7 +1243,7 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
     flag[:, sel] = np.asarray([p[i] for p in is_paired], np.float32)[:, None]
     if i not in seqs:
       continue
-    col = resi[sel] - 1
+    col = _chain_sequence_indices(fold_input, fold_input.chains[i], resi[sel])
     idx = np.asarray([p[i] for p in pairing])
     kept = (dict(enumerate(parse(q)[1] for _, q in seqs[i])) if if2
             else _boltz_surviving_deletions([parse(q)[1] for _, q in seqs[i]]))
@@ -1416,7 +1435,7 @@ def _rf3_msa(batch, fold_input):
     sel = np.flatnonzero(real & (asym == grp) & ~atomised)
     if not sel.size:
       continue                  # every residue atomised: a ligand to atomworks, no MSA columns (msa.py:671-674)
-    col = resi[sel] - 1
+    col = _chain_sequence_indices(fold_input, fold_input.chains[i], resi[sel])
     for r, (tok, d, pad, pair) in enumerate(entity_rows[key], start=1):
       if tok.size > col.max():
         msa[r, sel], dele[r, sel] = tok[col], d[col]
@@ -1492,7 +1511,8 @@ def _unresolved_leaving_atoms(batch, fold_input):
   """
   from alphafold3.constants import chemical_components, mmcif_names
   from alphafold3.model.pipeline import structure_cleaning
-  pairs = getattr(fold_input, 'bonded_atom_pairs', None) or ()
+  pairs = getattr(fold_input, 'covalent_bond_pairs',
+                  getattr(fold_input, 'bonded_atom_pairs', None)) or ()
   layout = batch.get('token_atoms_layout')
   if not pairs or layout is None or 'pred_dense_atom_mask' not in batch:
     return batch
@@ -1739,7 +1759,7 @@ def _protein_lm_indices(batch, fold_input=None):
 
   Towers concatenate one row per protein residue in input-chain order. Cleaning
   can reorder or remove chains, and atomisation repeats a residue across tokens.
-  Resolve both by chain ID and 1-based residue index. Without fold_input, retain
+  Resolve both by chain ID and input residue numbering. Without fold_input, retain
   the legacy contract: LM residues already follow the batch's chain order.
   """
   idxs = np.flatnonzero(np.asarray(batch['is_protein']).astype(bool))
@@ -1760,17 +1780,17 @@ def _protein_lm_indices(batch, fold_input=None):
     length = len(chain.sequence)
     group = asym_of.get(str(chain.id))
     if group is not None:
-      sources[group] = (offset, length)
+      numbering = (fold_input.residue_numbering or {}).get(chain.id, range(1, length + 1))
+      sources[group] = {int(residue): offset + i for i, residue in enumerate(numbering)}
     # Dropped chains still occupy rows in the tower's concatenated output.
     offset += length
   order = []
   for group, residue in zip(asym.tolist(), resi.tolist()):
     if group not in sources:
       raise ValueError(f'no input protein chain for batch asym_id {group}')
-    start, length = sources[group]
-    if not 1 <= residue <= length:
-      raise ValueError(f'residue {residue} outside input protein chain of length {length}')
-    order.append(start + residue - 1)
+    if residue not in sources[group]:
+      raise ValueError(f'residue {residue} absent from input protein chain {group}')
+    order.append(sources[group][residue])
   return idxs, np.asarray(order, np.int64), offset
 
 
@@ -2089,7 +2109,11 @@ def _ligand_bonded_residues(fold_input, rule=True):
     from alphafold3.constants import chemical_components
     ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   out = set()
-  for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
+  # RF3 follows the supplied-AtomArray path (all retained adjacency); OF3's
+  # parser excludes coordination before its modified-residue tokenization.
+  pairs = (getattr(fold_input, 'covalent_bond_pairs', fold_input.bonded_atom_pairs)
+           if rule == 'of3' else fold_input.bonded_atom_pairs)
+  for a, b in pairs or ():
     if (a[0] in polymers) != (b[0] in polymers):
       poly, lig = (a, b) if a[0] in polymers else (b, a)
       if rule == 'of3' and _ligand_atom_element(fold_input, ccd, lig) not in _OF3_NONMETALS:
@@ -2121,10 +2145,15 @@ def _entity_keys(fold_input, rule):
 def _unknown_residues(fold_input):
   """(chain_id, res_id) of every unknown amino acid (X) in a protein chain."""
   from alphafold3.common import folding_input as fi
+  numbering = fold_input.residue_numbering or {}
   out = set()
   for chain in fold_input.chains:
     if isinstance(chain, fi.ProteinChain):
-      out.update((str(chain.id), i + 1) for i, c in enumerate(chain.sequence) if c == 'X')
+      nums = numbering.get(chain.id)
+      out.update(
+          (str(chain.id), int(nums[i]) if nums is not None else i + 1)
+          for i, c in enumerate(chain.sequence) if c == 'X'
+      )
   return frozenset(out)
 
 
@@ -2133,7 +2162,9 @@ def _mse_residues(fold_input):
   knows only the 20 standard amino acids (helixfold3: pipeline_aa_utils atomises everything outside STANDARD_LIST)
   gives it one token per atom."""
   from alphafold3.common import folding_input as fi
-  return frozenset((str(c.id), int(pos)) for c in fold_input.chains if isinstance(c, fi.ProteinChain)
+  numbering = fold_input.residue_numbering or {}
+  return frozenset((str(c.id), int(numbering[c.id][pos - 1]) if c.id in numbering else int(pos))
+                   for c in fold_input.chains if isinstance(c, fi.ProteinChain)
                    for name, pos in c.ptms if name == 'MSE')
 
 
@@ -2287,7 +2318,8 @@ def _free_residues_as_polymers(fold_input):
   """
   global FREE_RESIDUE_CHAINS
   from alphafold3.common import folding_input as fi
-  bonded = {str(e[0]) for pair in (getattr(fold_input, 'bonded_atom_pairs', None) or ()) for e in pair}
+  pairs = getattr(fold_input, 'covalent_bond_pairs', fold_input.bonded_atom_pairs)
+  bonded = {str(e[0]) for pair in (pairs or ()) for e in pair}
   chains, free = [], set()
   for c in fold_input.chains:
     code = c.ccd_ids[0] if isinstance(c, fi.Ligand) and c.ccd_ids and len(c.ccd_ids) == 1 else None
@@ -2341,7 +2373,21 @@ def _free_residue_msa(batch, unk=20):
   return batch
 
 
-def prepare_input(fold_input, spec):
+def _check_input_conditioning(fold_input, spec):
+  """Warn about unused JSON MSAs without changing model-specific context."""
+  if fold_input.bonds_are_topology:
+    check_constraints_supported(fold_input, spec)
+    return
+  check_templates_supported(fold_input, spec)
+  for chain in fold_input.chains:
+    if isinstance(chain, input_lib.RnaChain) and chain.unpaired_msa and 'rna' not in spec.msa_chain_types:
+      warnings.warn(f'{spec.name} ignores supplied RNA MSAs on JSON inputs', UserWarning, stacklevel=3)
+    elif (isinstance(chain, input_lib.ProteinChain) and 'protein' not in spec.msa_chain_types
+          and (chain.unpaired_msa or chain.paired_msa)):
+      warnings.warn(f'{spec.name} ignores supplied protein MSAs on JSON inputs', UserWarning, stacklevel=3)
+
+
+def prepare_input(fold_input, spec, *, ccd=None):
   """The input-side conventions, applied before featurisation: a copy of `fold_input` as the model's featuriser sees it.
 
   dedupe_unpaired_msa: the protenix featuriser deduplicates each protein chain's unpaired MSA, ignoring insertions,
@@ -2361,6 +2407,11 @@ def prepare_input(fold_input, spec):
   'chai' -- OXT/OXT' off every non-standard amino acid, OP3 kept on every non-standard nucleotide (chai);
   process-wide like ccd_unk, applied by the pipeline before tokenising.
   """
+  ccd_coordination.validate_model_input(
+      fold_input,
+      ccd if ccd is not None else decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd),
+  )
+  _check_input_conditioning(fold_input, spec)
   knobs = spec.featurise
   from alphafold3.model import features as af3_features
   from alphafold3.structure import chemical_components as struc_chem_comps
@@ -2498,7 +2549,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   own conformer draw for a SMILES ligand.
   """
   import os
-  from alphafold3.constants import chemical_components
+  from alphafold3.constants import decoded_ccd
   from alphafold3.model import features as _features
   from alphafold3.model.pipeline import bioemu2_features as bf
   if fold_input is None:
@@ -2508,7 +2559,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   mode = bf.mode()
   lay = _features._unwrap(batch.get('token_atoms_layout'))
   n_af3 = lay.atom_name.shape[0]
-  ccd = chemical_components.Ccd(user_ccd=fold_input.user_ccd)
+  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   contacts = (bf.load_contacts(os.environ['BIOEMU2_CONTACTS'])
               if os.environ.get('BIOEMU2_CONTACTS') else None)
   if fold_input.constraints:
@@ -2674,7 +2725,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('drop_atoms'):
     _drop_atoms_by_name(batch, knobs['drop_atoms'])
   if knobs.get('ccd_leaving_atoms'):
-    _check_ccd_leaving(batch, fold_input, polymer_only=knobs['ccd_leaving_atoms'] == 'polymer')
+    _check_ccd_leaving(batch, fold_input, polymer_only=knobs['ccd_leaving_atoms'] == 'polymer',
+                       implicit_backbone=knobs.get('drop_inner_terminal_atoms') == 'keep_all')
   if knobs.get('std_conformers'):
     from alphafold3.constants import chai1_conformers
     _override_ref_conformers(batch, chai1_conformers.as_conformers())
@@ -2843,7 +2895,11 @@ def _modified_restype_protein_unknown(batch, fold_input, nucleic_unknown=False):
     if grp is None:
       continue                  # the cleaning dropped this chain
     for _code, residue in mods:
-      aatype[(asym == grp) & (resi == int(residue))] = 30 if nucleic else 20   # protein UNK
+      numbering = (fold_input.residue_numbering or {}).get(chain.id)
+      rid = int(residue) if numbering is None else numbering[int(residue) - 1]
+      parent = dict(fold_input.residue_type_aliases).get(_code, _code)
+      value = residue_names.POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP.get(parent, 30 if nucleic else 20)
+      aatype[(asym == grp) & (resi == rid)] = value
   batch['aatype'] = aatype
   return batch
 
@@ -2955,7 +3011,7 @@ def _modified_restype_protein_letter(batch, fold_input):
   dna_mod).
   """
   from alphafold3.constants import decoded_ccd
-  ccd = decoded_ccd.get_ccd()
+  ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   letters = 'ARNDCQEGHILKMFPSTWYV'
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
@@ -2972,8 +3028,8 @@ def _modified_restype_protein_letter(batch, fold_input):
     for code, residue in mods:
       entry = ccd.get(code) or {}
       one = (entry.get('_chem_comp.one_letter_code') or ['X'])[0].upper()
-      restype = letters.index(one) if one in letters else 20   # protein UNK
-      toks = np.flatnonzero((asym == grp) & (resi == int(residue)))
+      restype = letters.index(one) if len(one) == 1 and one in letters else 20   # protein UNK
+      toks = np.flatnonzero((asym == grp) & (resi == _authored_residue_id(fold_input, chain, residue)))
       aatype[toks] = restype
       if msa is not None:
         msa[0, toks] = restype
@@ -2998,7 +3054,7 @@ def _modified_self_bonds(batch, fold_input):
   that pair until this.
   """
   from alphafold3.constants import decoded_ccd
-  ccd = decoded_ccd.get_ccd()
+  ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   asym_of = _chain_asym_ids(batch, fold_input)
   code_of = {}
   for chain in fold_input.chains:
@@ -3008,7 +3064,7 @@ def _modified_self_bonds(batch, fold_input):
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
     for code, residue in mods:
-      code_of[(grp, int(residue))] = code
+      code_of[(grp, _authored_residue_id(fold_input, chain, residue))] = code
   residue_index = np.asarray(batch['residue_index'])
   asym_id = np.asarray(batch['asym_id'])
   chars = np.asarray(batch['ref_atom_name_chars'])
@@ -3175,7 +3231,7 @@ def _modified_residue_positions(fold_input, asym_of):
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
     for _code, residue in mods:
-      positions.add((grp, int(residue)))
+      positions.add((grp, _authored_residue_id(fold_input, chain, residue)))
   return positions
 
 
@@ -3369,8 +3425,9 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
             for a, b in (getattr(fold_input, 'bonded_atom_pairs', None) or ())}
   wanted = []
   keys = list(residues)
+  position = fold_input.model_residue_id if fold_input is not None else lambda c, r: r
   for first, second in zip(keys, keys[1:]):
-    if first[0] != second[0] or second[1] != first[1] + 1:
+    if first[0] != second[0] or position(*second) != position(*first) + 1:
       continue                              # different chain, or a numbering gap
     (name_a, atoms_a), (name_b, atoms_b) = residues[first], residues[second]
     # esm counts a residue as atom-tokenised by its restype being protein UNK, so
@@ -3424,7 +3481,13 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
 
 def _ligand_bonded_units(batch, fold_input):
   """atomworks moves a residue it atomises for a ligand bond into the ligand's pn_unit: its tokens take the ligand's
-  asym_id, keep their entity, and are the entity's next copy (sym_id)."""
+  asym_id, keep their entity, and are the entity's next copy (sym_id).
+
+  Keep all retained adjacency here, matching RF3's supplied-AtomArray path:
+  InferenceInput.from_atom_array -> AnnotateCovalentModifications -> AtomWorks'
+  flag_and_reassign_covalent_modifications (no bond-type filter). See the
+  annotated-CIF documentation for the distinct native file-parser policy.
+  """
   from alphafold3.model import features as af3_features
   atomized = af3_features.ATOMIZED_RESIDUES
   layout = batch.get('token_atoms_layout')
@@ -3436,9 +3499,11 @@ def _ligand_bonded_units(batch, fold_input):
   asym, entity, sym = (np.array(batch[k]) for k in ('asym_id', 'entity_id', 'sym_id'))
   asym_of = {c: int(asym[np.flatnonzero(chain == c)[0]]) for c in set(chain) if c}
   new_sym = {}
+  ligands = {str(c.id) for c in fold_input.chains if isinstance(c, input_lib.Ligand)}
   for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
     poly, lig = (a, b) if (str(a[0]), int(a[1])) in atomized else (b, a)
-    if (str(poly[0]), int(poly[1])) not in atomized or str(lig[0]) not in asym_of:
+    # Backbone neighbors do not move an atomized residue into a ligand unit.
+    if (str(poly[0]), int(poly[1])) not in atomized or str(lig[0]) not in ligands or str(lig[0]) not in asym_of:
       continue
     toks = np.flatnonzero((chain == str(poly[0])) & (res == int(poly[1])))
     if not len(toks):
@@ -3562,6 +3627,42 @@ def _filter_continuous_polymer_bonds(batch, fold_input):
     batch[f'{prefix}:gather_mask'] = mask
 
 
+def _restraint_bond_pairs(fold_input, *, implicit_nucleic=False):
+  """Project annotated topology to added restraints without changing the graph."""
+  pairs = getattr(fold_input, 'bonded_atom_pairs', None) or ()
+  kinds = getattr(fold_input, 'bonded_atom_types', None) or ('covale',) * len(pairs)
+  if not pairs or not fold_input.bonds_are_topology:
+    return tuple(pair for pair, kind in zip(pairs, kinds, strict=True) if kind == 'covale')
+  positions, standard = {}, {}
+  chains = tuple(fold_input.protein_chains)
+  if implicit_nucleic:
+    chains += (*fold_input.rna_chains, *fold_input.dna_chains)
+  for chain in chains:
+    protein = isinstance(chain, input_lib.ProteinChain)
+    letters = (residue_names.PROTEIN_TYPES_ONE_LETTER if protein else
+               'ACGU' if isinstance(chain, input_lib.RnaChain) else 'ACGT')
+    numbers = (fold_input.residue_numbering or {}).get(chain.id, range(1, len(chain.sequence) + 1))
+    modified = {position for _, position in (chain.ptms if protein else chain.modifications)}
+    for position, (number, letter) in enumerate(zip(numbers, chain.sequence, strict=True), 1):
+      key = (chain.id, int(number))
+      positions[key] = position
+      if position not in modified and letter in letters:
+        standard[key] = ('C', 'N') if protein else ("O3'", 'P')
+  orders = fold_input.bonded_atom_orders or ('?',) * len(pairs)
+  retained = []
+  for (a, b), order, kind in zip(pairs, orders, kinds, strict=True):
+    if kind != 'covale':
+      continue
+    ka, kb = tuple(a[:2]), tuple(b[:2])
+    if ka in standard and kb in standard and a[0] == b[0] and order == 'sing':
+      left, right = sorted((a, b), key=lambda atom: positions[tuple(atom[:2])])
+      if (standard[ka] == standard[kb] == (left[2], right[2])
+          and positions[tuple(right[:2])] == positions[tuple(left[:2])] + 1):
+        continue
+    retained.append((a, b))
+  return tuple(retained)
+
+
 def _declared_polymer_bonds(batch, fold_input, rule='all'):
   """bondedAtomPairs that AF3 does not featurise, as token bonds, by the vendor's own rule.
 
@@ -3581,11 +3682,23 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   rule = 'all' if rule is True else rule
   if rule == 'discontinuous' and fold_input is not None:
     _filter_continuous_polymer_bonds(batch, fold_input)
-  pairs_in = getattr(fold_input, 'bonded_atom_pairs', None) if fold_input is not None else None
+  if rule in ('all', 'esm'):
+    # Sequence builders leave ordinary RNA/DNA connectivity implicit.
+    # Serializing a structure's topology must not add those bonds as restraints.
+    pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
+  elif rule == 'discontinuous':
+    # Protenix/Mol1/OpenDDE explicitly exclude struct_conn metalc in their parsers.
+    pairs_in = getattr(fold_input, 'covalent_bond_pairs',
+                       getattr(fold_input, 'bonded_atom_pairs', None))
+  else:
+    # RF3 uses all retained bond adjacency, including coordination.
+    pairs_in = getattr(fold_input, 'bonded_atom_pairs', None)
   layout = batch.get('token_atoms_layout')
   if not pairs_in or layout is None:
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  covalent_pairs = {frozenset(pair) for pair in (
+      getattr(fold_input, 'covalent_bond_pairs', pairs_in) or ())} if rule == 'ligand' else set()
   polymers = {c.id for c in fold_input.chains if type(c).__name__ in ('ProteinChain', 'RnaChain', 'DnaChain')}
   standard = _standard_residue_names()
   ref_mask = np.asarray(batch['ref_mask']).astype(bool)
@@ -3597,32 +3710,44 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
   pairs = []
   for a, b in pairs_in:
     a, b = tuple(a), tuple(b)
+    extra_retained_edge = rule == 'ligand' and frozenset((a, b)) not in covalent_pairs
     poly_a, poly_b = a[0] in polymers, b[0] in polymers
     if poly_a and poly_b:
-      if rule == 'ligand' and all(res_name.get((str(p[0]), int(p[1]))) in standard for p in (a, b)):
+      if rule == 'ligand' and all(
+          res_name.get((str(p[0]), int(p[1]))) in standard
+          and (str(p[0]), int(p[1])) not in features.ATOMIZED_RESIDUES
+          for p in (a, b)):
         continue                            # rf3: kept only from an atomised (non-standard) residue
-      if rule == 'discontinuous' and a[0] == b[0] and abs(int(a[1]) - int(b[1])) <= 1:
+      if (rule == 'discontinuous' and a[0] == b[0]
+          and abs(fold_input.model_residue_id(a[0], int(a[1]))
+                  - fold_input.model_residue_id(b[0], int(b[1]))) <= 1):
         continue                            # adjacent residues: protenix leaves the link to the chain
     elif poly_a or poly_b:
       poly = a if poly_a else b
-      if res_name.get((str(poly[0]), int(poly[1]))) in standard:
+      if (res_name.get((str(poly[0]), int(poly[1]))) in standard
+          and not (extra_retained_edge and (str(poly[0]), int(poly[1])) in features.ATOMIZED_RESIDUES)):
         continue                            # AF3 featurises a standard residue's bond to a ligand itself
-    else:
+    elif not extra_retained_edge:
       continue                              # ligand-ligand: AF3's own
+    # RF3's supplied graph also retains coordination, which AF3's covalent-only
+    # gathers omit, including ligand-ligand and atomized standard-residue edges.
     ta, tb = token_of.get(a), token_of.get(b)
     if ta is not None and tb is not None and ta != tb:
       pairs.append((ta, tb))
   return _add_token_bonds(batch, pairs, features.BOND_ORDER_COVALENT)
 
 
-def _check_ccd_leaving(batch, fold_input, polymer_only=False):
+def _check_ccd_leaving(batch, fold_input, polymer_only=False, implicit_backbone=False):
   """Warn if a declared bond's CCD leaving atom is still in the layout: the featuriser has to drop it before
   tokenising (featurise_input's ccd_leaving_atoms, which an older caller does not pass)."""
   from absl import logging
   from alphafold3.constants import chemical_components
   from alphafold3.model.pipeline import structure_cleaning
 
-  pairs_in = getattr(fold_input, 'bonded_atom_pairs', None) if fold_input is not None else None
+  pairs_in = (getattr(fold_input, 'covalent_bond_pairs', fold_input.bonded_atom_pairs)
+              if fold_input is not None else None)
+  if pairs_in and implicit_backbone and fold_input.bonds_are_topology:
+    pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
   layout = batch.get('token_atoms_layout')
   if not pairs_in or layout is None:
     return
@@ -3646,10 +3771,12 @@ def _declared_bond_feature(batch, fold_input):
   """chai-1's TokenBondRestraint: a (tokens, tokens) 0/1 matrix with [left, right] = 1 for each declared bond, every
   kind (polymer-polymer, residue-ligand, ligand-ligand), in its declared direction only; nothing else, not even a
   ligand's own bonds. chai-lab fills it from its covalent restraints and glycan strings (chai1.py,
-  get_atom_covalent_bond_pairs_from_constraints) and projects it into both its trunk and its structure pair inputs."""
+  get_atom_covalent_bond_pairs_from_constraints) and projects it into both its trunk and its structure pair inputs.
+  Annotated structures carry topology instead of added restraints: only their known standard backbone links are
+  intrinsic. Keep the complete graph for chemistry/output and omit those links from this projection alone."""
   num = np.asarray(batch['ref_mask']).shape[0]
   out = np.zeros((num, num), np.float32)
-  pairs_in = getattr(fold_input, 'bonded_atom_pairs', None) if fold_input is not None else None
+  pairs_in = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
   layout = batch.get('token_atoms_layout')
   if pairs_in and layout is not None:
     layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
@@ -3665,10 +3792,42 @@ def _declared_bond_feature(batch, fold_input):
   return batch
 
 
+def check_template_features_supported(fold_input, batch):
+  """Refuse annotated template requests the native featurizer skipped."""
+  if not fold_input.bonds_are_topology:
+    return
+  supplied = [c.id for c in fold_input.protein_chains if c.templates]
+  if not supplied:
+    return
+  layout = batch['token_atoms_layout']
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  coverage = np.asarray(batch['template_atom_mask']).any(axis=(0, 2))
+  for chain in supplied:
+    tokens = np.asarray(layout.chain_id[:, 0]) == chain
+    if not coverage[tokens].any():
+      raise ValueError(f'Chain {chain}: supplied templates have no encoded coordinates; '
+                       'the upstream featurizer skips protein chains with four or fewer tokens')
+
+
 def check_constraints_supported(fold_input, spec):
-  """Raise if the input carries pocket/contact `constraints` and `spec`'s model was not trained to read them. Called
-  from apply() and, because callers skip apply() for a model with no featurisation knobs, by run_alphafold too."""
-  if fold_input is None or not getattr(fold_input, 'constraints', ()):
+  """Reject supplied conditioning that the selected model cannot consume."""
+  if fold_input is None:
+    return
+  if fold_input.bonds_are_topology:
+    if not spec.supports_templates and (fold_input.template_search_chains or any(
+        c.templates or c.templates is None for c in fold_input.protein_chains)):
+      raise ValueError(f'{spec.name} has no encoder for supplied structural templates')
+    if 'protein' not in spec.msa_chain_types and any(
+        c.unpaired_msa or c.paired_msa or c.unpaired_msa is None or c.paired_msa is None
+        for c in fold_input.protein_chains):
+      raise ValueError(f'{spec.name} has no encoder for supplied MSAs')
+    if 'rna' not in spec.msa_chain_types and any(
+        c.unpaired_msa or c.unpaired_msa is None for c in fold_input.rna_chains):
+      raise ValueError(f'{spec.name} has no encoder for supplied RNA MSAs')
+  if spec.engine == 'af2':
+    from alphafold3.af2.features import protein_chains
+    protein_chains(fold_input)
+  if not getattr(fold_input, 'constraints', ()):
     return
   knobs = spec.featurise or {}
   if not (knobs.get('constraints') or knobs.get('bioemu2_features')):
@@ -3679,11 +3838,8 @@ def check_constraints_supported(fold_input, spec):
 
 
 def check_templates_supported(fold_input, spec):
-  """Raise if the input carries a template for a model that has no template stack (the ESMFold2 family: template
-  num_layer 0), naming the chain, rather than fold without it in silence -- as colabfold-cpp's cf-ef2 refuses it
-  (809d560). An empty `templates` list is no template."""
-  from alphafold3.model import model_config
-  if fold_input is None or spec.name not in model_config.ESMFOLD2_FAMILY:
+  """Refuse supplied templates for models without a template stack, naming the chain."""
+  if fold_input is None or spec.supports_templates:
     return
   for c in fold_input.chains:
     if getattr(c, 'templates', None):
@@ -3711,12 +3867,16 @@ def _constraint_tokens(batch, fold_input):
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   ref_mask = np.asarray(batch['ref_mask']).astype(bool)
   num = ref_mask.shape[0]
+  sequence_positions = {chain: {residue: i for i, residue in enumerate(numbers, 1)}
+                        for chain, numbers in (fold_input.residue_numbering or {}).items()}
   tokens = [('', 0, set()) for _ in range(num)]
   for t in range(num):
     live = np.nonzero(ref_mask[t])[0]
     if live.size:
       s = live[0]
-      tokens[t] = (str(layout.chain_id[t, s]), int(layout.res_id[t, s]),
+      chain, residue = str(layout.chain_id[t, s]), int(layout.res_id[t, s])
+      residue = sequence_positions.get(chain, {}).get(residue, residue)
+      tokens[t] = (chain, residue,
                    {str(layout.atom_name[t, a]) for a in live})
   ligand = {c.id for c in fold_input.chains if isinstance(c, fi.Ligand)}
   return tokens, ligand

@@ -713,7 +713,7 @@ _FEATURISE = {
                atomized_backbone_bonds=not os.environ.get('AF3_NO_ESM_BACKBONE_BONDS') and 'esm',
                # ...and adds every declared bond, two polymer residues' too (disulfides, head-to-tail): esm 3.4.3
                # prepare_input.py compute_token_bonds, input.covalent_bonds
-               declared_polymer_bonds=True,
+               declared_polymer_bonds='esm',
                # esm prepare_input atomises a modified residue or nucleotide from its CCD minus the CCD leaving atoms
                # unless it ends the chain (FGA: OE2 off, OXT kept), and drops nothing from an unbonded glycan (O1 kept)
                ccd_leaving_atoms=not os.environ.get('AF3_NO_ESM_LEAVING'),
@@ -1223,6 +1223,42 @@ class ModelSpec:
   # name against a tuple -- a name test is the thing that silently admits a new
   # model to the wrong graph.
   engine = 'af3'
+  molecule_types = ('protein', 'rna', 'dna', 'ligand')
+  supports_modified_residues = True
+
+  @property
+  def atomize_nonbackbone_bonds(self):
+    return self.family in ('openfold3', 'openbind0')
+
+  @property
+  def bond_policy(self):
+    """Inter-residue bonds accepted by the annotated-CIF input path."""
+    return 'single' if self.name in ESMFOLD2_VARIANTS else 'explicit'
+
+  @property
+  def supports_templates(self):
+    """Whether supplied structural templates reach this model's graph."""
+    return self.name not in ESMFOLD2_VARIANTS and self.family != 'bioemu2'
+
+  @property
+  def msa_chain_types(self):
+    """Molecule types whose supplied alignments this model consumes."""
+    if self.name in ESMFOLD2_VARIANTS and not ESMFOLD2_VARIANTS[self.name]['msa']:
+      return ()
+    protein_only = any(self.featurise.get(knob) for knob in (
+        'bioemu2_features', 'chai_msa', 'boltz_msa'))
+    return ('protein',) if protein_only else ('protein', 'rna')
+
+  @property
+  def language_model(self):
+    """Required language tower, or None for models without one."""
+    if self.family == 'chai1':
+      return 'esm2'
+    return ESMFOLD2_VARIANTS.get(self.name, {}).get('esmc')
+
+  @property
+  def has_confidence(self):
+    return self.family != 'bioemu2' and self.name not in model_config.NO_CONFIDENCE_HEAD
 
   def __init__(self, name, full_fat=False, trained_fourier=None,
                weights_repo=_WEIGHTS_REPO, weights_file=None,
@@ -1395,6 +1431,14 @@ class AF2Spec:
   __slots__ = ('name', 'model_type', 'weights_licence', 'weights_source')
 
   engine = 'af2'
+  molecule_types = ('protein',)
+  supports_modified_residues = False
+  bond_policy = 'implicit_peptide'
+  supports_templates = True
+  msa_chain_types = ('protein',)
+  language_model = None
+  has_confidence = True
+  atomize_nonbackbone_bonds = False
 
   # AF2 declares no featurisation conventions: it reads the batch the AF3
   # featuriser produces (alphafold3.af2.features.from_af3_batch) rather than

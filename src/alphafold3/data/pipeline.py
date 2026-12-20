@@ -468,15 +468,19 @@ class DataPipeline:
     self._pdb_database_path = data_pipeline_config.pdb_database_path
 
   def process_protein_chain(
-      self, chain: folding_input.ProteinChain
+      self, chain: folding_input.ProteinChain, *,
+      allow_msa_search_with_templates: bool = False,
   ) -> folding_input.ProteinChain:
     """Processes a single protein chain."""
     has_unpaired_msa = chain.unpaired_msa is not None
     has_paired_msa = chain.paired_msa is not None
     has_templates = chain.templates is not None
 
-    if not has_unpaired_msa and not has_paired_msa and not chain.templates:
-      # MSA None - search. Templates either [] - don't search, or None - search.
+    if (not has_unpaired_msa and not has_paired_msa
+        and (not chain.templates or allow_msa_search_with_templates)):
+      # Annotated inputs may retain supplied targets while searching for MSAs.
+      # Ordinary JSON keeps upstream's complete custom-field validation.
+
       unpaired_msa, paired_msa, template_hits = _get_protein_msa_and_templates(
           sequence=chain.sequence,
           run_template_search=not has_templates,  # Skip template search if [].
@@ -489,7 +493,7 @@ class DataPipeline:
       )
       unpaired_msa = unpaired_msa.to_a3m()
       paired_msa = paired_msa.to_a3m()
-      templates = [
+      templates = chain.templates if has_templates else [
           folding_input.Template(
               mmcif=struc.to_mmcif(),
               query_to_template_map=hit.query_to_hit_mapping,
@@ -596,7 +600,18 @@ class DataPipeline:
       process_chain_start_time = time.time()
       match chain:
         case folding_input.ProteinChain():
-          processed_chains.append(self.process_protein_chain(chain))
+          if chain.id in fold_input.template_search_chains:
+            search = folding_input.ProteinChain(
+                id=chain.id, sequence=chain._sequence, ptms=chain.ptms, description=chain.description,
+                unpaired_msa=chain.unpaired_msa, paired_msa=chain.paired_msa, templates=None)
+            processed = self.process_protein_chain(search)
+            processed._templates = (*(chain.templates or ()), *(processed.templates or ()))
+            processed_chains.append(processed)
+          else:
+            processed_chains.append(self.process_protein_chain(
+                chain,
+                allow_msa_search_with_templates=fold_input.bonds_are_topology,
+            ))
         case folding_input.RnaChain():
           processed_chains.append(self.process_rna_chain(chain))
         case _:
@@ -606,4 +621,4 @@ class DataPipeline:
           f' {time.time() - process_chain_start_time:.2f} seconds',
       )
 
-    return dataclasses.replace(fold_input, chains=processed_chains)
+    return dataclasses.replace(fold_input, chains=processed_chains, template_search_chains=())

@@ -27,6 +27,7 @@ from alphafold3.data.tools import rdkit_utils
 import rdkit.Chem as rd_chem
 from rdkit.Chem import AllChem
 import gzip
+import json
 from pathlib import Path
 import numpy as np
 import pytest
@@ -240,7 +241,7 @@ class RdkitUtilTest(parameterized.TestCase):
 
   @parameterized.parameters('AOH', 'B1Z', 'B8B', 'BAZ', 'BBQ', 'A1H23')
   def test_mol_from_ccd_cif_fails(self, ligand_code):
-    ligand_mmcif = chemical_components.Ccd().get(ligand_code)
+    ligand_mmcif = _coordination_fixture('legacy', ligand_code)
     with self.assertRaises(
         rdkit_utils.MolFromMmcifError,
         msg=f'Expecting `MolFromMmcifError` for ligand {ligand_code}.',
@@ -646,6 +647,43 @@ def test_missing_or_invalid_conformer_keeps_force_parse_behavior(force_parse, mi
   else:
     with pytest.raises(rdkit_utils.MolFromMmcifError):
       rdkit_utils.mol_from_ccd_cif(block)
+
+def _coordination_fixture(version, code):
+  path = Path(__file__).with_name('test_data') / 'ccd_coordination_versions.json.gz'
+  with gzip.open(path, 'rt') as handle:
+    return json.load(handle)[version][code]
+
+
+@pytest.mark.parametrize(('code', 'bond_count', 'donors', 'metal'), [
+    ('AOH', 129, {'NA', 'NB', 'NC', 'ND'}, 'MG'),
+    ('BAZ', 46, {'N3', "N3'"}, 'ZN'),
+])
+def test_newer_ccd_coordination_preserves_chemistry(code, bond_count, donors, metal):
+  entry = _coordination_fixture('metalcoord_2026', code)
+  mol = rdkit_utils.mol_from_ccd_cif(entry, force_parse=False, remove_hydrogens=False)
+  Chem.SanitizeMol(mol)
+  assert not Chem.DetectChemistryProblems(mol)
+  assert mol.GetNumBonds() == bond_count
+  assert {a.GetProp('atom_name'): (a.GetSymbol().upper(), a.GetFormalCharge())
+          for a in mol.GetAtoms()} == dict(zip(
+              entry['_chem_comp_atom.atom_id'],
+              zip(entry['_chem_comp_atom.type_symbol'],
+                  map(int, entry['_chem_comp_atom.charge']), strict=True), strict=True))
+  assert {(b.GetBeginAtom().GetProp('atom_name'), b.GetEndAtom().GetProp('atom_name'))
+          for b in mol.GetBonds() if b.GetBondType() == Chem.BondType.DATIVE} == {
+              (donor, metal) for donor in donors}
+
+
+@pytest.mark.parametrize('code', ['B1Z', 'B8B', 'A1H23', 'BBQ'])
+@pytest.mark.parametrize('force_parse', [False, True])
+def test_newer_invalid_ccd_keeps_conversion_error(code, force_parse):
+  entry = _coordination_fixture('metalcoord_2026', code)
+  with pytest.raises(rdkit_utils.MolFromMmcifError) as error:
+    rdkit_utils.mol_from_ccd_cif(entry, force_parse=force_parse)
+  if code != 'BBQ':
+    assert isinstance(error.value, ValueError)
+    assert 'unknown formal charge' in str(error.value)
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -87,7 +87,7 @@ def atom37_to_token_atoms(atom37, batch, per_residue=None):
   return coords, values
 
 
-def predicted_structure(af2_outputs, batch):
+def predicted_structure(af2_outputs, batch, *, model_residue_index=None):
   '''AF2's raw output dict + the featurised batch -> a Structure.
 
   The b-factor column carries AF2's pLDDT, which is what AlphaFold itself writes
@@ -113,13 +113,34 @@ def predicted_structure(af2_outputs, batch):
   coords, b_factors = atom37_to_token_atoms(atom37, batch, per_residue=plddt)
   predicted = af3_model.predicted_structure_from_coords(
       coords[None], batch, predicted_lddt=b_factors[None])
-  # An atom37 slot does not imply a prediction: AF2 masks unsupported atoms
-  # (including terminal OXT) to zero. Keep genuine coordinates at the origin.
+  # AF2's ordinary peptide bonds are implicit in its sequence input. Write
+  # them explicitly so reading the mmCIF preserves the network's connectivity.
+  # Use the positions seen by AF2; genuine cropped gaps stay unlinked.
   layout = batch.convert_model_output.token_atoms_layout
-  residues = np.asarray(batch.token_features.residue_index)
+  chains = np.asarray(layout.chain_id)[:, 0]
+  residues = np.asarray(layout.res_id)[:, 0]
+  positions = (np.asarray(batch.token_features.residue_index)
+               if model_residue_index is None else np.asarray(model_residue_index))
+  real = np.flatnonzero(np.asarray(batch.token_features.mask))
+  existing = {frozenset((str(atom['chain_id']), int(atom['res_id']), str(atom['atom_name']))
+                       for atom in (bond.from_atom, bond.dest_atom))
+              for bond in predicted.iter_bonds()}
+  pairs = []
+  for left, right in zip(real, real[1:]):
+    if chains[left] != chains[right] or positions[right] != positions[left] + 1:
+      continue
+    pair = ((str(chains[left]), int(residues[left]), 'C'),
+            (str(chains[right]), int(residues[right]), 'N'))
+    if frozenset(pair) not in existing:
+      pairs.append(pair)
+  if pairs:
+    predicted = predicted.add_bonds(pairs, bond_type='covale')
+  # An atom37 slot does not imply a prediction: AF2 masks unsupported atoms
+  # (including terminal OXT) to zero. Do not publish those slots as observed
+  # coordinates with occupancy 1 and the residue's confidence.
   supported = {
       (str(chain), int(residues[token]), str(atom))
-      for token in np.flatnonzero(np.asarray(batch.token_features.mask))
+      for token in real
       for atom, chain in zip(layout.atom_name[token], layout.chain_id[token], strict=True)
       if atom in rc.atom_order and atom_mask[token, rc.atom_order[atom]]
   }

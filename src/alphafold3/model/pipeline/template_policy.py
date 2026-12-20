@@ -92,8 +92,13 @@ def apply(fold_input, policy):
       chains.append(chain)
       continue
     query = getattr(chain, '_sequence', chain.sequence)
-    kept, seen = [], set()
+    kept, targets, seen = [], [], set()
     for t in chain.templates:
+      # A chain may carry both exact coordinate targets and external hits.
+      # Only the former bypass the model's external-template policy.
+      if t.coordinate_target:
+        targets.append(t)
+        continue
       if p['modified'] == 'drop_hit' and not _residue_names(t.mmcif) <= _CHAI_STANDARD_CODES:
         continue
       qmap = dict(t.query_to_template_map)
@@ -133,7 +138,7 @@ def apply(fold_input, policy):
     # (ProteinChain and Template are slotted classes, not dataclasses: rebuilt)
     chains.append(fi.ProteinChain(
         id=chain.id, sequence=query, ptms=chain.ptms, description=chain.description,
-        unpaired_msa=chain.unpaired_msa, paired_msa=chain.paired_msa, templates=kept))
+        unpaired_msa=chain.unpaired_msa, paired_msa=chain.paired_msa, templates=[*targets, *kept]))
   return dataclasses.replace(fold_input, chains=chains)
 
 
@@ -232,7 +237,9 @@ def unknown_restype_templates(batch, fold_input):
       for q, j in t.query_to_template_map.items():
         if j >= len(names) or names[j] in _STANDARD_AA:
           continue
-        tok = np.nonzero((asym == grp) & (resi == q + 1))[0]
+        numbering = (fold_input.residue_numbering or {}).get(chain.id)
+        rid = numbering[q] if numbering is not None else q + 1
+        tok = np.nonzero((asym == grp) & (resi == rid))[0]
         have = arrays.atom_mask[j][atom37] > 0
         pos[k, tok] = 0
         mask[k, tok] = 0

@@ -38,17 +38,21 @@ def build_data():
   if libcifpp_data_dir:
     cif_path = pathlib.Path(libcifpp_data_dir) / 'components.cif'
   else:
-    for site_path in site.getsitepackages():
-      path = pathlib.Path(site_path) / 'share/libcifpp/components.cif'
-      if path.exists():
-        cif_path = path
-        break
-    else:
-      raise ValueError(
-          'Could not find components.cif. If libcifpp is installed in a'
-          ' non-standard location, please set the LIBCIFPP_DATA_DIR environment'
-          ' variable to the directory where libcifpp is installed.'
-      )
+    candidates = (
+        pathlib.Path(path) / 'share/libcifpp/components.cif'
+        for path in site.getsitepackages()
+    )
+    cif_path = next((path for path in candidates if path.is_file()), None)
+  if cif_path is None or not cif_path.is_file():
+    raise FileNotFoundError(
+        f'Could not find components.cif at {cif_path or "site-packages/share/libcifpp"}. '
+        'Prepare the pinned CCD explicitly, then rerun build_data:\n'
+        '  mkdir -p /path/to/libcifpp\n'
+        '  curl -fsSL https://pdbsnapshots.s3.us-west-2.amazonaws.com/20260101/'
+        'pub/pdb/data/monomers/components.cif.gz | '
+        'gzip -d > /path/to/libcifpp/components.cif\n'
+        '  LIBCIFPP_DATA_DIR=/path/to/libcifpp build_data'
+    )
 
   out_root = resources.files(alphafold3.constants.converters)
   ccd_msgpack_path = out_root.joinpath('ccd.msgpack')

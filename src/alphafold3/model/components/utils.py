@@ -35,12 +35,16 @@ VALID_DTYPES = [np.float32, np.float64, np.int8, np.int32, np.int64, bool]
 def remove_invalidly_typed_feats(
     batch: features.BatchDict,
 ) -> features.BatchDict:
-  """Remove features of types we don't want to send to the TPU e.g. strings."""
-  return {
+  """Extract numeric model inputs, leaving authored IDs in the host batch."""
+  result = {
       k: v
       for k, v in batch.items()
       if hasattr(v, 'dtype') and v.dtype in VALID_DTYPES
   }
+  for prefix in ('', 'struct/'):
+    if prefix + 'model_residue_index' in result:
+      result[prefix + 'residue_index'] = result.pop(prefix + 'model_residue_index')
+  return result
 
 
 def compute_dtype(global_config, sampler: bool = False):

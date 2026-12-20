@@ -82,6 +82,7 @@ def make_model_config(
   # this alongside the float16 mode; the CLI passes --bfloat16 through)
   config.global_config.bfloat16 = bfloat16 or bfloat16_default()
   model_registry.get(model_name).configure(config)
+  config.model_name = model_name
   # AFTER configure(), NOT BEFORE. The model spec sets its own sampler
   # constants -- ESMFold2's 15 steps, AF3's 200 -- so an assignment made before
   # it is silently overwritten, and a sweep at 5/15/60 steps then returns three

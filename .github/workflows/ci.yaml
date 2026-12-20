@@ -38,7 +38,7 @@ jobs:
       run: sudo apt-get install -y hmmer
 
     - name: Install Python dependencies
-      run: uv sync --frozen --group dev --group runtime
+      run: uv sync --frozen --group dev --group runtime --extra annotated-cif
 
     - name: Fetch components.cif
       run: |
@@ -53,11 +53,22 @@ jobs:
     - name: Run CPU-only tests
       run: uv run python run_alphafold_data_test.py
 
-    - name: Run staged model and cache regressions
+    - name: Run annotated API and JSON compatibility regressions
       run: |
-        uv run --no-sync python -m pytest -q \
+        uv run --no-sync python -m pytest -q src/alphafold3/common \
+          src/alphafold3/data/pipeline_test.py \
+          src/alphafold3/data/tools/rdkit_utils_test.py \
+          src/alphafold3/model/output_boundary_test.py \
+          src/alphafold3/model/pipeline/bioemu2_features_test.py \
+          src/alphafold3/model/pipeline/ccd_coordination_boundary_test.py \
+          src/alphafold3/model/pipeline/json_compatibility_test.py \
+          src/alphafold3/model/pipeline/model_features_test.py \
+          src/alphafold3/model/pipeline/typed_bond_features_test.py \
           src/alphafold3/model/model_stages_test.py \
+          src/alphafold3/model/pipeline/template_policy_test.py \
+          src/alphafold3/model/network/chai1_template_coverage_test.py \
           src/alphafold3/model/model_registry_test.py \
           src/alphafold3/model/pipeline/helixfold3_conformers_test.py \
-          src/alphafold3/model/esm_cache_test.py \
-          src/alphafold3/af2/features_test.py
+          src/alphafold3/model/esm_cache_test.py src/alphafold3/inference_test.py \
+          src/alphafold3/build_data_test.py \
+          src/alphafold3/af2/features_test.py src/alphafold3/af2/inference_test.py

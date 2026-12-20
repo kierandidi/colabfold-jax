@@ -1,0 +1,105 @@
+{
+  "purpose": "Fixed, unmodified CCD snapshots distinguish historical invalid chemistry from newer explicit coordination. No charges, flags, topology, or coordinates changed.",
+  "source": "https://www.wwpdb.org/data/ccd",
+  "legacy_ccd_msgpack_sha256": "2e10302b0da36a64fc84bfaaaa9dcc5d8fec982b04e83e4ab9070f3e75eab5d5",
+  "newer_capture_sha256": "82ff9b8850e9a5bebb9aa2eb56f679af605bd27930102be00048dc312fcb3775",
+  "fixture_sha256": "0863fd571c2dfee0d01e36bcf96b095ae7ffd37363f338a834e3f923b5c7673f",
+  "entries": [
+    {
+      "version": "legacy",
+      "component": "AOH",
+      "source_json_sha256": "f21957e2ed162f3f1651bd0d5cac5692811a741ba119058787dfaa9f937f328a",
+      "modified_date": [
+        "2017-09-01"
+      ]
+    },
+    {
+      "version": "legacy",
+      "component": "B1Z",
+      "source_json_sha256": "c3a17d97daa72adaa8498185d5e927cbff3d79f4ee3de210d747fd0685913816",
+      "modified_date": [
+        "2020-06-17"
+      ]
+    },
+    {
+      "version": "legacy",
+      "component": "B8B",
+      "source_json_sha256": "c1cce4413bba4eb610287b4aab1932cc3050aef5f6c3ef892dcc9556cb3caadd",
+      "modified_date": [
+        "2019-05-13"
+      ]
+    },
+    {
+      "version": "legacy",
+      "component": "BAZ",
+      "source_json_sha256": "412079338c0c4aa90c11d51d807a2eb2f9558d33935c378d8fff18bfdc28ef4e",
+      "modified_date": [
+        "2023-09-23"
+      ]
+    },
+    {
+      "version": "legacy",
+      "component": "BBQ",
+      "source_json_sha256": "bb3cf5caacae43d32ce49f82cf8769ba26654b91a724825c733ab75336ddae91",
+      "modified_date": [
+        "2011-06-04"
+      ]
+    },
+    {
+      "version": "legacy",
+      "component": "A1H23",
+      "source_json_sha256": "67b6a92a9a1588eda9b4fb8385d2ce7e9f75bf3734ae7e4a7c74a9f95ba2ed3d",
+      "modified_date": [
+        "2025-02-07"
+      ]
+    },
+    {
+      "version": "metalcoord_2026",
+      "component": "AOH",
+      "source_json_sha256": "ca573d04b6a84339d4b4a788c37ab25b71efa4600fbf26a5e27db02329fa86b4",
+      "modified_date": [
+        "2026-09-16"
+      ]
+    },
+    {
+      "version": "metalcoord_2026",
+      "component": "B1Z",
+      "source_json_sha256": "b8601e038412823cfaedc02c8a8666c82cabfe7f7cd736f7b9153cee3b7facda",
+      "modified_date": [
+        "2026-09-16"
+      ]
+    },
+    {
+      "version": "metalcoord_2026",
+      "component": "B8B",
+      "source_json_sha256": "5f0794b5bb47c192e15e34ff244c75cfee48e08e8dae218576b309ad15d2b738",
+      "modified_date": [
+        "2026-09-16"
+      ]
+    },
+    {
+      "version": "metalcoord_2026",
+      "component": "BAZ",
+      "source_json_sha256": "227342bcb1f08cfac90ff60bb0559122c80e6d410953d71eb456f944586489df",
+      "modified_date": [
+        "2026-09-16"
+      ]
+    },
+    {
+      "version": "metalcoord_2026",
+      "component": "BBQ",
+      "source_json_sha256": "64e7b187f75ee4fa96758810e2e789fdbdd2edb7c4281c808cb49b51d0a7fcfb",
+      "modified_date": [
+        "2011-06-04"
+      ]
+    },
+    {
+      "version": "metalcoord_2026",
+      "component": "A1H23",
+      "source_json_sha256": "303a952fe4ac3a0f6a0c025ac11d131a09da22db41d3f17b5b813860d6b708f4",
+      "modified_date": [
+        "2026-09-16"
+      ]
+    }
+  ]
+}

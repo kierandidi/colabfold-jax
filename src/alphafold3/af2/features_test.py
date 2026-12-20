@@ -1,10 +1,11 @@
 """AF2's protein-only refusal holds on the path run_alphafold.py takes (a batch)."""
 
+import dataclasses
 import json
-
 import numpy as np
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from alphafold3.af2 import features as af2_features
 from alphafold3.af2.common import residue_constants as rc
 from alphafold3.common import folding_input
@@ -29,11 +30,55 @@ def _batch(*sequences, buckets=None):
   return feat_batch.Batch.from_data_dict(data)
 
 
-class FromAf3BatchScopeTest(absltest.TestCase):
+class FromAf3BatchScopeTest(parameterized.TestCase):
 
-  def test_output_omits_masked_atoms_and_their_bonds(self):
+  @parameterized.named_parameters(
+      ('linear', ('A',), None, None, (('A', 1, 2), ('A', 2, 3))),
+      ('multichain', ('A', 'B'), None, None,
+       (('A', 1, 2), ('A', 2, 3), ('B', 1, 2), ('B', 2, 3))),
+      ('authored_labels', ('A',), {'A': (3, 6, 9)}, {'A': (1, 2, 3)},
+       (('A', 3, 6), ('A', 6, 9))),
+      ('model_gap', ('A',), {'A': (3, 6, 9)}, {'A': (1, 2, 5)}, (('A', 3, 6),)),
+      ('default_gap', ('A',), {'A': (1, 2, 5)}, None, (('A', 1, 2),)),
+  )
+  def test_output_keeps_peptide_links_and_true_crop_gaps(
+      self, chains, residue_numbering, model_residue_numbering, links):
+    from alphafold3.af2 import output as af2_output
+    from alphafold3.common import output_cif
+    from alphafold3.structure import mmcif
+    pairs = tuple(((chain, left, 'C'), (chain, right, 'N'))
+                  for chain, left, right in links)
+    fi = folding_input.Input(name='peptide_links', rng_seeds=(1,), chains=[
+        folding_input.ProteinChain(id=chain, sequence='AGA', ptms=(),
+            unpaired_msa='', paired_msa='', templates=()) for chain in chains],
+        residue_numbering=residue_numbering, model_residue_numbering=model_residue_numbering)
+    data = featurisation.featurise_input(fi, ccd=chemical_components.Ccd(), buckets=(64,))[0]
+    output = af2_output.predicted_structure(
+        {'structure_module': {
+            'final_atom_positions': np.zeros((3 * len(chains), 37, 3), np.float32),
+            'final_atom_mask': rc.STANDARD_ATOM_MASK[
+                [rc.restype_order[aa] for aa in 'AGA' * len(chains)]]}},
+        feat_batch.Batch.from_data_dict(data), model_residue_index=data.get('model_residue_index'))
+    self.assertNotIn('OXT', output.atom_name)
+    self.assertEqual(tuple(tuple((atom['chain_id'], atom['res_id'], atom['atom_name'])
+                                for atom in (bond.from_atom, bond.dest_atom))
+                           for bond in output.iter_bonds()), pairs)
+    written = mmcif.from_string(output_cif.finalize_prediction_cif(
+        output.unstack()[0].to_mmcif(), fi))
+    for partner in (1, 2):
+      for field, index in (('label_asym_id', 0), ('label_seq_id', 1), ('label_atom_id', 2)):
+        self.assertEqual(list(written[f'_struct_conn.ptnr{partner}_{field}']),
+                         [str(pair[partner - 1][index]) for pair in pairs])
+    self.assertEqual(list(written['_struct_conn.conn_type_id']), ['covale'] * len(pairs))
+    self.assertEqual(list(written['_struct_conn.pdbx_value_order']), ['?'] * len(pairs))
+
+  @parameterized.parameters(False, True)
+  def test_output_omits_masked_atoms_and_their_bonds(self, different_model_labels):
     from alphafold3.af2 import output as af2_output
     batch = _batch(_protein('A', sequence='AS'), buckets=(64,))
+    if different_model_labels:
+      batch = dataclasses.replace(batch, token_features=dataclasses.replace(
+          batch.token_features, residue_index=batch.token_features.residue_index + 100))
     atom37 = np.ones((2, 37, 3), np.float32)
     atom37[0, rc.atom_order['CA']] = 0  # A real atom may be at the origin.
     mask = rc.STANDARD_ATOM_MASK[[rc.restype_order[aa] for aa in 'AS']].copy()

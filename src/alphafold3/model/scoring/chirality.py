@@ -132,7 +132,8 @@ def _maybe_mol_from_ccd(res_name: str) -> rd_chem.Mol | None:
     logging.warning('No ccd information for residue %s.', res_name)
     return None
   try:
-    mol = rdkit_utils.mol_from_ccd_cif(ccd_cif, force_parse=False)
+    mol = rdkit_utils.mol_from_ccd_cif(
+        ccd_cif, force_parse=False, use_coordination_flags=False)
   except rdkit_utils.MolFromMmcifError as e:
     logging.warning('Failed to create mol from ccd for %s: %s', res_name, e)
     return None

@@ -23,6 +23,7 @@ import collections
 from collections.abc import Mapping, Sequence
 
 from absl import logging
+from alphafold3.common import ccd_coordination
 from alphafold3.cpp import cif_dict
 import numpy as np
 import rdkit.Chem as rd_chem
@@ -50,6 +51,10 @@ _RDKIT_BOND_STEREO_TO_MMCIF: Mapping[rd_chem.BondStereo, str] = {
 
 class MolFromMmcifError(Exception):
   """Raised when conversion from mmCIF to RDKit Mol fails."""
+
+
+class ExplicitCcdChemistryError(MolFromMmcifError, ValueError):
+  """An explicit chemistry error that coordinate or stereo fallback cannot repair."""
 
 
 class UnsupportedMolBondError(Exception):
@@ -135,6 +140,8 @@ def _populate_bonds_in_mol(
     begin_name, end_name = atom_name_to_idx[begin], atom_name_to_idx[end]
     bond_idx = mol.AddBond(begin_name, end_name, bond_type)
     mol.GetBondWithIdx(bond_idx - 1).SetIsAromatic(is_aromatic)
+    if bond_type == rd_chem.BondType.DATIVE:
+      mol.GetBondWithIdx(bond_idx - 1).SetBoolProp('_ccd_declared_coordination', True)
 
 
 def sanitize_mol(mol, sort_alphabetically, remove_hydrogens) -> rd_chem.Mol:
@@ -168,6 +175,7 @@ def mol_from_ccd_cif(
     sort_alphabetically: bool = True,
     remove_hydrogens: bool = True,
     implicit_hydrogens: bool = False,
+    use_coordination_flags: bool = True,
 ) -> rd_chem.Mol:
   """Creates an rdkit Mol object from a CCD mmcif data block.
 
@@ -183,28 +191,43 @@ def mol_from_ccd_cif(
      mol_cif: An mmcif object representing a molecule.
      force_parse: If True, assumes missing aromatic flags are false, substitutes
        deuterium for hydrogen, assumes missing charges are 0 and ignores missing
-       conformer / stereochemistry information.
+       conformer / stereochemistry information. Explicit coordination still
+       requires known charges and supported bond declarations.
      sort_alphabetically: True: sort atom alphabetically; False: keep CCD order
      remove_hydrogens: if True, remove non-important hydrogens
      implicit_hydrogens: Sets a marker on the atom that allows implicit Hs.
+     use_coordination_flags: False preserves legacy model-reference semantics.
 
   Returns:
      An rdkit molecule, with the atoms sorted by name.
 
   Raises:
-    MolToMmcifError: If conversion from mmcif to rdkit Mol fails. More detailed
+    MolFromMmcifError: If conversion from mmcif to rdkit Mol fails. More detailed
       error is available as this error's cause.
   """
+  # Explicit unsupported chemistry must not enter the legacy conformer fallback.
+  if use_coordination_flags:
+    try:
+      declared_coordination = ccd_coordination.declared_bonds(mol_cif)
+    except ValueError as e:
+      raise ExplicitCcdChemistryError(str(e)) from e
+  else:
+    declared_coordination = {}
   # Read data fields.
   try:
     atom_names, atom_types, atom_charges, atom_leaving_flags = parse_atom_data(
         mol_cif, force_parse
     )
     bond_begins, bond_ends, bond_orders, bond_is_aromatics = parse_bond_data(
-        mol_cif, force_parse
+        mol_cif, force_parse, use_coordination_flags=use_coordination_flags,
+        declared_coordination=declared_coordination,
     )
     lig_name = mol_cif['_chem_comp.id'][0].rjust(3)
   except (KeyError, ValueError) as e:
+    if declared_coordination:
+      raise ExplicitCcdChemistryError(
+          'Cannot parse explicitly coordinated CCD component'
+      ) from e
     raise MolFromMmcifError from e
 
   # Build Rdkit molecule.
@@ -222,17 +245,30 @@ def mol_from_ccd_cif(
         atom_leaving_flags=atom_leaving_flags,
     )
   except (ValueError, RuntimeError) as e:
+    if declared_coordination:
+      raise ExplicitCcdChemistryError(
+          'Cannot parse explicitly coordinated CCD component'
+      ) from e
     raise MolFromMmcifError from e
 
   _populate_bonds_in_mol(
       mol, atom_names, bond_begins, bond_ends, bond_orders, bond_is_aromatics
   )
+  if declared_coordination:
+    for field in ('pdbx_metal_coordination_flag', 'pdbx_metal_pi_flag'):
+      values = mol_cif.get('_chem_comp_bond.' + field, ['?'] * mol.GetNumBonds())
+      for bond, value in zip(mol.GetBonds(), values, strict=True):
+        bond.SetProp('_ccd_' + field, value)
 
   try:
     conformer = _parse_ideal_conformer(mol_cif)
   except (KeyError, ValueError) as e:
     logging.warning('Failed to parse ideal conformer: %s', e)
     if not force_parse:
+      if declared_coordination:
+        raise ExplicitCcdChemistryError(
+            'Cannot parse explicitly coordinated CCD component'
+        ) from e
       raise MolFromMmcifError from e
     conformer = None
 
@@ -259,6 +295,10 @@ def mol_from_ccd_cif(
       rd_chem.KekulizeException,
       rd_chem.AtomValenceException,
   ) as e:
+    if declared_coordination:
+      raise ExplicitCcdChemistryError(
+          'Cannot sanitize explicitly coordinated CCD component'
+      ) from e
     raise MolFromMmcifError from e
 
   return mol
@@ -334,6 +374,8 @@ def mol_to_ccd_cif(
       mol_cif['_chem_comp_atom.pdbx_model_Cartn_y_ideal'].append(coords[1])
       mol_cif['_chem_comp_atom.pdbx_model_Cartn_z_ideal'].append(coords[2])
 
+  coordination_flags = []
+  pi_flags = []
   for bond in mol.GetBonds():
     atom1 = bond.GetBeginAtom()
     atom2 = bond.GetEndAtom()
@@ -365,6 +407,27 @@ def mol_to_ccd_cif(
     mol_cif['_chem_comp_bond.pdbx_aromatic_flag'].append(
         'Y' if bond.GetIsAromatic() else 'N'
     )
+    declared = (bond.HasProp('_ccd_declared_coordination')
+                and bond.GetBoolProp('_ccd_declared_coordination'))
+    if declared and bond.GetBondType() != rd_chem.BondType.DATIVE:
+      raise UnsupportedMolBondError('Declared CCD coordination lost its dative bond type')
+    flag = (bond.GetProp('_ccd_pdbx_metal_coordination_flag')
+            if bond.HasProp('_ccd_pdbx_metal_coordination_flag')
+            else ('Y' if declared else 'N'))
+    if (flag.upper() == 'Y') != declared:
+      raise UnsupportedMolBondError('Declared CCD coordination metadata changed')
+    coordination_flags.append(flag)
+    pi_flags.append(bond.GetProp('_ccd_pdbx_metal_pi_flag')
+                    if bond.HasProp('_ccd_pdbx_metal_pi_flag') else 'N')
+
+  if any(flag.upper() == 'Y' for flag in coordination_flags):
+    mol_cif['_chem_comp_bond.pdbx_metal_coordination_flag'] = coordination_flags
+    mol_cif['_chem_comp_bond.pdbx_metal_pi_flag'] = pi_flags
+    for index, (donor, metal) in ccd_coordination.declared_bonds(mol_cif).items():
+      endpoints = (mol_cif['_chem_comp_bond.atom_id_1'][index],
+                   mol_cif['_chem_comp_bond.atom_id_2'][index])
+      if endpoints != (donor, metal):
+        raise UnsupportedMolBondError('Declared CCD coordination must point from donor to metal')
 
   return cif_dict.CifDict(mol_cif)
 
@@ -425,7 +488,11 @@ def parse_atom_data(
 
 
 def parse_bond_data(
-    mol_cif: cif_dict.CifDict | Mapping[str, Sequence[str]], force_parse: bool
+    mol_cif: cif_dict.CifDict | Mapping[str, Sequence[str]],
+    force_parse: bool,
+    *,
+    use_coordination_flags: bool = True,
+    declared_coordination: Mapping[int, tuple[str, str]] | None = None,
 ) -> tuple[
     Sequence[str], Sequence[str], Sequence[rd_chem.BondType], Sequence[bool]
 ]:
@@ -435,6 +502,16 @@ def parse_bond_data(
   end_atoms = mol_cif.get('_chem_comp_bond.atom_id_2', [])
   orders = mol_cif.get('_chem_comp_bond.value_order', [])
   bond_types = [_RDKIT_MMCIF_TO_BOND_TYPE[order] for order in orders]
+
+  declared = (
+      declared_coordination if declared_coordination is not None
+      else (ccd_coordination.declared_bonds(mol_cif) if use_coordination_flags else {})
+  )
+  if declared:
+    begin_atoms, end_atoms = list(begin_atoms), list(end_atoms)
+    for index, (donor, metal) in declared.items():
+      begin_atoms[index], end_atoms[index] = donor, metal
+      bond_types[index] = rd_chem.BondType.DATIVE
 
   try:
     aromatic_flags = mol_cif.get('_chem_comp_bond.pdbx_aromatic_flag', [])
@@ -545,7 +622,8 @@ def assign_atom_names_from_graph(
 
 
 # Include molecular geometry, stereochemistry and atom order; CCD names can be reused.
-_PREFETCHED = {}
+_PREFETCHED_MAX = 512
+_PREFETCHED: collections.OrderedDict = collections.OrderedDict()
 
 
 def prefetch_conformers(jobs, max_workers: int) -> None:
@@ -557,7 +635,11 @@ def prefetch_conformers(jobs, max_workers: int) -> None:
     return (mol.ToBinary(), seed, max_iterations), _embed(mol, seed, max_iterations, name)
 
   with concurrent.futures.ThreadPoolExecutor(max_workers) as pool:
-    _PREFETCHED.update(pool.map(embed, jobs))
+    for key, conformer in pool.map(embed, jobs):
+      _PREFETCHED[key] = conformer
+      _PREFETCHED.move_to_end(key)
+      while len(_PREFETCHED) > _PREFETCHED_MAX:
+        _PREFETCHED.popitem(last=False)
 
 
 def clear_prefetched_conformers() -> None:

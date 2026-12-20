@@ -40,6 +40,11 @@ import logging
 import os
 import pickle
 import pathlib
+import sys
+
+# Reuse this module if an embedding caller imports the RFD4 compatibility API.
+if __name__ == "__main__":
+  sys.modules["run_alphafold"] = sys.modules[__name__]
 
 # Silence tokamax CPU-fallback errors before any other imports fire them.
 # tokamax logs at ERROR when a GPU kernel isn't available, then falls back
@@ -48,8 +53,8 @@ logging.getLogger('tokamax').setLevel(logging.CRITICAL)
 import shutil
 import string
 import textwrap
+import threading
 import time
-import typing
 from typing import overload
 import warnings
 
@@ -73,6 +78,7 @@ from alphafold3.model import model_registry
 from alphafold3.model.pipeline import model_features
 from alphafold3.model.components import platform as _platform
 from alphafold3.model import params
+from alphafold3.common.output_cif import finalize_prediction_cif, finalize_prediction_cif_dict
 from alphafold3.model import post_processing
 from alphafold3.model import weights
 from alphafold3.model.components import utils
@@ -106,6 +112,9 @@ _JSON_PATH = epath.DEFINE_path(
     'json_path',
     None,
     'Path to the input JSON file.',
+)
+_CIF_PATH = epath.DEFINE_path(
+    'cif_path', None, 'Path to an annotated structural CIF or a JSON-mode CIF request.',
 )
 _INPUT_DIR = epath.DEFINE_path(
     'input_dir',
@@ -687,8 +696,10 @@ _PRECOMPILE = flags.DEFINE_list(
     ' first fold and into a step that can run at install time. Measured on'
     ' esmfold2_fast at 128 tokens: a first real fold goes from 102 s to 44 s,'
     ' and to 29 s once the language-model tower is warm too. It folds a DUMMY'
-    ' sequence, so no real input is needed; only the token count has to match,'
-    ' which is what --buckets makes predictable.',
+    ' protein with zero language-model features. This covers that synthetic'
+    ' feature signature only, not every input in a token bucket or the language'
+    ' tower. To warm production inputs, run those inputs with the same model,'
+    ' settings and cache directory. See docs/performance.md.',
 )
 
 _DYNAMIC_RECYCLES = flags.DEFINE_bool(
@@ -801,6 +812,11 @@ _bfloat16_default = config_factory.bfloat16_default
 make_model_config = config_factory.make_model_config
 
 
+def _runtime_flag(flag):
+  """Library callers use defaults without parsing the process's command line."""
+  return flag.value if flags.FLAGS.is_parsed() else flag.default
+
+
 class ModelRunner:
   """Helper class to run structure prediction stages."""
 
@@ -830,21 +846,24 @@ class ModelRunner:
   @property
   def model_name(self) -> str:
     """Which family this runner was built for (global_config.model)."""
-    return self._model_config.global_config.model
+    return getattr(self._model_config, "model_name", self._model_config.global_config.model)
 
   @property
   def _autotune_cache_path(self) -> str | None:
     return (
-        os.path.join(_CACHE_DIR.value, 'tokamax_autotune.json')
-        if _CACHE_DIR.value else None
+        os.path.join(_runtime_flag(_CACHE_DIR), 'tokamax_autotune.json')
+        if _runtime_flag(_CACHE_DIR) else None
     )
 
   def _load_autotune_cache(self):
     path = self._autotune_cache_path
     if path and os.path.exists(path):
       print(f'Loading tokamax autotune cache from {path}')
-      with open(path) as f:
-        return tokamax.AutotuningResult.load(f)
+      try:
+        with open(path) as f:
+          return tokamax.AutotuningResult.load(f)
+      except (OSError, ValueError) as err:
+        logging.warning('Ignoring unreadable tokamax autotune cache %s: %s', path, err)
     return None
 
   @functools.cached_property
@@ -874,7 +893,7 @@ class ModelRunner:
     """
     from alphafold3.model import staged
     return staged.staged_fold(
-        self._model_config, self.model_params, jit=not _NOJIT.value,
+        self._model_config, self.model_params, jit=not _runtime_flag(_NOJIT),
         chunk=_LIVE_CHUNK[0], use_dropout=self._use_dropout,
         on_trunk=_TRUNK_CALLBACK[0])
 
@@ -901,11 +920,11 @@ class ModelRunner:
           batch, use_dropout=self._use_dropout,
           num_trunk_passes_override=num_trunk_passes)
 
-    if _STEPWISE_RECYCLES.value:
+    if _runtime_flag(_STEPWISE_RECYCLES):
       return self._stepwise_model()
 
     apply_fn = forward_fn.apply
-    if not _NOJIT.value:
+    if not _runtime_flag(_NOJIT):
       # No `device=`: jit's backend/device arguments are deprecated, and they
       # were redundant here -- run_inference already device_puts the batch on
       # self._device, and jax runs a computation where its committed inputs
@@ -914,11 +933,11 @@ class ModelRunner:
     # before anything is traced -- see _preinit_tokamax_context
     self._preinit_tokamax_context()
     extra = {}
-    if _DYNAMIC_RECYCLES.value:
+    if _runtime_flag(_DYNAMIC_RECYCLES):
       n = model.num_trunk_passes(self._model_config.num_recycles,
                                  self._model_config.global_config.model)
       extra['num_trunk_passes'] = jnp.asarray(n, jnp.int32)
-    if _LOWERCACHE_DIR.value and not _NOJIT.value:
+    if _runtime_flag(_LOWERCACHE_DIR) and not _runtime_flag(_NOJIT):
       self._jitted_apply = apply_fn
       self._lowercache_extra = extra
       return self._lowercached_model
@@ -939,7 +958,7 @@ class ModelRunner:
               for x in jax.tree_util.tree_leaves(tree)]
     material = repr([
         jax.__version__, getattr(jaxlib, '__version__', '?'),
-        str(getattr(jax.devices()[0], 'device_kind', '?')),
+        str(getattr(self._device or jax.devices()[0], 'device_kind', '?')),
         os.environ.get('XLA_FLAGS', ''),
         os.environ.get('AF3_SAMPLER_BF16', ''),
         self.model_name, repr(self._model_config), self._use_dropout,
@@ -964,7 +983,7 @@ class ModelRunner:
     key = self._lowercache_key(rng_key, batch)
     got = self._lowercache_memo.get(key)
     if got is None:
-      d = epath.Path(_LOWERCACHE_DIR.value)
+      d = epath.Path(_runtime_flag(_LOWERCACHE_DIR))
       path = d / f'{key}.bin'
       t0 = time.time()
       if path.exists():
@@ -1020,8 +1039,15 @@ class ModelRunner:
       try:
         self._autotune_result = tokamax.autotune(self._model, rng_key, featurised_example)
         os.makedirs(os.path.dirname(os.path.abspath(self._autotune_cache_path)), exist_ok=True)
-        with open(self._autotune_cache_path, 'w') as f:
-          self._autotune_result.dump(f)
+        payload = self._autotune_result.dumps()
+        temporary = f'{self._autotune_cache_path}.{os.getpid()}.tmp'
+        try:
+          with open(temporary, 'w') as f:
+            f.write(payload)
+          os.replace(temporary, self._autotune_cache_path)
+        finally:
+          if os.path.exists(temporary):
+            os.unlink(temporary)
         print(f'Tokamax autotune cache saved to {self._autotune_cache_path}')
         print('Subsequent runs will load this cache and skip autotuning.')
       except Exception as err:  # pylint: disable=broad-except
@@ -1090,6 +1116,81 @@ class ModelRunner:
     return distogram
 
 
+def make_model_runner(
+    model_name: str,
+    device: jax.Device,
+    model_dir: epath.PathLike | None = None,
+    *,
+    num_recycles: int | None = None,
+    num_sampling_steps: int | None = None,
+    num_diffusion_samples: int = 5,
+    use_templates: bool = True,
+    use_dropout: bool = False,
+    num_msa: int | None = None,
+    num_extra_msa: int | None = None,
+    bfloat16: str | None = None,
+    flash_attention_implementation: str = 'auto',
+    glu_kernel: str = 'auto',
+    weights_precision: str = 'int8',
+    download_weights: bool = True,
+    return_embeddings: bool = False,
+    return_distogram: bool = False,
+):
+  """Build any registered predictor using its own engine and default budgets.
+
+  Weights are located/downloaded here and loaded lazily by ``model_params``.
+  Template support defaults on for resident AF2 runners, whose later requests
+  may contain templates. AF3-family template settings come from the registry.
+  """
+  spec = model_registry.get(model_name)
+  model_name = spec.name
+  if spec.engine == 'af2':
+    from alphafold3.af2 import inference as af2_inference
+
+    model_dir = weights.ensure_af2_params(model_dir, download=download_weights)
+    kwargs = {}
+    if num_msa is not None:
+      kwargs['num_msa'] = num_msa
+    if num_extra_msa is not None:
+      kwargs['num_extra_msa'] = num_extra_msa
+    if bfloat16 is not None:
+      if bfloat16 not in ('none', 'all', 'intermediate'):
+        raise ValueError(f'AF2 does not support bfloat16={bfloat16!r}')
+      kwargs['use_bfloat16'] = bfloat16 != 'none'
+    return af2_inference.AF2ModelRunner(
+        spec, device=device, model_dir=model_dir,
+        num_recycles=3 if num_recycles is None else num_recycles,
+        use_templates=use_templates, use_dropout=use_dropout, **kwargs)
+  if flash_attention_implementation == 'auto':
+    device_platform = getattr(device, 'platform', None)
+    if device_platform in ('cpu', 'mps'):
+      flash_attention_implementation = 'xla'
+      if glu_kernel == 'auto':
+        glu_kernel = 'xla'
+    else:
+      cap_str = getattr(device, 'compute_capability', None)
+      _picked = _platform.attention_config(
+          device_platform if device_platform in ('gpu', 'tpu') else None,
+          float(cap_str) if cap_str else None,
+      )
+      flash_attention_implementation = _picked['attention']
+      if glu_kernel == 'auto' and _picked.get('glu'):
+        glu_kernel = _picked['glu']
+  model_dir = weights.ensure_weights(
+      model_name, model_dir, download=download_weights,
+      precision=weights_precision)
+  return ModelRunner(
+      config=make_model_config(
+          model_name=model_name,
+          num_recycles=(spec.default_num_recycles if num_recycles is None else num_recycles),
+          num_sampling_steps=num_sampling_steps,
+          num_diffusion_samples=num_diffusion_samples,
+          flash_attention_implementation=flash_attention_implementation,
+          glu_kernel=glu_kernel, bfloat16=bfloat16, num_msa=num_msa,
+          return_embeddings=return_embeddings, return_distogram=return_distogram),
+      device=device, model_dir=model_dir, use_dropout=use_dropout)
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class ResultsForSeed:
   """Stores the inference results (diffusion samples) for a single seed.
@@ -1119,8 +1220,10 @@ def _precompile(model_runner, model_name, model_dir, token_counts):
   different, and driving the real path cannot drift from what a fold does. By
   the time this runs the parameters are loaded anyway.
 
-  Only the token count has to match the eventual input, which is what --buckets
-  makes predictable: a 68-residue protein lands in the 128 bucket.
+  Token counts alone do not define the signature: MSA depth, structural tokens,
+  bond axes and model settings can also change it. The zero language features
+  below do not warm the language tower. Use ordinary prediction on representative
+  inputs when warming a cache for real workloads.
   """
   from alphafold3.constants import decoded_ccd
   from alphafold3.model import model_registry
@@ -1155,8 +1258,8 @@ def _precompile(model_runner, model_name, model_dir, token_counts):
         model_runner.run_inference(batch, jax.random.PRNGKey(0)))
     print(f'  compiled {model_name} for {n_tokens} tokens in '
           f'{time.time() - t0:.1f} s')
-  print('Precompiled. Re-run with the same --cache_dir to fold without '
-        'compiling.')
+  print('Precompiled synthetic feature signatures. Reuse --cache_dir; '
+        'different settings, features or language-tower lengths may compile.')
 
 
 def _protein_sequences(fold_input):
@@ -1175,18 +1278,23 @@ def _resolve_esm(use_esm, fold_input, model_runner):
   Resolved HERE rather than in main because it depends on the sequence, and one
   run can hold several fold inputs.
   """
+  spec = model_registry.get(model_runner.model_name)
+  if use_esm is None:
+    use_esm = spec.language_model is not None
   if not use_esm:
     return None, None
+  if spec.language_model is None:
+    raise ValueError(f'{spec.name} does not read a language model')
   from alphafold3.model import weights as weights_lib
   from alphafold3.model import esm
 
-  model_name = model_runner.model_name
+  model_name = spec.name
   sequences = _protein_sequences(fold_input)
 
-  if not sequences and model_name == 'chai1':
-    return None, None
-
   if model_name == 'chai1':
+    if not sequences:
+      # The ESM2 projection has no bias, so no protein rows contribute zero.
+      return None, None
     print('Running the ESM2 tower for chai-1...')
     # Rows follow input-chain order; model_features maps them to cleaned batch
     # tokens by chain ID and residue index.
@@ -1208,8 +1316,7 @@ def _resolve_esm(use_esm, fold_input, model_runner):
     print(f'ESM2 embeddings {rows.shape}')
     return rows, None
 
-  from alphafold3.model import model_registry
-  tower = model_registry.ESMFOLD2_VARIANTS[model_name]['esmc']
+  tower = spec.language_model
   print(f'Running the {tower} tower for {model_name}'
         f'{"" if len(sequences) == 1 else f" ({len(sequences)} chains)"}...')
   # Expand hidden states onto the full token grid before the shim: its biases
@@ -1223,7 +1330,24 @@ def _resolve_esm(use_esm, fold_input, model_runner):
   return None, (rows, esm.load_shim_params(model_runner.model_dir, model_name))
 
 
-def predict_structure(
+_FEATURISE_LOCK = threading.RLock()
+
+
+def _snapshot_model_feature_globals() -> dict[str, object]:
+  return {
+      'ATOMIZED_RESIDUES': features.ATOMIZED_RESIDUES,
+      'INPUT_HAD_TEMPLATES': model_features.INPUT_HAD_TEMPLATES,
+      'FREE_RESIDUE_CHAINS': model_features.FREE_RESIDUE_CHAINS,
+  }
+
+
+def _restore_model_feature_globals(snapshot: dict[str, object]) -> None:
+  features.ATOMIZED_RESIDUES = snapshot['ATOMIZED_RESIDUES']
+  model_features.INPUT_HAD_TEMPLATES = snapshot['INPUT_HAD_TEMPLATES']
+  model_features.FREE_RESIDUE_CHAINS = snapshot['FREE_RESIDUE_CHAINS']
+
+
+def prepare_structure_examples(
     fold_input: folding_input.Input,
     model_runner: ModelRunner,
     *,
@@ -1232,104 +1356,168 @@ def predict_structure(
     conformer_max_iterations: int | None = None,
     resolve_msa_overlaps: bool = True,
     fix_standalone_glycans: bool = False,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
-) -> Sequence[ResultsForSeed]:
-  """Runs the full inference pipeline to predict structures for each seed."""
+    defer_esm: bool = False,
+) -> tuple[folding_input.Input, list[features.BatchDict], dict[str, object] | None]:
+  """CPU-side featurisation and pre-forward output validation.
 
+  Returns ``(prepared_fold_input, featurised_examples, deferred_apply_ctx)``.
+  When ``defer_esm=True`` and the model uses a GPU language tower (Chai-1 or
+  ESMFold2), ``model_features.apply`` is deferred to ``run_prepared_structure``
+  so a background CPU producer thread never contends with GPU inference.
+  """
+  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
+  original_user_ccd = fold_input.user_ccd
+  fold_input, dropped = fold_input.expand_crosslinks(ccd=ccd)
+  if fold_input.user_ccd != original_user_ccd:
+    ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
+  for linker, a, b in dropped:
+    logging.warning('Dropped overlapping crosslink %s %s-%s', linker, a, b)
   print(f'Featurising data with {len(fold_input.rng_seeds)} seed(s)...')
   featurisation_start_time = time.time()
-  # Decoded: the CCD stores every primed nucleic-acid atom name mmCIF-quoted
-  # ("O5'"), and five characters do not fit AF3's four-character atom-name
-  # field -- so DNA and RNA fail to featurise with an error that names
-  # neither the component nor the atom. A no-op where nothing is quoted.
-  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
-  # A model that keeps a modified residue as ONE token needs that decided at
-  # featurisation time, not after: it changes how many tokens there are.
   spec = model_registry.get(model_runner.model_name)
   if featurise_off:
     spec = spec.without(featurise_off)
-  fold_input = model_features.prepare_input(fold_input, spec)
-  featurise = functools.partial(
-      featurisation.featurise_input,
-      fold_input=fold_input,
-      buckets=buckets,
-      ccd=ccd,
-      **model_registry.featurise_kwargs(spec),
-      ref_max_modified_date=ref_max_modified_date,
-      conformer_max_iterations=conformer_max_iterations,
-      resolve_msa_overlaps=resolve_msa_overlaps,
-      fix_standalone_glycans=fix_standalone_glycans,
-  )
-  featurised_examples = featurise(verbose=True)
-  # Some families need the INPUT built their way as well as the forward graph;
-  # spec.featurise says which, and this is where those conventions land. Stock
-  # AlphaFold 3, OpenFold3 and IntelliFold-2 declare none, so for them this runs
-  # only if something not tied to a model was asked for -- cyclic chains.
-  if featurise_off:
-    print(f'Featurisation conventions switched OFF: {", ".join(featurise_off)}')
-  if spec.featurise or cyclic:
-    has_msa = model_features.input_has_msa(fold_input)
-    # Once, not once per seed: the examples below differ only by rng seed, and
-    # `auto` runs a multi-billion-parameter tower.
-    esm_embeddings, lm_hidden = _resolve_esm(
-        use_esm, fold_input, model_runner)
-    featurised_examples = [
-        model_features.apply(
-            example, spec,
-            refeaturise=lambda: featurise(verbose=False),
-            model_dir=model_runner.model_dir,
-            esm=esm_embeddings,
-            lm_hidden=lm_hidden,
-            has_msa=has_msa,
-            fold_input=fold_input,
-            cyclic=cyclic,
-            # featurise_input returns one example per rng seed, in order. The
-            # seed has to come along: protenix's replay of its own inference
-            # randomness (MC dropout, per-pass MSA subsets; 2136ec2) runs only
-            # when it is given one, and no caller passed it -- the replay was
-            # dead code in every shipped fold.
-            seed=seed,
-            # protenix/mol1's sample_cutoff: an explicit --num_msa caps the rows each pass draws
-            num_msa=_NUM_MSA.value,
-        )
-        for example, seed in zip(featurised_examples, fold_input.rng_seeds,
-                                 strict=True)
-    ]
+  model_features.check_constraints_supported(fold_input, spec)
+  with _FEATURISE_LOCK:
+    fold_input = model_features.prepare_input(fold_input, spec, ccd=ccd)
+    featurise = functools.partial(
+        featurisation.featurise_input,
+        fold_input=fold_input,
+        buckets=buckets,
+        ccd=ccd,
+        **model_registry.featurise_kwargs(spec),
+        ref_max_modified_date=ref_max_modified_date,
+        conformer_max_iterations=conformer_max_iterations,
+        resolve_msa_overlaps=resolve_msa_overlaps,
+        fix_standalone_glycans=fix_standalone_glycans,
+    )
+    featurised_examples = list(featurise(verbose=True))
+    for example in featurised_examples:
+      model_features.check_template_features_supported(fold_input, example)
+    if featurise_off:
+      print(f'Featurisation conventions switched OFF: {", ".join(featurise_off)}')
+    deferred = None
+    needs_gpu_esm = bool(
+        defer_esm
+        and (spec.featurise or cyclic)
+        and use_esm is not False
+        and spec.language_model is not None
+    )
+    if (spec.featurise or cyclic) and needs_gpu_esm:
+      deferred = {
+          'spec': spec,
+          'featurise': featurise,
+          'use_esm': use_esm,
+          'cyclic': cyclic,
+          'globals': _snapshot_model_feature_globals(),
+      }
+    elif spec.featurise or cyclic:
+      featurised_examples = _apply_model_features(
+          featurised_examples, fold_input, model_runner, spec, featurise,
+          use_esm=use_esm, cyclic=cyclic,
+      )
+  if featurised_examples and deferred is None:
+    # Validate identities, declared links and CCD publication once before any forward.
+    _validate_output_layout(featurised_examples[0], fold_input)
   print(
       f'Featurising data with {len(fold_input.rng_seeds)} seed(s) took'
       f' {time.time() - featurisation_start_time:.2f} seconds.'
   )
+  return fold_input, featurised_examples, deferred
+
+
+def _validate_output_layout(
+    example: features.BatchDict, fold_input: folding_input.Input
+) -> None:
+  layout = features.ConvertModelOutput.from_data_dict(example)
+  empty = layout.empty_output_struc
+  if hasattr(empty, 'to_mmcif_dict'):
+    finalize_prediction_cif_dict(empty.to_mmcif_dict(), fold_input)
+  else:
+    finalize_prediction_cif(empty.to_mmcif(), fold_input)
+
+
+def _apply_model_features(
+    featurised_examples: Sequence[features.BatchDict],
+    fold_input: folding_input.Input,
+    model_runner: ModelRunner,
+    spec: model_registry.ModelSpec,
+    featurise,
+    *,
+    use_esm: bool | None,
+    cyclic: bool | Sequence[str],
+) -> list[features.BatchDict]:
+  has_msa = model_features.input_has_msa(fold_input)
+  esm_embeddings, lm_hidden = _resolve_esm(use_esm, fold_input, model_runner)
+  applied = []
+  cached_lm_pair = None
+  cached_tokens = None
+  for example, seed in zip(featurised_examples, fold_input.rng_seeds, strict=True):
+    reuse_lm = (
+        cached_lm_pair is not None
+        and cached_tokens is not None
+        and np.array_equal(example['token_index'], cached_tokens)
+    )
+    out = model_features.apply(
+        example, spec,
+        refeaturise=lambda: featurise(verbose=False),
+        model_dir=model_runner.model_dir,
+        esm=esm_embeddings,
+        lm_hidden=None if reuse_lm else lm_hidden,
+        lm_pair=cached_lm_pair if reuse_lm else None,
+        has_msa=has_msa,
+        fold_input=fold_input,
+        cyclic=cyclic,
+        seed=seed,
+        num_msa=_runtime_flag(_NUM_MSA),
+    )
+    if cached_lm_pair is None and lm_hidden is not None and 'lm_pair' in out:
+      cached_lm_pair = out['lm_pair']
+      cached_tokens = np.array(example['token_index'], copy=True)
+    applied.append(out)
+  return applied
+
+
+def run_prepared_structure(
+    fold_input: folding_input.Input,
+    featurised_examples: Sequence[features.BatchDict],
+    model_runner: ModelRunner,
+    *,
+    deferred: dict[str, object] | None = None,
+) -> Sequence[ResultsForSeed]:
+  """Run GPU inference and extraction on examples prepared by prepare_structure_examples."""
+  if deferred is not None:
+    with _FEATURISE_LOCK:
+      saved = _snapshot_model_feature_globals()
+      try:
+        if 'globals' in deferred:
+          _restore_model_feature_globals(deferred['globals'])
+        featurised_examples = _apply_model_features(
+            featurised_examples, fold_input, model_runner,
+            deferred['spec'], deferred['featurise'],
+            use_esm=deferred['use_esm'], cyclic=deferred['cyclic'],
+        )
+      finally:
+        _restore_model_feature_globals(saved)
+    if featurised_examples:
+      _validate_output_layout(featurised_examples[0], fold_input)
   print(
       'Running model inference and extracting output structure samples with'
       f' {len(fold_input.rng_seeds)} seed(s)...'
   )
   all_inference_start_time = time.time()
   all_inference_results = []
-  # AlphaFold 2's five parameter sets are five trained models, so for af2_* the
-  # iteration is over (seed, model) pairs rather than seeds alone. One set is
-  # the default and reproduces the old behaviour exactly; the AF3 family has a
-  # single set of weights and always takes the 1-element path.
-  # AlphaFold 2 ships FIVE parameter sets -- five separately trained models,
-  # not five seeds -- and until now inference used the first and ignored the
-  # rest. With --af2_num_models > 1 they become the SAMPLES of a seed, which is
-  # what the existing ranking already sorts and what keeps the output layout
-  # (`seed-N_sample-M`) unchanged; giving each model its own ResultsForSeed
-  # would have five entries claiming one seed and colliding on the directory.
-  # getattr, because an AF3 runner genuinely has no such property -- one set of
-  # weights -- and 1 is the right answer for it. But if af2_num_models was
-  # ASKED for and the property is missing, that is a stale library rather than
-  # a model with one set, and it must not be silently answered with 1: that is
-  # how --af2_num_models=5 ran a single model and said nothing.
   n_sets = getattr(model_runner, 'num_param_sets', 1)
-  if int(_AF2_NUM_MODELS.value) > 1 and not hasattr(model_runner,
+  if int(_runtime_flag(_AF2_NUM_MODELS)) > 1 and not hasattr(model_runner,
                                                     'num_param_sets'):
     raise RuntimeError(
         '--af2_num_models > 1 needs a runner that reports num_param_sets; '
         f'{type(model_runner).__name__} does not. On Colab this means the '
         'overlay did not carry af2/inference.py -- check dev/live/overlay.txt.')
-  n_models = max(1, min(int(_AF2_NUM_MODELS.value), n_sets))
+  n_models = max(1, min(int(_runtime_flag(_AF2_NUM_MODELS)), n_sets))
   if n_models > 1:
     print(f'Using {n_models} of {n_sets} AlphaFold 2 parameter sets; each is a '
           'sample of the seed.')
@@ -1350,15 +1538,12 @@ def predict_structure(
           batch=example, result=result, target_name=fold_input.name)
       inference_results.extend(part)
       if embeddings is None:
-        # From the first model only: these describe the input as one model saw
-        # it, and five copies of an embedding nothing ranks is just weight.
         num_tokens = len(part[0].metadata['token_chain_ids'])
         embeddings = model_runner.extract_embeddings(
             result=result, num_tokens=num_tokens)
         distogram = model_runner.extract_distogram(
             result=result, num_tokens=num_tokens)
     if model_runner.model_name == 'bioemu2':
-      # BioEmu2 reports each sample's protein physicality (bioemu2.physicality)
       from alphafold3.model.pipeline import bioemu2_physicality
       bioemu2_physicality.annotate(inference_results, fold_input)
     print(f'Extracting inference results with seed {seed} took'
@@ -1380,6 +1565,35 @@ def predict_structure(
   return all_inference_results
 
 
+def predict_structure(
+    fold_input: folding_input.Input,
+    model_runner: ModelRunner,
+    *,
+    buckets: Sequence[int] | None = None,
+    ref_max_modified_date: datetime.date | None = None,
+    conformer_max_iterations: int | None = None,
+    resolve_msa_overlaps: bool = True,
+    fix_standalone_glycans: bool = False,
+    use_esm: bool | None = None,
+    featurise_off: Sequence[str] = (),
+    cyclic: bool | Sequence[str] = False,
+) -> Sequence[ResultsForSeed]:
+  """Runs the full inference pipeline to predict structures for each seed."""
+  prepared, examples, deferred = prepare_structure_examples(
+      fold_input,
+      model_runner,
+      buckets=buckets,
+      ref_max_modified_date=ref_max_modified_date,
+      conformer_max_iterations=conformer_max_iterations,
+      resolve_msa_overlaps=resolve_msa_overlaps,
+      fix_standalone_glycans=fix_standalone_glycans,
+      use_esm=use_esm,
+      featurise_off=featurise_off,
+      cyclic=cyclic,
+  )
+  return run_prepared_structure(prepared, examples, model_runner, deferred=deferred)
+
+
 def write_fold_input_json(
     fold_input: folding_input.Input,
     output_dir: epath.PathLike,
@@ -1399,34 +1613,45 @@ def write_outputs(
     *,
     compress_large_output_files: bool = False,
     save_terms_of_use: bool = True,
+    save_full_outputs: bool = True,
+    model_name: str | None = None,
 ) -> None:
-  """Writes outputs to the specified output directory."""
+  """Write predictions, or only the top structure and summary when compact.
+
+  Library callers can select output terms with ``model_name`` without parsing
+  CLI flags. Full per-sample outputs remain the default.
+  """
   ranking_scores = []
   physicality = []
   max_ranking_score = None
   max_ranking_result = None
+  max_ranking_input = None
 
-  output_terms = model_registry.get(_MODEL.value).output_terms()
+  output_terms = model_registry.get(model_name or _runtime_flag(_MODEL)).output_terms()
 
   output_dir = epath.Path(output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
   for results_for_seed in all_inference_results:
     seed = results_for_seed.seed
     for sample_idx, result in enumerate(results_for_seed.inference_results):
-      sample_dir = output_dir / f'seed-{seed}_sample-{sample_idx}'
-      sample_dir.mkdir(parents=True, exist_ok=True)
-      post_processing.write_output(
-          inference_result=result,
-          output_dir=sample_dir,
-          name=f'{job_name}_seed-{seed}_sample-{sample_idx}',
-          compress=compress_large_output_files,
-          keep_license=save_terms_of_use,
-      )
+      if save_full_outputs:
+        sample_dir = output_dir / f'seed-{seed}_sample-{sample_idx}'
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        post_processing.write_output(
+            inference_result=result,
+            output_dir=sample_dir,
+            name=f'{job_name}_seed-{seed}_sample-{sample_idx}',
+            compress=compress_large_output_files,
+            fold_input=results_for_seed.full_fold_input,
+            keep_license=save_terms_of_use,
+        )
       if 'physicality' in result.metadata:
-        (sample_dir / f'{job_name}_seed-{seed}_sample-{sample_idx}_physicality.json').write_text(
-            json.dumps(result.metadata['physicality'], indent=2) + '\n')
+        if save_full_outputs:
+          (sample_dir / f'{job_name}_seed-{seed}_sample-{sample_idx}_physicality.json').write_text(
+              json.dumps(result.metadata['physicality'], indent=2) + '\n')
         physicality.append({'seed': seed, 'sample': sample_idx, **{
-            k: result.metadata['physicality'][k] for k in ('status', 'reason')}})
+            k: result.metadata['physicality'][k] for k in ('status', 'reason')
+            if k in result.metadata['physicality']}})
       ranking_score = float(result.metadata['ranking_score'])
       # WHICH model produced it. The name is already in the sample's mmCIF
       # (`_software.version`, from InferenceResult.model_id), but finding out
@@ -1440,8 +1665,9 @@ def write_outputs(
       if max_ranking_score is None or ranking_score > max_ranking_score:
         max_ranking_score = ranking_score
         max_ranking_result = result
+        max_ranking_input = results_for_seed.full_fold_input
 
-    if embeddings := results_for_seed.embeddings:
+    if save_full_outputs and (embeddings := results_for_seed.embeddings):
       embeddings_dir = output_dir / f'seed-{seed}_embeddings'
       embeddings_dir.mkdir(parents=True, exist_ok=True)
       post_processing.write_embeddings(
@@ -1450,7 +1676,7 @@ def write_outputs(
           name=f'{job_name}_seed-{seed}',
       )
 
-    if (distogram := results_for_seed.distogram) is not None:
+    if save_full_outputs and (distogram := results_for_seed.distogram) is not None:
       distogram_dir = output_dir / f'seed-{seed}_distogram'
       distogram_dir.mkdir(parents=True, exist_ok=True)
       distogram_path = distogram_dir / f'{job_name}_seed-{seed}_distogram.npz'
@@ -1466,10 +1692,16 @@ def write_outputs(
         terms_of_use=output_terms if save_terms_of_use else None,
         name=job_name,
         compress=compress_large_output_files,
+        fold_input=max_ranking_input,
         keep_license=save_terms_of_use,
+        save_full_confidences=save_full_outputs,
     )
     # Save csv of ranking scores with seeds and sample indices, to allow easier
     # comparison of ranking scores across different runs.
+    if not save_full_outputs:
+      if top_physicality := max_ranking_result.metadata.get('physicality'):
+        (output_dir / f'{job_name}_physicality.json').write_text(json.dumps(top_physicality, indent=2) + '\n')
+      return
     if physicality:
       (output_dir / f'{job_name}_physicality.json').write_text(json.dumps(physicality, indent=2) + '\n')
     ranking_scores_csv_path = output_dir / f'{job_name}_ranking_scores.csv'
@@ -1483,6 +1715,8 @@ def write_outputs(
         # One model, so the column would be the same word five times.
         writer.writerow(['seed', 'sample', 'ranking_score'])
         writer.writerows([r[:3] for r in ranking_scores])
+  else:
+    raise ValueError('No inference samples were produced')
 
 
 def replace_db_dir(
@@ -1516,7 +1750,7 @@ def process_fold_input(
     model_runner: None,
     output_dir: epath.PathLike,
     buckets: Sequence[int] | None = None,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
     ref_max_modified_date: datetime.date | None = None,
@@ -1538,7 +1772,7 @@ def process_fold_input(
     model_runner: ModelRunner,
     output_dir: epath.PathLike,
     buckets: Sequence[int] | None = None,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
     ref_max_modified_date: datetime.date | None = None,
@@ -1559,7 +1793,7 @@ def process_fold_input(
     model_runner: ModelRunner | None,
     output_dir: epath.PathLike,
     buckets: Sequence[int] | None = None,
-    use_esm: bool = False,
+    use_esm: bool | None = None,
     featurise_off: Sequence[str] = (),
     cyclic: bool | Sequence[str] = False,
     ref_max_modified_date: datetime.date | None = None,
@@ -1616,6 +1850,9 @@ def process_fold_input(
     ValueError: If the fold input has no chains.
   """
   print(f'\nRunning fold job {fold_input.name}...')
+  fold_input, dropped = fold_input.expand_crosslinks()
+  for linker, a, b in dropped:
+    logging.warning('Dropped overlapping crosslink %s %s-%s', linker, a, b)
 
   if not fold_input.chains:
     raise ValueError('Fold input has no chains.')
@@ -1640,7 +1877,7 @@ def process_fold_input(
     print('Running data pipeline...')
     fold_input = pipeline.DataPipeline(data_pipeline_config).process(fold_input)
 
-  if _USE_MSA_SERVER.value:
+  if _runtime_flag(_USE_MSA_SERVER):
     from alphafold3.data import msa_server as _msa_server
     _msa_server.save_msas(fold_input, output_dir)
 
@@ -1719,9 +1956,9 @@ def main(_):
     # cache cannot skip -- it stores the compiled executable, but JAX still has
     # to trace and lower the graph to know which entry to fetch.
 
-  if (_JSON_PATH.value is None) == (_INPUT_DIR.value is None):
+  if sum(p is not None for p in (_JSON_PATH.value, _CIF_PATH.value, _INPUT_DIR.value)) != 1:
     raise ValueError(
-        'Exactly one of --json_path or --input_dir must be specified.'
+        'Exactly one of --json_path, --cif_path or --input_dir must be specified.'
     )
 
   if not _RUN_INFERENCE.value and not _RUN_DATA_PIPELINE.value:
@@ -1734,9 +1971,13 @@ def main(_):
     fold_inputs = folding_input.load_fold_inputs_from_dir(_INPUT_DIR.value)
   elif _JSON_PATH.value is not None:
     fold_inputs = folding_input.load_fold_inputs_from_path(_JSON_PATH.value)
+  elif _CIF_PATH.value is not None:
+    from alphafold3.common.annotated_cif import annotated_cif_to_input
+    fold_inputs = [annotated_cif_to_input(_CIF_PATH.value, model=_MODEL.value,
+                                         max_template_date=datetime.date.fromisoformat(_MAX_TEMPLATE_DATE.value))]
   else:
     raise AssertionError(
-        'Exactly one of --json_path or --input_dir must be specified.'
+        'Exactly one of --json_path, --cif_path or --input_dir must be specified.'
     )
   # MATERIALISED so the inputs can be inspected before the model is built:
   # AlphaFold 2 has to know whether any input carries a template, because that
@@ -1924,7 +2165,7 @@ def main(_):
   cyclic = _CYCLIC.value or False
   if cyclic and [c.lower() for c in cyclic] == ['all']:
     cyclic = True
-  wants_esm = model_name == 'chai1' or model_name in model_config.ESMFOLD2_FAMILY
+  wants_esm = model_registry.get(model_name).language_model is not None
   # unset: the model's own default, which is its language model when it has one
   use_esm = wants_esm if _USE_ESM_EMBEDDINGS.value is None else _USE_ESM_EMBEDDINGS.value
   if use_esm and not wants_esm:
@@ -1982,71 +2223,24 @@ def main(_):
     # the jit target, so make the selected device the default.
     jax.config.update('jax_default_device', device)
 
-    spec = model_registry.get(model_name)
-    if spec.engine == 'af2':
-      # AlphaFold 2's parameters are DeepMind's own release under CC BY 4.0, so
-      # they are fetched FROM SOURCE rather than republished here -- point
-      # --model_dir at your own copy and this is a no-op.
-      from alphafold3.af2 import inference as af2_inference
-
-      model_dir = weights.ensure_af2_params(
-          model_dir, download=_DOWNLOAD_WEIGHTS.value)
-      # Templates need the template-trained parameter sets and the template
-      # embedder switched on, so this is decided by the INPUT rather than a flag.
-      af2_templates = any(getattr(c, 'templates', None)
-                          for fi in fold_inputs for c in fi.chains)
-      print('Building AlphaFold 2 from scratch...')
-      # 🔴 THREE THINGS THIS DID NOT PASS, AND --num_msa WAS ONE OF THEM.
-      # AF2ModelRunner takes num_msa and num_extra_msa and this named
-      # neither, so `--num_msa 64` lowered AF3's memory and did nothing at
-      # all for AF2 -- a flag that looks like a control and is not, which is
-      # the fourth of those in this file's history. Passed only when SET, so
-      # the runner's own 512/1024 remain the defaults.
-      #
-      # AND THE RECYCLE DEFAULT IS THE MODEL'S, NOT THE FLAG'S. --num_recycles
-      # defaults to 10, which is AlphaFold 3's number; AlphaFold 2's is 3, and
-      # ten passes of it is three times the work for a model that converged
-      # seven passes ago. An explicit --num_recycles still wins, which is what
-      # `.present` asks.
-      _af2_kw = {}
-      if _NUM_MSA.value is not None:
-        _af2_kw['num_msa'] = _NUM_MSA.value
-      if _NUM_EXTRA_MSA.value is not None:
-        _af2_kw['num_extra_msa'] = _NUM_EXTRA_MSA.value
-      model_runner = af2_inference.AF2ModelRunner(
-          spec, device=device, model_dir=model_dir,
-          num_recycles=(_NUM_RECYCLES.value if _NUM_RECYCLES.present else 3),
-          use_templates=af2_templates,
-          use_dropout=_DROPOUT.value,
-          **_af2_kw,
-      )
-    else:
-      # Idempotent after the first run: a directory that already holds a blob is
-      # left alone. AlphaFold 3's own parameters are never fetched.
-      model_dir = weights.ensure_weights(
-          model_name, model_dir, download=_DOWNLOAD_WEIGHTS.value,
-          precision=_WEIGHTS_PRECISION.value)
-
-      print('Building model from scratch...')
-      model_runner = ModelRunner(
-          config=make_model_config(
-              flash_attention_implementation=typing.cast(
-                  tokamax.DotProductAttentionImplementation,
-                  _FLASH_ATTENTION_IMPLEMENTATION.value,
-              ),
-              glu_kernel=_GLU_KERNEL.value,
-              num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
-              num_sampling_steps=_NUM_SAMPLING_STEPS.value,
-              num_recycles=_NUM_RECYCLES.value,
-              return_embeddings=_SAVE_EMBEDDINGS.value,
-              return_distogram=_SAVE_DISTOGRAM.value,
-              model_name=model_name,
-              num_msa=_NUM_MSA.value,
-          ),
-          device=device,
-          model_dir=model_dir,
-          use_dropout=_DROPOUT.value,
-      )
+    model_runner = make_model_runner(
+        model_name, device=device, model_dir=model_dir,
+        num_recycles=(_NUM_RECYCLES.value if _NUM_RECYCLES.present
+                      or model_registry.get(model_name).engine != 'af2' else 3),
+        num_sampling_steps=_NUM_SAMPLING_STEPS.value,
+        num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
+        use_templates=any(getattr(c, 'templates', None)
+                          for fi in fold_inputs for c in fi.chains),
+        use_dropout=_DROPOUT.value,
+        num_msa=_runtime_flag(_NUM_MSA), num_extra_msa=_NUM_EXTRA_MSA.value,
+        flash_attention_implementation=_FLASH_ATTENTION_IMPLEMENTATION.value,
+        glu_kernel=_GLU_KERNEL.value,
+        download_weights=_DOWNLOAD_WEIGHTS.value,
+        weights_precision=_WEIGHTS_PRECISION.value,
+        return_embeddings=_SAVE_EMBEDDINGS.value,
+        return_distogram=_SAVE_DISTOGRAM.value,
+    )
+    model_dir = model_runner.model_dir
     # Check we can load the model parameters before launching anything.
     print('Checking that model parameters can be loaded...')
     _ = model_runner.model_params
@@ -2062,7 +2256,7 @@ def main(_):
     if _NUM_SEEDS.value is not None:
       print(f'Expanding fold job {fold_input.name} to {_NUM_SEEDS.value} seeds')
       fold_input = fold_input.with_multiple_seeds(_NUM_SEEDS.value)
-    if _USE_MSA_SERVER.value:
+    if _runtime_flag(_USE_MSA_SERVER):
       from alphafold3.data import msa_server as _msa_server
       fold_input = _msa_server.fill_missing_msas(
           fold_input,

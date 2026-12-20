@@ -20,6 +20,7 @@
 """Tests the AlphaFold 3 data pipeline."""
 
 import contextlib
+import dataclasses
 import datetime
 import difflib
 import functools
@@ -206,6 +207,38 @@ class DataPipelineTest(parameterized.TestCase):
       with open(path, 'rt') as f:
         with self.subTest(path.name):
           folding_input.Input.from_json(f.read())
+
+  def test_cif_search_matches_json_and_preserves_coordinate_targets(self):
+    """Real miniature-database searches for JSON, CIF and combined targets."""
+    try:
+      from alphafold3.common.annotated_cif import annotated_cif_to_input, write_fold_input_cif
+    except ImportError:
+      self.skipTest('Requires the annotated-cif extra')
+    original = folding_input.Input.from_json(self._test_input_json)
+    source = pathlib.Path(self.create_tempdir().full_path) / 'search.cif'
+    write_fold_input_cif(original, source)
+    cif_input = annotated_cif_to_input(source)
+    search = pipeline.DataPipeline(self._data_pipeline_config)
+    expected = search.process(original)
+    actual = search.process(cif_input)
+    self.assertEqual(json.loads(actual.to_json()), json.loads(expected.to_json()))
+    # Search and retain an already supplied template, without losing its
+    # explicit coordinate provenance when new hits are appended.
+    hit = expected.protein_chains[0].templates[0]
+    target = folding_input.Template(mmcif=hit.mmcif, query_to_template_map=hit.query_to_template_map,
+                                    coordinate_target=True)
+    chain = original.protein_chains[0]
+    combined = dataclasses.replace(original, template_search_chains=(chain.id,), chains=[
+        folding_input.ProteinChain(id=chain.id, sequence=chain.sequence, ptms=chain.ptms,
+                                   unpaired_msa=None, paired_msa=None, templates=[target]),
+        *original.ligands])
+    with self.assertRaisesRegex(ValueError, 'search is pending'):
+      featurisation.validate_fold_input(combined)
+    combined = search.process(combined)
+    self.assertEmpty(combined.template_search_chains)
+    self.assertIs(combined.protein_chains[0].templates[0], target)
+    self.assertEqual(combined.protein_chains[0].templates[1:], expected.protein_chains[0].templates)
+    self.assertEqual(combined.protein_chains[0].paired_msa, expected.protein_chains[0].paired_msa)
 
   def test_config(self):
     # pin bfloat16 for test stability

@@ -419,7 +419,8 @@ class StructureCleaningTest(test_utils.StructureTestCase):
         num_pp_bonds += 1
     self.assertEqual(num_pp_bonds, expected_num_polymer_polymer_bonds)
 
-  def test_fix_standalone_glycans(self):
+  @parameterized.parameters("O4", "O6")
+  def test_fix_standalone_glycans(self, acceptor):
     struc = structure.from_sequences_and_bonds(
         sequences=[
             '(ASN)(ALA)(ALA)(ALA)(ASN)',  # A = Protein chain, 5 residues.
@@ -435,7 +436,7 @@ class StructureCleaningTest(test_utils.StructureTestCase):
         chain_ids=['A', 'B', 'C', 'D', 'E'],
         bonded_atom_pairs=[
             ((0, 0, 'ND2'), (2, 0, 'C1')),  # A--C: ASN--NAG.
-            ((3, 0, 'O6'), (3, 1, 'C1')),  # D--D: NAG--FUC.
+            ((3, 0, acceptor), (3, 1, 'C1')),  # D--D: NAG--FUC.
             ((0, 0, 'ND2'), (4, 0, 'C1')),  # A--E: ASN--NAG.
             ((4, 0, 'O6'), (4, 1, 'C1')),  # E--E: NAG--FUC.
         ],
@@ -498,9 +499,9 @@ class StructureCleaningTest(test_utils.StructureTestCase):
       self.assertEqual(clean_struc_unfixed.filter(atom_name='O1').num_atoms, 0)
 
     with self.subTest('clean_struc_fixed_atoms'):
-      # Only 5 O1s are removed (kept for the standalone NAG).
-      self.assertEqual(clean_struc_fixed.num_atoms, 109)
-      self.assertEqual(clean_struc_fixed.filter(atom_name='O1').num_atoms, 1)
+      # Retain O1 on the standalone NAG and the reducing end of the branched glycan.
+      self.assertEqual(clean_struc_fixed.num_atoms, 110)
+      self.assertSequenceEqual(clean_struc_fixed.filter(atom_name='O1').chain_id.tolist(), ['B', 'D'])
 
 
 if __name__ == '__main__':

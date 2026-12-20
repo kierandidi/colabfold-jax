@@ -5,10 +5,14 @@ instructions, kept for this fork, which runs further AF3-architecture models
 through `--model` and is also published on PyPI as `alphafold3-colabfold`. The
 genetic databases and the AlphaFold 3 model parameters below are needed only for
 the local data pipeline and for `--model=alphafold3`; the other models fetch
-their own weights on first use. The PyPI wheel holds the `alphafold3` package
-only: `run_alphafold.py` and `fetch_databases.sh` are in this repository, and
-JAX, Haiku, RDKit and absl are in the `runtime` dependency group of
-`pyproject.toml`, not in the wheel's requirements. See the
+their own weights on first use. Wheels built from this checkout include the
+`alphafold3` package and root `run_alphafold.py` runner, exposed through the
+`colabfold-jax` command. `fetch_databases.sh` remains in this repository. JAX,
+Haiku, RDKit, absl and tokamax are available through the `runtime` optional
+extra. The `annotated-cif` extra adds AtomWorks and Biotite.
+Install a wheel containing these extras or build this checkout; older published
+wheels may not expose them. GPU JAX and model/CCD data are installed separately.
+See the [annotated-CIF API](annotated_cif.md) for library usage and the
 [README](../README.md#the-models-this-fork-runs) for the models, their weights
 and the Colab notebook.
 
@@ -551,8 +555,18 @@ resort to running AlphaFold 3 in the slow CPU-only mode even though it has a GPU
     uv venv --python 3.12
     source .venv/bin/activate
     uv sync --group runtime
+    mkdir -p "$PWD/libcifpp"
+    curl -fsSL https://pdbsnapshots.s3.us-west-2.amazonaws.com/20260101/pub/pdb/data/monomers/components.cif.gz \
+      | gzip -d > "$PWD/libcifpp/components.cif"
+    export LIBCIFPP_DATA_DIR="$PWD/libcifpp"
     uv run build_data
     ```
+
+    This explicitly fetches the same pinned wwPDB CCD snapshot used by CI.
+    To use an existing full CCD, set `LIBCIFPP_DATA_DIR` to the directory
+    containing `components.cif`. `build_data` also looks in the environment's
+    `site-packages/share/libcifpp` and raises a preparation error when the file
+    is missing; it does not download data.
 
 6.  Check the installation by running the AlphaFold 3 data test:
 
