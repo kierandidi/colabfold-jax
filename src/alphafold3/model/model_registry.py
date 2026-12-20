@@ -891,6 +891,7 @@ _FEATURISE = {
     # out-of-range keys (diffusion.py AttentionIndex, as protenix); and pads its
     # four template slots with empty GAP-typed ones its template embedder reads.
     'helixfold3': dict(padded_keys=True, ccd_leaving_atoms=True,
+                       helixfold3_conformers=True,
                        drop_inner_terminal_atoms='keep_all',
                        keep_ligand_leaving_atoms=True,
                        empty_template_gap='no_msa', empty_template_gap_slots='atoms',
