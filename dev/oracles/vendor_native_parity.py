@@ -134,6 +134,16 @@ def _vendor(model, *args):
   env.setdefault('MSA_ALL_ROWS', '1')
   if model.startswith('esmfold2'):
     env.setdefault('HF_HUB_OFFLINE', '1')
+  if model == 'openfold3':
+    # Stock OpenFold3 0.4.5 (the newest release that loads of3-p2-155k) has
+    # three MSA bugs fixed upstream in v0.5.0 (PARITY.md): broken profile
+    # indexing (np.repeat vs np.tile), 4x deletion_value scaling (8/pi vs
+    # 2/pi), and dropped precomputed paired MSAs. Enable the runner's patches
+    # by default so `vendor_native_parity.py openfold3` matches PARITY.md's
+    # sweep contract; callers auditing raw 0.4.5 can override with =0.
+    env.setdefault('OF3_DIAG_FIX_PROFILE', '1')
+    env.setdefault('OF3_DIAG_FIX_DELETION', '1')
+    env.setdefault('OF3_DIAG_FIX_PAIRED', '1')
   if model == 'chai1':
     env.setdefault('CHAI_DOWNLOADS_DIR', _H + '/chai1_weights')
     env.setdefault('DISABLE_PANDERA_IMPORT_WARNING', 'True')
@@ -1006,6 +1016,31 @@ def bioemu2_steer(name, j, recycles):
   return rows
 
 
+def _blob_precision_row(model_dir):
+  """Report when `model_dir` holds a quantised blob rather than float32.
+
+  Strict fp32 parity thresholds (PARITY <= 1e-3, CLOSE <= 1e-2) assume float32
+  weights; loading `.int8.bin.zst` / `.bf16.bin.zst` / `.fp16.bin.zst` silently
+  makes every case read BAD (and trips bifurcation-sensitive cases such as
+  openfold3 heterodimer). Report it explicitly as an INFO row.
+  """
+  from alphafold3.model import params as afp
+  try:
+    files, _ = afp.select_model_files(model_dir)
+  except FileNotFoundError:
+    return []
+  names = [f.name for f in files]
+  for tag in ('int8', 'bf16', 'fp16'):
+    if any(f'.{tag}.bin' in nm for nm in names):
+      return [(
+          'weights',
+          'loaded quantised %s blob (%s); strict fp32 parity requires '
+          'float32 weights (set MODEL_DIR)' % (tag, names[0]),
+          'INFO',
+      )]
+  return []
+
+
 def run_case(model, name, j, recycles, bf16, graded=False):
   if model == 'bioemu2':
     return bioemu2_case(name, j, recycles)
@@ -1025,6 +1060,7 @@ def run_case(model, name, j, recycles, bf16, graded=False):
       rows += _tower_rows(model, j, hidden)
     rows += _chai_esm(model, j, bdir)
     batch, raw, cfg, model_dir = featurise_ours(model, j, recycles, bf16)
+    rows += _blob_precision_row(model_dir)
     idx, arows = align(raw, lay)
     rows += arows
     ok = idx[:, 0] >= 0
