@@ -36,6 +36,8 @@ annotated-cif = [
 ]
 runtime = [
     "absl-py>=2.3.1",
+    # Boltz-2 template hit alignment uses Bio.Align with the BLASTP scoring preset.
+    "biopython>=1.84",
     "dm-haiku==0.0.17",
     # JAX's bounded persistent cache uses a group-writable, stable lock inode.
     "filelock>=4.2.9",

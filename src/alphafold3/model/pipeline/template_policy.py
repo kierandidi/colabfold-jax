@@ -18,7 +18,8 @@ vendors ported here each read a template differently, and every difference is a 
                                            (map_token_pos_to_template_residues). A batch-level rule, after
                                            featurisation: unknown_restype_templates
   realign     'given' (AF3)                AF3, IntelliFold (re-aligns within the hit range), chai
-              'whole_chain'                boltz (aligns the query to the whole template chain itself), protenix,
+              'boltz_offset'               Boltz-2 extends a local BLASTP alignment's offset to both ends
+              'whole_chain'                protenix,
                                            OpenDDE (kalign to the chain's whole SEQRES), OpenFold3 (CIF-direct:
                                            kalign to the chain's canonical sequence)
   prefilter   False (AF3)
@@ -51,7 +52,7 @@ import numpy as np
 
 DEFAULT = dict(altloc='occupancy', modified='parent', realign='given', prefilter=False, hit_letter='X', rank=False)
 _AXES = {'altloc': ('occupancy', 'first'), 'modified': ('parent', 'unk_n', 'drop_hit', 'unk_restype'),
-         'realign': ('given', 'whole_chain'), 'prefilter': (False, True), 'hit_letter': ('X', 'parent'),
+         'realign': ('given', 'whole_chain', 'boltz_offset'), 'prefilter': (False, True), 'hit_letter': ('X', 'parent'),
          'rank': (False, True)}
 
 # OpenFold3 TemplatePreprocessorSettings.cif_direct_min_score
@@ -103,7 +104,7 @@ def apply(fold_input, policy):
         continue
       qmap = dict(t.query_to_template_map)
       seqres = None
-      if p['prefilter'] or p['realign'] == 'whole_chain' or p['rank']:
+      if p['prefilter'] or p['realign'] != 'given' or p['rank']:
         seqres, date = template_seqres(t.mmcif, p['hit_letter'])
       if p['prefilter']:
         hit = ''.join(seqres[j] for j in sorted(qmap.values()) if j < len(seqres))
@@ -115,6 +116,10 @@ def apply(fold_input, policy):
           continue
       if p['realign'] == 'whole_chain':
         qmap = global_align(query, seqres)
+      elif p['realign'] == 'boltz_offset':
+        qmap = boltz_offset_map(query, seqres)
+        if not qmap:
+          continue
       if p['prefilter']:
         processed = ''.join(seqres[qmap[i]] for i in sorted(qmap))
         if processed in seen:
@@ -285,9 +290,32 @@ def template_seqres(cif, modified_letter='X'):
   return seq, (min(dates) if dates else '')
 
 
+def boltz_offset_map(query, template):
+  """Reproduce Boltz-2's get_local_alignments and process_template_features.
+
+  Every optimal local hit supplies an offset. The featuriser applies it to
+  *all* overlapping positions, including residues outside the aligned block.
+  Later tied offsets overwrite overlapping assignments in the same row.
+  """
+  from Bio import Align
+
+  if not query or not template:
+    return {}
+  aligner = Align.PairwiseAligner(scoring='blastp')
+  aligner.mode = 'local'
+  aligner.open_gap_score = aligner.extend_gap_score = -1000
+  mapping = {}
+  for hit in aligner.align(query, template):
+    i, j = hit.coordinates[:, 0]
+    offset = int(j - i)
+    for q in range(max(0, -offset), min(len(query), len(template) - offset)):
+      mapping[q] = q + offset
+  return mapping
+
+
 def global_align(a, b):
   """Needleman-Wunsch (match 1, mismatch -1, gap -1) of a onto b -> {i_a: i_b}. Stands in for the alignment a vendor
-  re-aligns a template with (kalign for protenix, boltz's own): on the near-identical sequences a template is, the
+  re-aligns a template with (e.g. kalign for protenix): on the near-identical sequences a template is, the
   optimal global alignment is the one they return."""
   n, m = len(a), len(b)
   score = np.zeros((n + 1, m + 1), np.int32)

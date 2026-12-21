@@ -458,7 +458,7 @@ def _widen_rosettafold3(cfg):
 TEMPLATE_POLICIES = {
     # boltz: gemmi keeps the first altloc; a modified residue is atomised (its N stands for it); the YAML takes a whole
     # chain and boltz aligns the query to it
-    'boltz2': dict(altloc='first', modified='unk_n', realign='whole_chain'),
+    'boltz2': dict(altloc='first', modified='unk_n', realign='boltz_offset'),
     # protenix's template featuriser (OpenDDE copies it): prefilter, kalign to the whole SEQRES, a modified residue UNK
     **{m: dict(modified='unk_n', realign='whole_chain', prefilter=True, hit_letter='X')
        for m in ('protenix1', 'protenix2', 'mol1', 'opendde')},
