@@ -1267,6 +1267,39 @@ def _protein_sequences(fold_input):
           if isinstance(c, folding_input.ProteinChain)]
 
 
+def _embed_proteins(fold_input, model_dir, family, *tower):
+  """Run the tower on intact chains; gather retained rows before projection.
+
+  ESM-C reads modified residues as X, whereas chai-lab uses gemmi's
+  tabulated letters. Keep the CCD sequence for both retained and omitted
+  residues so each tower sees the same input as an uncropped run.
+  """
+  from alphafold3.constants import chai1_esm_letters, residue_names
+  from alphafold3.model import esm
+
+  sequences, rows = [], []
+  offset = 0
+  for chain in fold_input.protein_chains:
+    if chain.id in fold_input.protein_context:
+      codes, indices = fold_input.protein_context[chain.id]
+      letters = [
+          residue_names.PROTEIN_COMMON_THREE_TO_ONE.get(code)
+          or (chai1_esm_letters.esm_letter(code) if family == 'esm2' else 'X')
+          for code in codes]
+    else:
+      letters = list(chain.sequence)
+      indices = range(len(letters))
+    # The structural adapter can atomize a retained linked product even
+    # when its source CCD name was a standard amino acid.
+    for code, position in chain.ptms:
+      letters[indices[position - 1]] = chai1_esm_letters.esm_letter(code) if family == 'esm2' else 'X'
+    sequences.append(''.join(letters))
+    rows.extend(offset + i for i in indices)
+    offset += len(letters)
+  hidden = esm.embed(sequences, model_dir, family, *tower)
+  return hidden[rows] if fold_input.protein_context else hidden
+
+
 def _resolve_esm(use_esm, fold_input, model_runner):
   """Resolve ESM2 rows or ESM-C rows and shim parameters for featurisation.
 
@@ -1296,23 +1329,7 @@ def _resolve_esm(use_esm, fold_input, model_runner):
       # The ESM2 projection has no bias, so no protein rows contribute zero.
       return None, None
     print('Running the ESM2 tower for chai-1...')
-    # Rows follow input-chain order; model_features maps them to cleaned batch
-    # tokens by chain ID and residue index.
-    # chai-lab hands ESM2 its entity sequence, each residue as gemmi's tabulated
-    # one-letter code when that is one of the twenty (chai_lab 0.6.1
-    # data/parsing/structure/sequence.py:55-72): a modified residue reads its
-    # parent's letter where gemmi lists one (SEP -> S, PCA -> E) and X otherwise
-    # (HY3, a cap) -- constants/chai1_esm_letters.py.
-    from alphafold3.constants import chai1_esm_letters
-    sequences = []
-    for c in fold_input.chains:
-      if not isinstance(c, folding_input.ProteinChain):
-        continue
-      mods = {p: code for code, p in (c.ptms or ())}
-      sequences.append(''.join(
-          chai1_esm_letters.esm_letter(mods[i + 1]) if i + 1 in mods else a
-          for i, a in enumerate(c.sequence)))
-    rows = esm.embed(sequences, weights_lib.default_dir('esm2'), 'esm2')
+    rows = _embed_proteins(fold_input, weights_lib.default_dir('esm2'), 'esm2')
     print(f'ESM2 embeddings {rows.shape}')
     return rows, None
 
@@ -1321,11 +1338,7 @@ def _resolve_esm(use_esm, fold_input, model_runner):
         f'{"" if len(sequences) == 1 else f" ({len(sequences)} chains)"}...')
   # Expand hidden states onto the full token grid before the shim: its biases
   # contribute to RNA, DNA and ligand pairs even without any protein chains.
-  sequences = [
-      ''.join('X' if i + 1 in {p for _, p in (c.ptms or ())} else a
-              for i, a in enumerate(c.sequence))
-      for c in fold_input.chains if isinstance(c, folding_input.ProteinChain)]
-  rows = (esm.embed(sequences, weights_lib.default_dir(tower), 'esmc', tower)
+  rows = (_embed_proteins(fold_input, weights_lib.default_dir(tower), 'esmc', tower)
           if sequences else None)
   return None, (rows, esm.load_shim_params(model_runner.model_dir, model_name))
 
