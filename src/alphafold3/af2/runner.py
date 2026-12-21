@@ -576,7 +576,8 @@ class AF2Runner:
 
   # -------------------------------------------------------------------- apply
 
-  def apply(self, params, inputs, key=None, model_params=None, on_recycle=None):
+  def apply(self, params, inputs, key=None, model_params=None, on_recycle=None,
+            *, native_multimer_rng=False):
     """parameters -> outputs; pure and differentiable
 
     Recycling runs here rather than in the design loop. num_recycle extra passes
@@ -588,12 +589,20 @@ class AF2Runner:
     on_recycle(pass_index, outputs) watches each pass; returning True from a
     recycle ends the loop there and returns that pass (an early stop).
 
+    native_multimer_rng reproduces DeepMind's single-ensemble prediction
+    keys for MSA sampling and masking. Other callers keep their existing
+    feature and model random streams.
+
     Before this, num_recycle set a config field and nothing drove a loop, so
     num_recycle=1 gave a loss identical to num_recycle=0 to full precision. It
     was the third flag in this codebase that looked like a control and was not.
     """
     if key is None:
       key = jax.random.PRNGKey(0)
+    if native_multimer_rng:
+      # modules_multimer.AlphaFold starts recycling with hk.next_rng_key().
+      # Our MSA features are computed outside the Haiku transform.
+      _, key = jax.random.split(key)
     # model_params is chosen HOST-SIDE per step (Design.run -> sample_model_params)
     # and passed in, so only this one set is in the graph. Falls back to the first
     # model when the caller does not sample (single-model or a plain predict).
@@ -601,9 +610,13 @@ class AF2Runner:
     n = int(getattr(self.cfg.model, 'num_recycle', 0) or 0)
 
     def one_pass(params, inputs, key):
-      k1, k2 = jax.random.split(key)
-      full, seq = self.features(params, inputs, k1)
-      return self._runner.apply(mp, k2, full), full, seq
+      feature_key, model_key = jax.random.split(key)
+      if native_multimer_rng:
+        # AlphaFoldIteration passes the second key to the first ensemble's
+        # embedder, which splits it for MSA sampling and BERT masking.
+        feature_key, model_key = model_key, feature_key
+      full, seq = self.features(params, inputs, feature_key)
+      return self._runner.apply(mp, model_key, full), full, seq
 
     # rematerialise the recycle body: the gradient flows through every pass
     # while only one pass's activations are kept, at the cost of recomputing
@@ -635,8 +648,10 @@ class AF2Runner:
         prev = jax.lax.stop_gradient(prev)
       inputs = {**inputs, 'prev': prev}
 
-    key, sub = jax.random.split(key)
-    outputs, full, seq = one_pass(params, inputs, sub)
+    # DeepMind uses the remaining key directly for the final pass.
+    if not native_multimer_rng:
+      _, key = jax.random.split(key)
+    outputs, full, seq = one_pass(params, inputs, key)
     # The last pass is a recycle too as far as a watcher is concerned: it is
     # the one whose structure is kept, so a view that skipped it would stop
     # one frame short of the answer.
