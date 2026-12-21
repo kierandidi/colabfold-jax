@@ -18,6 +18,7 @@ The role ids follow OpenDDE's STRUCTURAL_TOKEN_ROLES:
 
 from . import featurization  # noqa: F401  (kept for parity with sibling modules)
 from ..components import haiku_modules as hm
+from ..components import mapping
 import haiku as hk
 import jax
 import jax.numpy as jnp
@@ -35,6 +36,32 @@ def _embed(table_name, n, c, idx):
       table_name, shape=[n, c], dtype=jnp.float32,
       init=hk.initializers.Constant(0.0))
   return table[idx]
+
+
+def _projection_rows(tokens, channels):
+  # OpenDDE v2, 3456 tokens: each unsharded FP32 activation is 22.78 GiB.
+  return 64 if channels == 512 and tokens > 1024 else None
+
+
+def _project_pairs(z_res, parent, role, weights, shard_size):
+  """Gather only the parent rows needed for this part of the role projection."""
+  def project_rows(parents, roles):
+    z = z_res[parents][:, parent]
+    idx = roles[:, None] * N_ROLES + role[None, :]
+    present = jnp.zeros((N_ROLES * N_ROLES,), bool).at[idx].set(True)
+
+    def accumulate(k, delta):
+      # The masks are disjoint. Masking before the linear keeps the compiler
+      # from materialising every role pair's projection simultaneously.
+      def project(d):
+        zk = jnp.where((idx == k)[..., None], z, 0.0)
+        return d + jnp.einsum('ijc,cd->ijd', zk, weights[k])
+      return jax.lax.cond(present[k], project, lambda d: d, delta)
+
+    return z + jax.lax.fori_loop(
+        0, N_ROLES * N_ROLES, accumulate, jnp.zeros_like(z))
+
+  return mapping.sharded_apply(project_rows, shard_size)(parent, role)
 
 
 class StructuralTokenExpander(hk.Module):
@@ -103,32 +130,11 @@ class StructuralTokenExpander(hk.Module):
             'next_bb': next_bb, 'role_pair_type': rpt}
 
   def _pair(self, z_res, parent, role, pf):
-    z_parent = z_res[parent][:, parent]                      # (S, S, c_z)
-
-    # Per-(role_i, role_j) linear projection: 49 matrices selected by role pair.
-    # delta[i,j] = z[i,j] @ W[role_pair(i,j)]. Computed as a rolled fori_loop that
-    # masks z to the k-th role pair BEFORE projecting and accumulates -- identical to
-    # the select form (disjoint masks; a zeroed row projects to zero) but keeps only ONE
-    # (S,S,c_z) projection live at a time. The naive unrolled `where(role==k, z@W[k], .)`
-    # let XLA fuse all 49 projections into one select_n, blowing up peak memory ~49x
-    # (the opendde structural-token OOM at S~512).
-    W = hk.get_parameter(
+    weights = hk.get_parameter(
         'pair_block_proj', shape=[N_ROLES * N_ROLES, self.c_z, self.c_z],
         dtype=jnp.float32, init=hk.initializers.Constant(0.0))
-    role_pair_idx = role[:, None] * N_ROLES + role[None, :]  # (S, S)
-
-    # a protein uses 4 of the 49 role pairs; the absent ones would only add exact zeros
-    present = jnp.zeros((N_ROLES * N_ROLES,), bool).at[role_pair_idx].set(True)
-
-    def _accum(k, delta):
-      def project(delta):
-        zk = jnp.where((role_pair_idx == k)[..., None], z_parent, 0.0)
-        return delta + jnp.einsum('ijc,cd->ijd', zk, W[k])
-      return jax.lax.cond(present[k], project, lambda d: d, delta)
-
-    delta = jax.lax.fori_loop(
-        0, N_ROLES * N_ROLES, _accum, jnp.zeros_like(z_parent))
-    z_struct = z_parent + delta
+    z_struct = _project_pairs(
+        z_res, parent, role, weights, _projection_rows(parent.shape[0], self.c_z))
 
     # Learned pair init bias from structural relationships.
     z_struct = z_struct + _embed('same_parent_embedding', 2, self.c_z, pf['same_parent'].astype(jnp.int32))
