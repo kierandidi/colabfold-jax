@@ -58,26 +58,82 @@ TARGET_RMS = 1e-2
 FINEST_ROWS = 16
 
 
-def quantise_int8(a, block_rows=BLOCK_ROWS, target_rms=TARGET_RMS):
+def _layer_block(inner_rows, limit):
+  """Largest divisor of `inner_rows` in [FINEST_ROWS, limit], keeping blocks inside a single layer."""
+  if not limit:
+    return limit
+  if inner_rows <= limit:
+    return inner_rows
+  if inner_rows % limit == 0:
+    return limit
+  for d in range(limit - 1, FINEST_ROWS - 1, -1):
+    if inner_rows % d == 0:
+      return d
+  # No divisor in [FINEST_ROWS, limit] (e.g. prime inner_rows): keep one block
+  # per layer when modest so we never blow up scales to block=1.
+  return inner_rows if inner_rows <= 4 * limit else limit
+
+
+def _next_layer_block(inner_rows, block):
+  """Next finer divisor of `inner_rows` below `block` (preferring <= block // 2), or 0 if none >= FINEST_ROWS."""
+  target = block // 2
+  for d in range(min(target, block - 1), FINEST_ROWS - 1, -1):
+    if inner_rows % d == 0:
+      return d
+  for d in range(block - 1, target, -1):
+    if inner_rows % d == 0:
+      return d
+  return 0
+
+
+def quantise_int8(a, block_rows=BLOCK_ROWS, target_rms=TARGET_RMS, *, layer_axes=0):
   """symmetric per-channel, per-row-block int8. Returns (int8 array, fp32 scales).
 
-  The block is halved until the dequantised tensor is within `target_rms`
+  The block is refined until the dequantised tensor is within `target_rms`
   RELATIVE rms of the original, or the block reaches FINEST_ROWS. Relative, not
   absolute: these tensors span many orders of magnitude and an absolute target
   would block the large ones finely and the small ones not at all.
+
+  When `layer_axes > 0` (Haiku `layer_stack` weights, whose leading axes index
+  independent layers), blocks are aligned to divide each layer's inner row
+  count so a scale never straddles a layer boundary, and the `target_rms` gate
+  is checked per layer as well as globally so a low-norm layer is not masked by
+  higher-norm neighbours.
   """
   a = np.asarray(a, dtype=np.float32)
   norm = float(np.sqrt(np.mean(a.astype(np.float64) ** 2)))
-  block = block_rows
+  if layer_axes > 0 and a.ndim >= layer_axes + 2:
+    n_layers = int(np.prod(a.shape[:layer_axes]))
+    inner_rows = int(np.prod(a.shape[layer_axes:-1]))
+  else:
+    n_layers = 1
+    inner_rows = int(np.prod(a.shape[:-1]))
+  block = _layer_block(inner_rows, block_rows) if n_layers > 1 else block_rows
+  layer_norms = None
+  if n_layers > 1:
+    layer_norms = np.sqrt(np.mean(a.astype(np.float64).reshape(n_layers, -1) ** 2, axis=1))
   while True:
     q, scale = _quantise_blocked(a, block)
     if not block or target_rms is None or norm < 1e-20 or block <= FINEST_ROWS:
       return q, scale
-    err = float(np.sqrt(np.mean(
-        (a - dequantise_int8(q, scale)).astype(np.float64) ** 2)))
-    if err / norm <= target_rms:
+    rec = dequantise_int8(q, scale)
+    diff2 = (a - rec).astype(np.float64) ** 2
+    err = float(np.sqrt(np.mean(diff2)))
+    ok = err / norm <= target_rms
+    if ok and layer_norms is not None:
+      l_errs = np.sqrt(np.mean(diff2.reshape(n_layers, -1), axis=1))
+      active = layer_norms > max(1e-20, 1e-4 * norm)
+      if np.any(active) and float(np.max(l_errs[active] / layer_norms[active])) > target_rms:
+        ok = False
+    if ok:
       return q, scale
-    block //= 2
+    if n_layers > 1 and inner_rows % block == 0:
+      nxt = _next_layer_block(inner_rows, block)
+      if not nxt:
+        return q, scale
+      block = nxt
+    else:
+      block //= 2
 
 
 def _quantise_blocked(a, block_rows):
@@ -165,7 +221,7 @@ def quantise_records(records, scheme, *, min_elements=MIN_ELEMENTS):
     if arr.dtype != np.float32:
       arr = arr.astype(np.float32)         # bfloat16 in, from an older converter
     if use_int8 and _quantisable(arr, min_elements):
-      q, scale = quantise_int8(arr)
+      q, scale = quantise_int8(arr, layer_axes=scope.count('__layer_stack'))
       out.append((scope, name, q))
       out.append((scope, name + SCALE_SUFFIX, scale))
     elif half == 'fp16' and arr.size and np.abs(arr[np.isfinite(arr)]).max(initial=0) > _FP16_MAX:
