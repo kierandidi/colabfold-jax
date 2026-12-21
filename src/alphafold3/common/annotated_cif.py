@@ -1123,12 +1123,13 @@ def _template_targets(atoms: AtomArray, block: CIFBlock) -> np.ndarray:
         category = block.get(name)
         if category is None:
             return result
-        indices = category['idx0'].as_array(int)
+        indices = category['idx0'].as_array(int, masked_value=-1)
         if (block['atom_site'].row_count != len(atoms) or (indices < 0).any()
                 or (indices >= len(atoms)).any() or len(np.unique(indices)) != len(indices)):
             raise ValueError('Ambiguous atom indices in coordinate annotation')
-        result[indices] = (np.column_stack([category[f'val{i}'].as_array(dtype) for i in range(width)])
-                           if width > 1 else category['val'].as_array(dtype))
+        result[indices] = (np.column_stack([
+            category[f'val{i}'].as_array(dtype, masked_value=np.nan) for i in range(width)])
+                           if width > 1 else category['val'].as_array(dtype, masked_value=-2))
         return result
 
     targets = values('condition_coordinate_1_atom', 3, np.nan, float)
