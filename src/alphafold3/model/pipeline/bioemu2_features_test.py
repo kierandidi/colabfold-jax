@@ -94,6 +94,60 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     self.assertIn(edge(('A', 3, 'C'), ('A', 6, 'N')), bonds)
     self.assertNotIn(edge(('A', 6, 'C'), ('A', 9, 'N')), bonds)
 
+  def test_heteromer_unpaired_msa_preserved_without_paired_msa(self):
+    # Matches stock bioemu2 get_msa() for heteromers with 0 paired hits (e.g. 2w3o_msa):
+    # chain A has deep unpaired MSA, chain B is a short peptide with 0 unpaired hits, pairedMsa="".
+    msa_a = '>q\nACDEF\n>h1\nACDEG\n>h2\nACDEH\n>h3\nACDEI\n>h4\nACDEK\n'
+    fi = _input([
+        {'protein': {'id': 'A', 'sequence': 'ACDEF', 'unpairedMsa': msa_a,
+                     'pairedMsa': '', 'templates': []}},
+        {'protein': {'id': 'B', 'sequence': 'GHP', 'unpairedMsa': '',
+                     'pairedMsa': '', 'templates': []}},
+    ])
+    features, _ = bf.featurise(fi, self.ccd)
+    self.assertEqual(features['msa'].shape, (5, 8, bf.NUM_TOKENS))
+    np.testing.assert_array_equal(features['msa_paired'][0], np.ones(8, np.int64))
+    np.testing.assert_array_equal(features['msa_paired'][1:], np.zeros((4, 8), np.int64))
+    # Chain B (tokens 5..7) is GAP in unpaired rows 1..4; chain A retains all 4 hits.
+    self.assertTrue(np.all(features['msa'][1:, 5:, bf.GAP] == 1))
+    self.assertTrue(np.all(features['msa'][1:, :5, bf.GAP] == 0))
+
+  def test_physicality_respects_model_residue_gaps(self):
+    from alphafold3.model.pipeline import bioemu2_physicality as bp
+    from alphafold3.model.pipeline.bioemu2_steering import Graph
+    fi = _input([{'protein': {'id': 'A', 'sequence': 'GGG', 'unpairedMsa': '>q\nGGG\n',
+                              'pairedMsa': '', 'templates': []}}])
+    fi = dataclasses.replace(fi, residue_numbering={'A': (1, 2, 10)},
+                             model_residue_numbering={'A': (1, 2, 10)})
+    _, keys, topology = bf.featurise(fi, self.ccd, return_topology=True)
+    bonds = Graph(topology, self.ccd).bonds
+    # Build valid peptide geometry for res 1-2, and place res 10 far away across the gap.
+    coords = np.zeros((len(keys), 3), np.float32)
+    res_coords = {
+        1: {'N': [0.0, 0.0, 0.0], 'CA': [1.45, 0.0, 0.0], 'C': [2.80, 0.50, 0.0], 'O': [3.00, 1.70, 0.0]},
+        2: {'N': [3.85, -0.10, 0.0], 'CA': [5.20, 0.30, 0.0], 'C': [6.60, 0.0, 0.0], 'O': [7.00, 1.20, 0.0]},
+        10: {'N': [25.0, 0.0, 0.0], 'CA': [26.45, 0.0, 0.0], 'C': [27.80, 0.50, 0.0], 'O': [28.00, 1.70, 0.0]},
+    }
+    for i, (_, r, name) in enumerate(keys):
+      coords[i] = res_coords[r][name]
+    ok, reasons, stats = bp.check(topology, bonds, self.ccd, coords[None], mode='no_violations')
+    self.assertEqual(int(stats['bonds_mismatch'][0]), 0)
+    self.assertEqual(int(stats['bad_bonds_backbone'][0]), 0)
+    self.assertTrue(bool(ok[0]), (reasons, stats))
+
+  def test_branched_leaving_atom_uses_authored_residue_numbering(self):
+    fi = _input([{'ligand': {'id': 'B', 'ccdCodes': ['NAG', 'NAG']}}])
+    fi = dataclasses.replace(
+        fi,
+        residue_numbering={'B': (10, 20)},
+        bonded_atom_pairs=((('B', 10, 'C1'), ('B', 20, 'O4')),),
+    )
+    _, keys = bf.featurise(fi, self.ccd)
+    res10_atoms = {name for c, r, name in keys if c == 'B' and r == 10}
+    res20_atoms = {name for c, r, name in keys if c == 'B' and r == 20}
+    self.assertNotIn('O1', res10_atoms)
+    self.assertIn('O1', res20_atoms)
+
 
 if __name__ == '__main__':
   absltest.main()
