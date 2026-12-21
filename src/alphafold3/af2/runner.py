@@ -253,6 +253,10 @@ class AF2Runner:
                              use_bfloat16=use_bfloat16, use_dgram=use_dgram,
                              use_dgram_pred=use_dgram_pred,
                              flash_attention=flash_attention, heads=heads)
+      # Converted monomer weights only have trained offset bins 0..64.
+      # Represent a chain break by the signed, clipped offset between chains.
+      # The multimer inter-chain bin (65) has zero weights after conversion.
+      self.cfg.model.embeddings_and_evoformer.pseudo_multimer = True
       # position_scale and outer_product_mean.first are both injected as runtime
       # scalars (features()), not baked, so the graph is regime-agnostic. Only
       # template.enabled stays config (it gates whether the template embedder is
