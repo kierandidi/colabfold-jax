@@ -13,6 +13,7 @@ Ref: opendde/model/modules/confidence.py (forward + memory_efficient_forward).
 """
 
 from ..components import haiku_modules as hm
+from ..components import utils
 from . import modules as pairformer_modules
 from . import diffusion_transformer
 import haiku as hk
@@ -49,60 +50,70 @@ class OpenDDEConfidenceHead(hk.Module):
   def __call__(self, s_inputs, s_trunk, z_trunk, x_pred_rep_coords,
                atom_to_token_idx, atom_to_tokatom_idx, seq_mask, extra_pair_bias=None):
     c_z = self.c_z
-    # s_trunk clamped + LN'd; z initialised from s_inputs (row from s2, col from s1).
-    s_trunk = hm.LayerNorm(name='input_strunk_ln')(
-        jnp.clip(s_trunk, -512.0, 512.0))
-    s1 = hm.Linear(c_z, use_bias=False, name='linear_no_bias_s1')(s_inputs)
-    s2 = hm.Linear(c_z, use_bias=False, name='linear_no_bias_s2')(s_inputs)
-    z = z_trunk + s1[None, :, :] + s2[:, None, :]
+    dtype = utils.compute_dtype(self.gc)
+    with utils.bfloat16_context():
+      s_inputs = s_inputs.astype(dtype)
+      s_trunk = s_trunk.astype(dtype)
+      z_trunk = z_trunk.astype(dtype)
+      # s_trunk clamped + LN'd; z initialised from s_inputs (row from s2, col from s1).
+      s_trunk = hm.LayerNorm(name='input_strunk_ln')(
+          jnp.clip(s_trunk, -512.0, 512.0))
+      s1 = hm.Linear(c_z, use_bias=False, name='linear_no_bias_s1')(s_inputs)
+      s2 = hm.Linear(c_z, use_bias=False, name='linear_no_bias_s2')(s_inputs)
+      z = z_trunk + s1[None, :, :] + s2[:, None, :]
 
-    # distance embedding of the predicted structure (binned one-hot + raw scalar).
-    dist = jnp.sqrt(jnp.maximum(
-        1e-10, jnp.sum((x_pred_rep_coords[:, None, :] - x_pred_rep_coords[None, :, :]) ** 2,
-                       axis=-1)))
-    z = z + hm.Linear(c_z, use_bias=False, name='linear_no_bias_d')(_dist_onehot(dist))
-    z = z + hm.Linear(c_z, use_bias=False, name='linear_no_bias_d_wo_onehot')(
-        dist[..., None])
+      # distance embedding of the predicted structure (binned one-hot + raw scalar).
+      dist = jnp.sqrt(jnp.maximum(
+          1e-10, jnp.sum((x_pred_rep_coords[:, None, :] - x_pred_rep_coords[None, :, :]) ** 2,
+                         axis=-1)))
+      z = z + hm.Linear(c_z, use_bias=False, name='linear_no_bias_d')(
+          _dist_onehot(dist).astype(dtype))
+      z = z + hm.Linear(c_z, use_bias=False, name='linear_no_bias_d_wo_onehot')(
+          dist[..., None].astype(dtype))
 
-    # 4-block pairformer (single n_heads=16, transitions x4, hidden_scale_up tri-att).
-    ref_cfg = pairformer_modules.PairFormerIteration.Config(
-        num_layer=1,
-        pair_attention=pairformer_modules.GridSelfAttention.Config(num_head=c_z // 32),
-        single_attention=diffusion_transformer.SelfAttentionConfig(num_head=16),
-        pair_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=4),
-        single_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=4))
-    seq_mask = seq_mask.astype(jnp.float32)
-    pair_mask = seq_mask[:, None] * seq_mask[None, :]
+      # 4-block pairformer (single n_heads=16, transitions x4, hidden_scale_up tri-att).
+      ref_cfg = pairformer_modules.PairFormerIteration.Config(
+          num_layer=1,
+          pair_attention=pairformer_modules.GridSelfAttention.Config(num_head=c_z // 32),
+          single_attention=diffusion_transformer.SelfAttentionConfig(num_head=16),
+          pair_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=4),
+          single_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=4))
+      seq_mask = seq_mask.astype(dtype)
+      pair_mask = seq_mask[:, None] * seq_mask[None, :]
 
-    def blk(carry):
-      zz, ss = carry
-      return pairformer_modules.PairFormerIteration(
-          ref_cfg, self.gc, with_single=True, name='trunk_pairformer')(
-              zz, pair_mask, single_act=ss, seq_mask=seq_mask,
-              extra_pair_bias=extra_pair_bias)
+      def blk(carry):
+        zz, ss = carry
+        return pairformer_modules.PairFormerIteration(
+            ref_cfg, self.gc, with_single=True, name='trunk_pairformer')(
+                zz, pair_mask, single_act=ss, seq_mask=seq_mask,
+                extra_pair_bias=extra_pair_bias)
 
-    z, s_single = hk.experimental.layer_stack(
-        self.n_blocks, name='pairformer_stack')(blk)((z, s_trunk))
+      z, s_single = hk.experimental.layer_stack(
+          self.n_blocks, name='pairformer_stack')(blk)((z, s_trunk))
 
-    # PAE from z; PDE from the symmetrised z.
-    pae = hm.Linear(self.b_pae, use_bias=False, name='linear_no_bias_pae')(
-        hm.LayerNorm(name='pae_ln')(z))
-    pde = hm.Linear(self.b_pde, use_bias=False, name='linear_no_bias_pde')(
-        hm.LayerNorm(name='pde_ln')(z + jnp.swapaxes(z, -2, -3)))
+      # PAE from z; PDE from the symmetrised z.
+      pae = hm.Linear(self.b_pae, use_bias=False, name='linear_no_bias_pae')(
+          hm.LayerNorm(name='pae_ln')(z)).astype(jnp.float32)
+      pde = hm.Linear(self.b_pde, use_bias=False, name='linear_no_bias_pde')(
+          hm.LayerNorm(name='pde_ln')(z + jnp.swapaxes(z, -2, -3))).astype(jnp.float32)
 
-    # pLDDT / resolved: per-atom einsum of the atom's token single rep against a
-    # per-token-atom weight tensor selected by the atom's dense-slot index.
-    a = s_single[atom_to_token_idx]                             # (n_atom, c_s)
-    plddt_w = hk.get_parameter(
-        'plddt_weight', [self.max_atoms_per_token, self.c_s, self.b_plddt],
-        jnp.float32, init=hk.initializers.Constant(0.0))
-    resolved_w = hk.get_parameter(
-        'resolved_weight', [self.max_atoms_per_token, self.c_s, self.b_resolved],
-        jnp.float32, init=hk.initializers.Constant(0.0))
-    plddt = jnp.einsum('nc,ncb->nb', hm.LayerNorm(name='plddt_ln')(a),
-                       plddt_w[atom_to_tokatom_idx])
-    resolved = jnp.einsum('nc,ncb->nb', hm.LayerNorm(name='resolved_ln')(a),
-                          resolved_w[atom_to_tokatom_idx])
+      # pLDDT / resolved: project the (n_token, c_s) single rep against the
+      # (max_atoms_per_token, c_s, n_bins) weights, then gather each atom's
+      # (token, slot) entry so we never materialise a (n_atom, c_s, n_bins) gather.
+      plddt_w = hk.get_parameter(
+          'plddt_weight', [self.max_atoms_per_token, self.c_s, self.b_plddt],
+          jnp.float32, init=hk.initializers.Constant(0.0))
+      resolved_w = hk.get_parameter(
+          'resolved_weight', [self.max_atoms_per_token, self.c_s, self.b_resolved],
+          jnp.float32, init=hk.initializers.Constant(0.0))
+      plddt = jnp.einsum(
+          'rc,kcb->rkb',
+          hm.LayerNorm(name='plddt_ln')(s_single).astype(jnp.float32),
+          plddt_w)[atom_to_token_idx, atom_to_tokatom_idx]
+      resolved = jnp.einsum(
+          'rc,kcb->rkb',
+          hm.LayerNorm(name='resolved_ln')(s_single).astype(jnp.float32),
+          resolved_w)[atom_to_token_idx, atom_to_tokatom_idx]
     # REDUCE the logits to scores, under the same key names the shared
     # ConfidenceHead uses. Returning raw logits here (which this head did) is a
     # silent trap: every consumer -- get_ranking_scores, any design loss, the

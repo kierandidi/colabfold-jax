@@ -988,31 +988,35 @@ class Model(hk.Module):
         'residue_index': residue_batch.token_features.residue_index,
         'asym_id': residue_batch.token_features.asym_id,
     }
-    tf_struct, s_struct, z_struct, attn_bias = (
-        structural_tokens.StructuralTokenExpander(c_s, c_z, c_s_inputs, gc)(
-            batch_struct, embeddings['target_feat'], embeddings['single'],
-            embeddings['pair'].astype(jnp.float32)))
+    dtype = utils.compute_dtype(gc)
+    with utils.bfloat16_context():
+      tf_struct, s_struct, z_struct, attn_bias = (
+          structural_tokens.StructuralTokenExpander(c_s, c_z, c_s_inputs, gc)(
+              batch_struct,
+              embeddings['target_feat'].astype(dtype),
+              embeddings['single'].astype(dtype),
+              embeddings['pair'].astype(dtype)))
 
-    # 4-block refiner (identical block to the trunk pairformer). n_heads=8 single,
-    # tri-att 12 heads via hidden_scale_up, pair transition x2 / single transition x4.
-    ref_cfg = pairformer_modules.PairFormerIteration.Config(
-        num_layer=1,
-        pair_attention=pairformer_modules.GridSelfAttention.Config(num_head=c_z // 32),
-        single_attention=diffusion_transformer.SelfAttentionConfig(num_head=8),
-        pair_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=2),
-        single_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=4))
-    seq_mask = struct_mask.astype(jnp.float32)
-    pair_mask = seq_mask[:, None] * seq_mask[None, :]
+      # 4-block refiner (identical block to the trunk pairformer). n_heads=8 single,
+      # tri-att 12 heads via hidden_scale_up, pair transition x2 / single transition x4.
+      ref_cfg = pairformer_modules.PairFormerIteration.Config(
+          num_layer=1,
+          pair_attention=pairformer_modules.GridSelfAttention.Config(num_head=c_z // 32),
+          single_attention=diffusion_transformer.SelfAttentionConfig(num_head=8),
+          pair_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=2),
+          single_transition=pairformer_modules.TransitionBlock.Config(num_intermediate_factor=4))
+      seq_mask = struct_mask.astype(dtype)
+      pair_mask = seq_mask[:, None] * seq_mask[None, :]
 
-    def blk(carry):
-      zz, ss = carry
-      return pairformer_modules.PairFormerIteration(
-          ref_cfg, gc, with_single=True, name='trunk_pairformer')(
-              zz, pair_mask, single_act=ss, seq_mask=seq_mask,
-              extra_pair_bias=attn_bias)
+      def blk(carry):
+        zz, ss = carry
+        return pairformer_modules.PairFormerIteration(
+            ref_cfg, gc, with_single=True, name='trunk_pairformer')(
+                zz, pair_mask, single_act=ss, seq_mask=seq_mask,
+                extra_pair_bias=attn_bias)
 
-    z_struct, s_struct = hk.experimental.layer_stack(
-        4, name='structural_token_refiner')(blk)((z_struct, s_struct))
+      z_struct, s_struct = hk.experimental.layer_stack(
+          4, name='structural_token_refiner')(blk)((z_struct, s_struct))
     return s_struct, z_struct, tf_struct, attn_bias
 
   def __call__(
@@ -1405,7 +1409,7 @@ class Model(hk.Module):
         return opendde_confidence.OpenDDEConfidenceHead(
             self.config.evoformer.seq_channel, self.config.evoformer.pair_channel,
             embeddings['target_feat'].shape[-1], self.global_config)(
-                embeddings['target_feat'], embeddings['single'], embeddings['pair'].astype(jnp.float32), rep,
+                embeddings['target_feat'], embeddings['single'], embeddings['pair'], rep,
                 a2t, a2ta, batch.token_features.mask)
       logits = mapping.sharded_map(_conf, in_axes=0)(samples['atom_positions'])
       confidence_output = _opendde_confidence(

@@ -585,11 +585,31 @@ class GridSelfAttention(hk.Module):
     fused = self._projection_params(act) if kernels is not None and chunk_size is not None else None
     slab_bytes, part_bytes = packed_slab_bytes()
     slabs = fused is not None and act.shape[0] * act.shape[1] * fused[2][0].size * act.dtype.itemsize > slab_bytes
+    unpacked_slabs = (
+        not packed
+        and not self.config.dual_output
+        and residual is act
+        and chunk_size is not None
+        and not (self.transpose and self.global_config.model == 'chai1')
+        and not hk.running_init()
+        and act.size * act.dtype.itemsize > TRIMUL_SLAB_PAIR_BYTES * device_scale()
+    )
     if slabs:
       nonbatched_bias = self._pair_bias(act, kernels[1], fused, keep)
     elif kernels is not None:
       # act_norm and pair_bias_projection run in the kernel that projects q/k/v/gate; the bias comes out as below
       p, nonbatched_bias, kv, gate_bias = self._ln_projection(act, kernels[1], keep, fused)
+    elif unpacked_slabs:
+      # Compute pair_bias_projection in row slabs so act_norm(act) is never materialised whole.
+      act_norm = hm.LayerNorm(name='act_norm')
+      bias_proj = hm.Linear(
+          self.config.num_head, use_bias=False, name='pair_bias_projection'
+      )
+      nonbatched_bias = mapping.sharded_apply(
+          lambda x: bias_proj(act_norm(x)),
+          _slab_rows(act.shape[1], act.shape[-1]),
+      )(act)
+      nonbatched_bias = jnp.transpose(nonbatched_bias, [2, 0, 1])
     else:
       act = hm.LayerNorm(name='act_norm')(act)
 
@@ -675,6 +695,25 @@ class GridSelfAttention(hk.Module):
       # the kernels answer in act's layout, and chai1 keeps the ending node's transposed (see below)
       return jnp.swapaxes(out, -2, -3) if self.transpose and self.global_config.model == 'chai1' else out
 
+    if unpacked_slabs:
+      ax = 1 if self.transpose else 0
+      step = min(chunk_size, act.shape[ax])
+      whole, rest = divmod(act.shape[ax], step)
+
+      def run_slab(buf, j0, m):
+        x = jax.lax.dynamic_slice_in_dim(buf, j0, m, ax)
+        x_norm = act_norm(x)
+        if self.transpose:
+          x_norm = jnp.swapaxes(x_norm, -2, -3)
+        pm = jax.lax.dynamic_slice_in_dim(pair_mask, j0, m, 0)[:, None, None, :].astype(jnp.bool_)
+        delta = self._attention(x_norm, pm, nonbatched_bias)
+        if self.transpose:
+          delta = jnp.swapaxes(delta, -2, -3)
+        return jax.lax.dynamic_update_slice_in_dim(buf, x + delta, j0, ax)
+
+      buf = hk.fori_loop(0, whole, lambda i, b: run_slab(b, i * step, step), act) if whole else act
+      return buf if not rest else run_slab(buf, whole * step, rest)
+
     if self.transpose:
       act = jnp.swapaxes(act, -2, -3)
 
@@ -711,6 +750,12 @@ TRIMUL_BLOCK_BYTES = 8 * 2 ** 30
 TRIMUL_SLAB_PAIR_BYTES = 8 * 2 ** 30
 # an epilogue slab, in f32 bytes of its [C, rows, N] input
 TRIMUL_SLAB_BYTES = 2 ** 30
+
+
+def _slab_rows(n, c):
+  """Row slab size keeping a [rows, n, c] f32 intermediate within TRIMUL_SLAB_BYTES."""
+  target = TRIMUL_SLAB_BYTES // max(1, n * c * 4)
+  return min(n, target // 64 * 64 if target >= 64 else max(1, target))
 # the MSA size (its own dtype, 96 GB card) above which the MSA update and the outer product mean's projections run
 # MSA_CHUNK_ROW_BYTES of f32 rows at a time (2% slower at 825 tokens, deep MSA)
 MSA_CHUNK_BYTES = 12 * 2 ** 30
@@ -860,15 +905,20 @@ class TriangleMultiplication(hk.Module):
 
     left_norm = hm.LayerNorm(name='left_norm_input', kernel='volta' if volta_ops else None)
     pair = act
-    act = left_norm(act)   # the fused LayerNorm pays on a T4 only: 0.164 vs XLA's 0.166 here
-    input_act = act
-
-    if blocked:
-      act = self._blocked_einsum(act, mask, hidden_dim, equation, biased)
+    use_slabs = residual is pair and self.slabs(self.config, pair)
+    if use_slabs:
+      # When running in slabs, compute left_norm per row slab inside _blocked_einsum
+      # and _slab_epilogue so the full normed pair is never live alongside pair + tri.
+      act = self._blocked_einsum(pair, mask, hidden_dim, equation, biased, left_norm=left_norm)
     else:
-      act = self._einsum(act, mask, hidden_dim, equation,
-                         glu_ops='volta' if volta_ops else
-                         'pallas' if pallas_ops else None, biased=biased)
+      act = left_norm(act)   # the fused LayerNorm pays on a T4 only: 0.164 vs XLA's 0.166 here
+      input_act = act
+      if blocked:
+        act = self._blocked_einsum(act, mask, hidden_dim, equation, biased)
+      else:
+        act = self._einsum(act, mask, hidden_dim, equation,
+                           glu_ops='volta' if volta_ops else
+                           'pallas' if pallas_ops else None, biased=biased)
     # rf3 divides by the sequence length here, and it is NOT a no-op in front of
     # a LayerNorm because of the norm's epsilon -- see
     # model_config.TRIANGLE_MUL_DIVIDE_BY_LENGTH for the measurement.
@@ -893,7 +943,7 @@ class TriangleMultiplication(hk.Module):
       out = output_projection(jnp.transpose(center_norm(tri).astype(normed.dtype), (1, 2, 0)))
       return out * jax.nn.sigmoid(gating_linear(normed))
 
-    if residual is pair and self.slabs(self.config, pair):
+    if use_slabs:
       return self._slab_epilogue(act, pair, lambda t, x: epilogue(t, left_norm(x)))
     act = epilogue(act, input_act)
     return act if residual is None else residual + act
@@ -905,7 +955,7 @@ class TriangleMultiplication(hk.Module):
     whole; each slab reads only the rows it writes, and tri was finished before the first.
     """
     n, c = pair.shape[0], tri.shape[0]
-    rows = max(64, TRIMUL_SLAB_BYTES // (n * c * 4) // 64 * 64)
+    rows = _slab_rows(n, c)
 
     def run(buf, i0, m):
       t = jax.lax.dynamic_slice_in_dim(tri, i0, m, 1)
@@ -913,7 +963,7 @@ class TriangleMultiplication(hk.Module):
       return jax.lax.dynamic_update_slice_in_dim(buf, x + epilogue(t, x), i0, 0)
 
     whole, rest = divmod(n, rows)
-    buf = hk.fori_loop(0, whole, lambda i, b: run(b, i * rows, rows), pair)
+    buf = hk.fori_loop(0, whole, lambda i, b: run(b, i * rows, rows), pair) if whole else pair
     return buf if not rest else run(buf, whole * rows, rest)
 
   @hk.transparent
@@ -947,7 +997,7 @@ class TriangleMultiplication(hk.Module):
     return out if residual is None or residual is act else residual + out
 
   @hk.transparent
-  def _blocked_einsum(self, act, mask, hidden_dim, equation, biased=False):
+  def _blocked_einsum(self, act, mask, hidden_dim, equation, biased=False, left_norm=None):
     """The einsum one channel block at a time, so the [N, N, 2 * hidden] gated projection never exists whole."""
     cb = self.config.channel_block
     nb = hidden_dim // cb
@@ -967,6 +1017,37 @@ class TriangleMultiplication(hk.Module):
       gba, gbb = bblocks(bias_gate[0::2]), bblocks(bias_gate[1::2])
     else:
       ba = bb = gba = gbb = jnp.zeros((nb, cb), act.dtype)
+
+    if left_norm is not None:
+      rows = _slab_rows(n, act.shape[-1])
+      mask2d = mask[0]
+
+      def body(i, out):
+        wai, wbi = wa[i].astype(act.dtype), wb[i].astype(act.dtype)
+        gai, gbi = ga[i].astype(act.dtype), gb[i].astype(act.dtype)
+        bai, bbi = ba[i].astype(act.dtype), bb[i].astype(act.dtype)
+        gbai, gbbi = gba[i].astype(act.dtype), gbb[i].astype(act.dtype)
+
+        def proj_slab(x_slab, m_slab):
+          normed = left_norm(x_slab)
+          m_col = m_slab[..., None]
+          a_s = ((jnp.einsum('ijk,kc->ijc', normed, wai) + bai)
+                 * jax.nn.sigmoid(jnp.einsum('ijk,kc->ijc', normed, gai) + gbai) * m_col)
+          b_s = ((jnp.einsum('ijk,kc->ijc', normed, wbi) + bbi)
+                 * jax.nn.sigmoid(jnp.einsum('ijk,kc->ijc', normed, gbi) + gbbi) * m_col)
+          return a_s, b_s
+
+        a_blk, b_blk = mapping.sharded_apply(proj_slab, rows)(act, mask2d)
+        block = jnp.einsum(
+            equation,
+            jnp.transpose(a_blk, (2, 0, 1)),
+            jnp.transpose(b_blk, (2, 0, 1)),
+            preferred_element_type=_wide(act.dtype),
+        )
+        return jax.lax.dynamic_update_slice(out, block.astype(out.dtype), (i * cb, 0, 0))
+
+      zero = jnp.broadcast_to((act[0, 0, 0] * 0).astype(_wide(act.dtype) or act.dtype), (hidden_dim, n, n))
+      return hk.fori_loop(0, nb, body, zero)
 
     def gated(w, g, bw, bg):
       return ((jnp.einsum('ijk,kc->cij', act, w.astype(act.dtype)) + bw.astype(act.dtype)[:, None, None])
@@ -1422,6 +1503,21 @@ class PairFormerIteration(hk.Module):
       # with PAD_KEEP every model's pair mask goes in: its padded rows then skip the transition, real rows are as before
       act = unsharded(act, mask=pair_mask if _mt else (
           (pair_mask if keep_mask is None else keep_mask) if PAD_KEEP else None), residual=act)
+    elif (not parallel and not hk.running_init()
+          and act.size * act.dtype.itemsize > TRIMUL_SLAB_PAIR_BYTES * device_scale()):
+      # Update pair in place by row slabs so the full transition output is never live alongside act.
+      shard = get_shard_size(num_residues, self.global_config.pair_transition_shard_spec)
+      rows = min(num_residues, shard if shard is not None else _slab_rows(num_residues, act.shape[-1]))
+      whole, rest = divmod(num_residues, rows)
+
+      def run_trans(buf, i0, m):
+        x = jax.lax.dynamic_slice_in_dim(buf, i0, m, 0)
+        pm = jax.lax.dynamic_slice_in_dim(pair_mask, i0, m, 0) if _mt else None
+        return jax.lax.dynamic_update_slice_in_dim(buf, unsharded(x, mask=pm, residual=x), i0, 0)
+
+      act = hk.fori_loop(0, whole, lambda i, b: run_trans(b, i * rows, rows), act) if whole else act
+      if rest:
+        act = run_trans(act, whole * rows, rest)
     else:
       _trans = transition_block(act if not parallel else pair_in)
       if _mt:
@@ -1433,10 +1529,19 @@ class PairFormerIteration(hk.Module):
     if self.with_single:
       assert self.config.single_attention is not None
       # chai reads the pair rep entering the block here, not the updated one
-      pair_logits = hm.Linear(
+      pair_src = pair_in if parallel else act
+      logits_norm = hm.LayerNorm(name='single_pair_logits_norm')
+      logits_proj = hm.Linear(
           self.config.single_attention.num_head,
           name='single_pair_logits_projection',
-      )(hm.LayerNorm(name='single_pair_logits_norm')(pair_in if parallel else act))
+      )
+      if not hk.running_init() and pair_src.size * pair_src.dtype.itemsize > TRIMUL_SLAB_PAIR_BYTES * device_scale():
+        pair_logits = mapping.sharded_apply(
+            lambda x: logits_proj(logits_norm(x)),
+            _slab_rows(num_residues, pair_src.shape[-1]),
+        )(pair_src)
+      else:
+        pair_logits = logits_proj(logits_norm(pair_src))
 
       pair_logits = jnp.transpose(pair_logits, [2, 0, 1])
 
