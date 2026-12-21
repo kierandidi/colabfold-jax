@@ -258,8 +258,11 @@ class Template:
     """
     _validate_keys(
         json_dict.keys(),
-        {'mmcif', 'mmcifPath', 'queryIndices', 'templateIndices'},
+        {'mmcif', 'mmcifPath', 'queryIndices', 'templateIndices', 'coordinateTarget'},
     )
+    coordinate_target = json_dict.get('coordinateTarget', False)
+    if not isinstance(coordinate_target, bool):
+      raise ValueError('Template coordinateTarget must be a boolean')
     mmcif = json_dict.get('mmcif', None)
     mmcif_path = json_dict.get('mmcifPath', None)
     if mmcif and mmcif_path:
@@ -281,15 +284,22 @@ class Template:
     if not isinstance(mmcif, str) or not mmcif.strip():
       raise ValueError('Template requires nonempty mmcif or mmcifPath')
     query_to_template_map = dict(zip(query_indices, template_indices, strict=True))
-    return cls(mmcif=mmcif, query_to_template_map=query_to_template_map)
+    return cls(
+        mmcif=mmcif,
+        query_to_template_map=query_to_template_map,
+        coordinate_target=coordinate_target,
+    )
 
   def to_dict(self) -> Mapping[str, Any]:
     """Converts Template to an AlphaFold JSON dict."""
-    return {
+    result: dict[str, Any] = {
         'mmcif': self._mmcif,
         'queryIndices': [m[0] for m in self._query_to_template],
         'templateIndices': [m[1] for m in self._query_to_template],
     }
+    if self._coordinate_target:
+      result['coordinateTarget'] = True
+    return result
 
 
 class ProteinChain:

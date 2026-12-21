@@ -57,6 +57,16 @@ def finalize_prediction_cif_dict(
         sites,
         strict=True,
     ))
+    # Map non-polymer emitted sites (whose label_seq_id is '.') to their 1-based
+    # ligand residue index, matching folding_input.bonded_atom_pairs when the
+    # output CIF preserves authored ligand residue numbers (e.g. auth_seq_id=301).
+    nonpoly_to_native = {}
+    nonpoly_order: dict[str, dict[tuple[str, str], int]] = {}
+    for (chain, seq, ins, atom), raw_label in zip(sites, cif['_atom_site.label_seq_id'], strict=True):
+      if raw_label in ('', '.', '?'):
+        chain_res = nonpoly_order.setdefault(chain, {})
+        res_idx = chain_res.setdefault((seq, ins), len(chain_res) + 1)
+        nonpoly_to_native[(chain, seq, ins, atom)] = (chain, str(res_idx), '', atom)
     pairs = fold_input.bonded_atom_pairs or ()
     types = fold_input.bonded_atom_types or ('covale',) * len(pairs)
     orders = fold_input.bonded_atom_orders or ('?',) * len(pairs)
@@ -79,6 +89,9 @@ def finalize_prediction_cif_dict(
       if not set(pair) <= emitted_atoms:
         raise ValueError(f'Emitted bond refers to absent atoms: {pair}')
       metadata = declared.get(tuple(sorted(pair)))
+      if metadata is None and (left in nonpoly_to_native or right in nonpoly_to_native):
+        native_pair = (nonpoly_to_native.get(left, left), nonpoly_to_native.get(right, right))
+        metadata = declared.get(tuple(sorted(native_pair)))
       if metadata is None:
         continue
       kind, order = metadata
