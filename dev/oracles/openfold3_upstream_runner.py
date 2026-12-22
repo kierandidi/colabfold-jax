@@ -133,11 +133,15 @@ def _diag_fix_profile():
   sq.calculate_profile = sp.calculate_profile = calculate_profile
 
 
-if os.environ.get('OF3_DIAG_FIX_PROFILE'):
+def _env_flag(name):
+  return os.environ.get(name, '').strip().lower() not in ('', '0', 'false', 'no')
+
+
+if _env_flag('OF3_DIAG_FIX_PROFILE'):
   _diag_fix_profile()
-if os.environ.get('OF3_DIAG_FIX_DELETION'):
+if _env_flag('OF3_DIAG_FIX_DELETION'):
   _diag_fix_deletion()
-if os.environ.get('OF3_DIAG_FIX_PAIRED'):
+if _env_flag('OF3_DIAG_FIX_PAIRED'):
   _diag_fix_paired()
 
 
@@ -296,6 +300,15 @@ def _run_cli(model, out_dir, recycles, n_samples=1):
   # $OPENFOLD_CACHE/runner.yml under ours if one exists; none must leak in.
   os.environ['OPENFOLD_CACHE'] = os.path.join(out_dir, 'of3_cache')
   import openfold3.run_openfold as ro
+  if not torch.cuda.is_available():
+    # Lightning's default transfer_batch_to_device recurses into biotite
+    # AtomArray objects on CPU; batches from DataLoader are already on CPU.
+    from openfold3.projects.of3_all_atom.runner import OpenFold3AllAtom
+
+    def _cpu_noop_transfer(self, batch, device, dataloader_idx):
+      return batch
+
+    OpenFold3AllAtom.transfer_batch_to_device = _cpu_noop_transfer
   args = ['predict', '--query_json', os.path.join(out_dir, 'query.json'),
           '--inference_ckpt_path', MODELS[model][1],
           '--num_diffusion_samples', str(n_samples),
