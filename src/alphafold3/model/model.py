@@ -513,6 +513,26 @@ def _structural_atoms_to_residue(positions, book):
   return jnp.where(valid[None, :, :, None], out, 0.0), valid
 
 
+def _output_chain_asym_ids(batch, pred_structure) -> np.ndarray:
+  """Per token, 1 + the position of its chain among `pred_structure.chains` (padding 0).
+
+  The chain is the token layout's (the job's chain id); for AF3 this is exactly
+  its asym_id. Refuses a token whose chain the structure does not have.
+  """
+  layout = batch.convert_model_output.token_atoms_layout
+  position = {c: k for k, c in enumerate(pred_structure.chains, start=1)}
+  token_chains = layout.chain_id[:, 0]
+  out = np.zeros(token_chains.shape[0], dtype=np.asarray(batch.token_features.asym_id).dtype)
+  num_tokens = int(batch.token_features.seq_length.item())
+  for t in range(num_tokens):
+    c = str(token_chains[t])
+    if c not in position:
+      raise ValueError(f'token {t} is on chain {c!r}, which the predicted structure does not have '
+                       f'({list(pred_structure.chains)})')
+    out[t] = position[c]
+  return out
+
+
 def _opendde_confidence(conf, atom_valid, seq_mask, asym_id,
                         num_plddt_bins, num_pae_bins, num_pde_bins, return_logits=False):
   """OpenDDE's residue-space confidence logits reduced to the outputs every other model reports."""
@@ -1536,11 +1556,14 @@ class Model(hk.Module):
       fm = np.asarray(batch.frames.mask).astype(bool)  # pyrefly: ignore[missing-attribute]
       pae_single_mask = fm[:, None] & fm[None, :]
     asym_ids = batch.token_features.asym_id[:num_tokens]  # pyrefly: ignore[missing-attribute]
-    # Map asym IDs back to chain IDs. Asym IDs are constructed from chain IDs by
-    # iterating over the chain IDs, and for each unique chain ID incrementing
-    # the asym ID by 1 and mapping it to the particular chain ID. Asym IDs are
-    # 1-indexed, so subtract 1 to get back to the chain ID.
-    chain_ids = [pred_structure.chains[asym_id - 1] for asym_id in asym_ids]
+    # Every per-chain output is the JOB's chains in job order. The model's
+    # asym_id is not always that: a family may renumber it (RoseTTAFold3 ranks
+    # atomworks' pn_unit ids as text and joins bonded ligand chains into one
+    # unit), so the chain of each token is read from the token layout and
+    # numbered by its position among the structure's chains -- for AF3, whose
+    # asym IDs are 1 + that position, this is the asym_id itself.
+    chain_asym_ids = _output_chain_asym_ids(batch, pred_structure)
+    chain_ids = [pred_structure.chains[a - 1] for a in chain_asym_ids[:num_tokens]]
     res_ids = batch.token_features.residue_index[:num_tokens]  # pyrefly: ignore[missing-attribute]
 
     # A model with no confidence head predicts a structure and nothing about
@@ -1608,7 +1631,7 @@ class Model(hk.Module):
     # Compute PAE related summaries.
     _, chain_pair_pae_min, _ = confidences.chain_pair_pae(
         num_tokens=num_tokens,
-        asym_ids=batch.token_features.asym_id,  # pyrefly: ignore[missing-attribute]
+        asym_ids=chain_asym_ids,
         full_pae=result['full_pae'],
         mask=pae_single_mask,
     )
@@ -1620,12 +1643,12 @@ class Model(hk.Module):
     if 'full_pde' in result:
       chain_pair_pde_mean, chain_pair_pde_min = confidences.chain_pair_pde(
           num_tokens=num_tokens,
-          asym_ids=batch.token_features.asym_id,  # pyrefly: ignore[missing-attribute]
+          asym_ids=chain_asym_ids,
           full_pde=result['full_pde'],
       )
       intra_chain_single_pde, cross_chain_single_pde, _ = confidences.pde_single(
           num_tokens,
-          batch.token_features.asym_id,  # pyrefly: ignore[missing-attribute]
+          chain_asym_ids,
           result['full_pde'],
           contact_probs,
       )
@@ -1634,7 +1657,7 @@ class Model(hk.Module):
       intra_chain_single_pde = cross_chain_single_pde = None
     pae_metrics = confidences.pae_metrics(
         num_tokens=num_tokens,
-        asym_ids=batch.token_features.asym_id,  # pyrefly: ignore[missing-attribute]
+        asym_ids=chain_asym_ids,
         full_pae=result['full_pae'],
         mask=pae_single_mask,
         contact_probs=contact_probs,
@@ -1646,7 +1669,7 @@ class Model(hk.Module):
     )
     chain_pair_iptm = _compute_chain_pair_iptm(
         num_tokens=num_tokens,
-        asym_ids=batch.token_features.asym_id,  # pyrefly: ignore[missing-attribute]
+        asym_ids=chain_asym_ids,
         mask=pae_single_mask,
         tm_adjusted_pae=result['tmscore_adjusted_pae_interface'],
     )

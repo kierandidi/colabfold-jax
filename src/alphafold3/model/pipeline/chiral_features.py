@@ -351,6 +351,10 @@ def apply_atomized_element_names(batch):
   leaving proteins untouched, because a polymer token is not atomized and keeps its
   real atom names either way.
 
+  A LIGAND is atomized whatever its residue name: a free GLU, TRP, A or DA ligand is a
+  ligand token per atom in atomworks too, so it takes element names like any other
+  (stock RF3: a protein plus free GLU, A, DA, ATP, TRP read 62 tokens apart before).
+
   RF3-only: every other ported family trains on AF3's CCD atom names.
   '''
   from alphafold3.constants import periodic_table
@@ -364,6 +368,7 @@ def apply_atomized_element_names(batch):
   standard = _standard_residues()
   atomized = af3_features.ATOMIZED_RESIDUES
   mask = np.asarray(batch['ref_mask']).astype(bool)
+  is_ligand = np.asarray(batch['is_ligand']).astype(bool).reshape(-1)
   element = np.asarray(batch['ref_element'])
   chars = np.array(batch['ref_atom_name_chars'], copy=True)
   symbol = _element_symbols(periodic_table)
@@ -371,7 +376,7 @@ def apply_atomized_element_names(batch):
   num_token, num_dense = mask.shape[-2], mask.shape[-1]
   for t in range(num_token):
     for s in range(num_dense):
-      if not mask[t, s] or (str(layout.res_name[t, s]) in standard
+      if not mask[t, s] or (str(layout.res_name[t, s]) in standard and not is_ligand[t]
                             and (str(layout.chain_id[t, s]), int(layout.res_id[t, s])) not in atomized):
         continue
       name = symbol.get(int(element[t, s]), '')

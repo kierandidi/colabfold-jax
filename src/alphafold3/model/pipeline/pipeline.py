@@ -20,7 +20,7 @@
 """The main featurizer."""
 
 import bisect
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import datetime
 import itertools
 
@@ -240,7 +240,11 @@ class WholePdbPipeline:
         was trained and evaluated. This has only an effect if
         drop_ligand_leaving_atoms is True.
       ccd_leaving_atoms: Leaving atoms as protenix removes them, by the CCD's
-        flags at the declared bonds (atom_layout.make_flat_atom_layout).
+        flags at the declared bonds (atom_layout.make_flat_atom_layout);
+        'polymer' only on polymer sides, 'all_bonded' also every leaving atom
+        of a ligand chain named in a declared bond (esm).
+      pair_homomer_msa: Pair whenever there is more than one protein chain,
+        copies of one sequence included (ESMFold2).
     """
 
     max_atoms_per_token: int = 24
@@ -263,9 +267,10 @@ class WholePdbPipeline:
     conformer_max_iterations: int | None = None
     resolve_msa_overlaps: bool = True
     fix_standalone_glycans: bool = False
-    ccd_leaving_atoms: bool = False
+    ccd_leaving_atoms: bool | str = False
     keep_modified_nucleotide_op3: bool = False
     augment_ref_pos: bool = True
+    pair_homomer_msa: bool = False
 
   def __init__(self, *, config: Config):
     """Initializes WholePdb data pipeline.
@@ -289,6 +294,7 @@ class WholePdbPipeline:
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
       entity_aliases: Mapping[str, str] | None = None,
       bonds_are_topology: bool = False,
+      msa_pairing_chain_ids: Collection[str] | None = None,
   ) -> feat_batch.Batch:
     """Computes features for a structure and associated MSAs/templates."""
     if random_seed is None:
@@ -494,6 +500,8 @@ class WholePdbPipeline:
         max_paired_sequence_per_species=self._config.max_paired_sequence_per_species,
         resolve_msa_overlaps=self._config.resolve_msa_overlaps,
         query_sequence_by_chain_id=query_sequence_by_chain_id,
+        msa_pairing_chain_ids=msa_pairing_chain_ids,
+        pair_homomer_msa=self._config.pair_homomer_msa,
     )
 
     # Create template features
@@ -636,6 +644,22 @@ class WholePdbPipeline:
         # boltz parses a ligand whole: its side of a declared bond keeps the CCD leaving atoms
         ligand = set(struct.chain_id[np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))].tolist())
         ccd_leaving = {k: v for k, v in ccd_leaving.items() if k[0] not in ligand}
+      elif self._config.ccd_leaving_atoms == 'all_bonded' and leaving_bonds:
+        # esm (prepare_input tokenize_ligand_ccd, has_covalent_bond): a CCD ligand chain named in ANY declared bond
+        # loses EVERY CCD leaving atom of every component, not just the group at the bonded atom (CAC bonded at AS:
+        # AS C1 C2, O1 and O2 both gone)
+        ccd_leaving = {k: set(v) for k, v in ccd_leaving.items()}
+        ligand = set(struct.chain_id[np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))].tolist())
+        bonded = {str(end[0]) for pair in leaving_bonds for end in pair} & ligand
+        for key, code in zip(zip(struct.chain_id.tolist(), struct.res_id.tolist()), struct.res_name.tolist()):
+          if key[0] not in bonded:
+            continue
+          entry = ccd.get(code) or {}
+          leaving = {n for n, f, el in zip(entry.get('_chem_comp_atom.atom_id', ()),
+                                           entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ()),
+                                           entry.get('_chem_comp_atom.type_symbol', ())) if f == 'Y' and el not in ('H', 'D')}
+          if leaving:
+            ccd_leaving.setdefault(key, set()).update(leaving)
     if not self._config.flatten_non_standard_residues:
       # boltz2 keeps a modified residue as ONE token, and genuine Boltz-2 parses it with drop_leaving_atoms=True: every
       # CCD leaving atom goes, a chain end's OXT or 5' OP3 included - so a 5' 2-methylguanosine is 24 atoms, where AF3's
@@ -714,6 +738,8 @@ class WholePdbPipeline:
         bond_leaving_atoms=bond_leaving_atoms,
         query_sequence_by_chain_id={c.id: c._sequence for c in fold_input.protein_chains}
             if fold_input.residue_type_aliases else None,
+        # a chain the model's own featuriser reads as a ligand does not decide pairing
+        msa_pairing_chain_ids=[c.id for c in fold_input.protein_chains if getattr(c, 'decides_msa_pairing', True)],
         entity_aliases=features.equivalent_residue_aliases(fold_input.residue_type_aliases, ccd),
         bonds_are_topology=fold_input.bonds_are_topology,
     )

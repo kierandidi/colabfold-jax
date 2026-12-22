@@ -1072,7 +1072,8 @@ Two L5 rows sat above the 2026-09-06 baseline and BOTH dissolved under the right
 statistic rather than a fix:
 
 * **protenix2 0.702 -> 1.016 best-of-5.** Not the input-convention knobs: with
-  `AF3_NO_PX_TEMPLATE_GAP` and `AF3_NO_PX_DEDUPE_MSA` set, every combination
+  `AF3_NO_PX_TEMPLATE_GAP` and `AF3_NO_PX_DEDUPE_MSA` set (the second retired 2026-12-22 and now refused: stock
+  Protenix v2.0.0 has no self-MSA dedupe, so neither does ours), every combination
   lands at mean 1.386-1.394, i.e. the knobs move this target by ~0.005 A. Over
   **20 samples** (SEEDS=0,1,2,3) it reaches **best 0.589, mean 1.459** -- better
   than the baseline row. 0.702 was a best-of-5 tail draw.
@@ -2158,7 +2159,7 @@ Folds after the fix, native in brackets:
   * ptm 5K9P: native protenix1 fails phospho-ubiquitin too, at 11.771 against
     our 11.326. The old "2.697" was one luckier sample set of five -- exactly
     the trap [[protenix2-5k9p-retraction]] records. Ruled out as ours twice:
-    once by the A/B (AF3_NO_PX_TEMPLATE_GAP / AF3_NO_PX_DEDUPE_MSA move it by
+    once by the A/B (AF3_NO_PX_TEMPLATE_GAP / AF3_NO_PX_DEDUPE_MSA, the second retired 2026-12-22, move it by
     0.3 A in either direction) and once by native.
 
 WHAT FOUND IT, since the module gates could not: native's real trunk dumped

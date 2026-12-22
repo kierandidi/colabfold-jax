@@ -19,7 +19,7 @@
 
 """Data-side of the input features processing."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import copy
 import dataclasses
 import datetime
@@ -507,8 +507,17 @@ class MSA:
       max_paired_sequence_per_species: int,
       resolve_msa_overlaps: bool = True,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
+      msa_pairing_chain_ids: Collection[str] | None = None,
+      pair_homomer_msa: bool = False,
   ) -> Self:
-    """Compute the msa features."""
+    """Compute the msa features.
+
+    msa_pairing_chain_ids: the protein chains whose sequences decide whether
+    the MSA is paired (all of them when None).
+    pair_homomer_msa: pair whenever there is more than one such chain, copies
+    of one sequence included (esm keys rows across every chain); AF3 pairs only
+    distinct sequences.
+    """
     seen_entities = {}
 
     substruct = atom_layout.make_structure(
@@ -518,8 +527,10 @@ class MSA:
     )
     prot = substruct.filter_to_entity_type(protein=True)
     query_sequences = substruct.chain_single_letter_sequence() | (query_sequence_by_chain_id or {})
-    num_unique_chains = len({query_sequences[c] for c in prot.chain_single_letter_sequence()})
-    need_msa_pairing = num_unique_chains > 1
+    pairing_chains = [c for c in prot.chain_single_letter_sequence()
+                      if msa_pairing_chain_ids is None or c in msa_pairing_chain_ids]
+    num_unique_chains = len({query_sequences[c] for c in pairing_chains})
+    need_msa_pairing = (len(pairing_chains) if pair_homomer_msa else num_unique_chains) > 1
 
     np_chains_list = []
     nonempty_chain_ids = set(all_tokens.chain_id)
@@ -2455,8 +2466,16 @@ class AtomCrossAtt:
       elif flat_to_key_gathers[row, -1] > num_atoms - 1:
         overflow = flat_to_key_gathers[row, -1] - (num_atoms - 1)
         flat_to_key_gathers[row, :] -= overflow
-    # Create the keys layout.
-    keys_layout = padded_flat_layout[flat_to_key_gathers]
+    # Create the keys layout. A job padded to fewer atoms than one key subset
+    # (buckets=None: a dipeptide pads to 64, a lone ion to 32) still gathers a
+    # whole key subset, so the keys read from a layout padded to that subset;
+    # the extra slots are empty atoms and are masked like any padding.
+    keys_flat_layout = (
+        padded_flat_layout
+        if padding_shapes.num_atoms >= keys_subset_size
+        else flat_layout.copy_and_pad_to((keys_subset_size,))
+    )
+    keys_layout = keys_flat_layout[flat_to_key_gathers]
 
     # Create gather indices for conversion between token atoms layout,
     # queries layout and keys layout.

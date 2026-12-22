@@ -251,11 +251,16 @@ def test_mse_tokens_and_backbone_follow_authored_numbering(model, topology, ids)
   gly_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[0]}
   mse_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[1]}
   assert len(gly_tokens) == 1
-  assert (len(mse_tokens) > 1) == (topology or model == 'helixfold3')
+  # helixfold3 and openfold3 atomise MSE (their tokenisers know the 20 standard residues), intellifold2 folds it as
+  # MET (its parser, and AF3's own mmCIF reader it parses with, turn MSE into MET), AF3 one MSE token
+  # (mse_featurisation_test.py has each against its stock featuriser)
+  assert (len(mse_tokens) > 1) == (model in ('helixfold3', 'openfold3') or
+                                   (topology and model != 'intellifold2'))
   if topology:
     for left, right in pairs:
       a, b = tokens[left], tokens[right]
-      assert bool(matrix[a, b] or matrix[b, a]) == (model != 'openfold3')
+      # a peptide link to an atomised residue is a token bond; intellifold2's MET is a plain residue again
+      assert bool(matrix[a, b] or matrix[b, a]) == (model not in ('openfold3', 'intellifold2'))
   assert inp.to_json() == original
 
 
