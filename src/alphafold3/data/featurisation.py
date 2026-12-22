@@ -58,6 +58,7 @@ def featurise_input(
     drop_ligand_leaving_atoms: bool = True,
     ccd_leaving_atoms: bool = False,
     keep_modified_nucleotide_op3: bool = False,
+    augment_ref_pos: bool = True,
     verbose: bool = False,
     template_padding_restype: int = 0,
 ) -> Sequence[features.BatchDict]:
@@ -116,6 +117,7 @@ def featurise_input(
           drop_ligand_leaving_atoms=drop_ligand_leaving_atoms,
           ccd_leaving_atoms=ccd_leaving_atoms,
           keep_modified_nucleotide_op3=keep_modified_nucleotide_op3,
+          augment_ref_pos=augment_ref_pos,
           template_padding_restype=template_padding_restype,
       ),
   )

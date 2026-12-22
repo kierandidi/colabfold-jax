@@ -515,19 +515,13 @@ _SAMPLER_CONSTANTS = {
     # rf3.yaml), and its schedule is linspace(0, 1, num_timesteps) -- 50 POINTS,
     # 49 steps, ending at sigma_min. AF3's grid at steps=49 is exactly that.
     'rosettafold3': dict(steps=49),
-    # ESMFold2's checkpoints set 14 schedule points (esm `inference_num_steps`),
-    # built boltz's way (14 points then a 0 appended) and then CLIPPED at sigma
-    # 256 with 256 prepended -- 10 steps. The EDM schedule opens at sigma_data
-    # * smax = 2560, so AF3's constants would start the trajectory with ten
-    # times the noise the model was trained to undo. Every ESMFold2 variant BUT
-    # ONE samples the same way.
-    **{m: dict(steps=14, max_sigma=256.0, schedule_tail='append')
-       for m in model_config.ESMFOLD2_FAMILY},
-    # ...and ESMFold2.1 raised its checkpoints' `inference_num_steps` from 14 to
-    # 68: the same construction, 68 points, of which the levels above sigma 256
-    # are clipped (46 steps).
-    **{m: dict(steps=68, max_sigma=256.0, schedule_tail='append')
-       for m in ('esmfold2_1', 'esmfold2_1_fast')},
+    # Biohub's ESMFold2Processor.fold() samples num_sampling_steps=200 on every
+    # released ESMFold2/ESMFold2.1 checkpoint (built boltz's way: 200 points
+    # then a 0 appended, clipped at max_sigma=256 with 256 prepended -> 134
+    # denoiser steps), overriding the checkpoint config's model.forward()
+    # fallback (`inference_num_steps`, 14 on 2.0 and 68 on 2.1).
+    **{m: dict(steps=200, max_sigma=256.0, schedule_tail='append')
+       for m in ('esmfold2', 'esmfold2_fast', 'esmfold2_1', 'esmfold2_1_fast')},
     # The 600M tier does not: its config carries a different EDM schedule
     # entirely -- and it is Boltz-1's, constant for constant (gamma_0 0.605,
     # gamma_min 1.107, noise_scale 0.901, step_scale 1.638, rho 8). Found by
@@ -1203,12 +1197,12 @@ _TRUNK_PASSES = {
     'opendde': 10,       # config/model_base.py N_cycle 10
     'rosettafold3': 10,  # inference_engine/rf3.yaml n_recycles 10; range(n_recycles)
     'chai1': 3,          # chai1.py num_trunk_recycles 3; range(num_trunk_recycles)
-    'esmfold2': 20,      # esmfold2/processor.py num_loops 20
-    'esmfold2_fast': 20,
-    'esmfold2_1': 20,
-    'esmfold2_1_fast': 20,
-    'esmfold2_lm600m': 20,
-    'esmfold2_lm300m': 20,
+    'esmfold2': 21,      # esmfold2/processor.py num_loops 20; total_steps = max(1, n_loops + 1)
+    'esmfold2_fast': 21,
+    'esmfold2_1': 21,
+    'esmfold2_1_fast': 21,
+    'esmfold2_lm600m': 4,  # Synthyra/ESMFold2-600 config.json & FastPLMs fold() num_loops 3 (num_loops + 1 passes)
+    'esmfold2_lm300m': 4,  # Synthyra/ESMFold2-300 config.json & FastPLMs fold() num_loops 3 (num_loops + 1 passes)
     'bioemu2': 4,        # load_model num_steps_recycle=3; range(num_steps_recycle + 1)
     'helixfold3': 10,    # config.py num_recycle 9; range(1 + num_recycle)
 }
@@ -1246,8 +1240,8 @@ class ModelSpec:
   @property
   def msa_chain_types(self):
     """Molecule types whose supplied alignments this model consumes."""
-    if self.name in ESMFOLD2_VARIANTS and not ESMFOLD2_VARIANTS[self.name]['msa']:
-      return ()
+    if self.name in ESMFOLD2_VARIANTS:
+      return () if self.featurise.get('zero_profile') else ('protein',)
     protein_only = any(self.featurise.get(knob) for knob in (
         'bioemu2_features', 'chai_msa', 'boltz_msa'))
     return ('protein',) if protein_only else ('protein', 'rna')
@@ -1614,7 +1608,10 @@ def featurise_kwargs(spec):
       # leaving atoms).
       ccd_leaving_atoms=knobs.get('ccd_leaving_atoms', False) or False,
       keep_modified_nucleotide_op3=bool(
-          knobs.get('keep_modified_nucleotide_op3', False)))
+          knobs.get('keep_modified_nucleotide_op3', False)),
+      # ESMFold2 passes raw unaugmented conformers (no random rotation / N(0,1)
+      # translation), including for ions, ligands, and PTMs.
+      augment_ref_pos=not knobs.get('esmfold2_ref_pos', False))
 
 
 def get(name):

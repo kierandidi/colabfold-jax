@@ -1984,6 +1984,7 @@ def get_reference(
     random_state: np.random.RandomState,
     ref_max_modified_date: datetime.date,
     conformer_max_iterations: int | None,
+    augment_ref_pos: bool = True,
 ) -> tuple[dict[str, Any], Any, Any]:
   """Reference structure for residue from CCD or SMILES.
 
@@ -2050,7 +2051,8 @@ def get_reference(
     )
 
   # Augment reference positions.
-  pos = random_augmentation(pos, random_state)  # pyrefly: ignore[bad-argument-type]
+  if augment_ref_pos:
+    pos = random_augmentation(pos, random_state)  # pyrefly: ignore[bad-argument-type]
 
   # Extract atom and bond information from CCD cif.
   from_atom = ccd_cif.get('_chem_comp_bond.atom_id_1', None)
@@ -2103,12 +2105,13 @@ class Chirals:
 
 
 def _prefetch_conformers(layout, ccd, chemical_components_data, random_state,
-                         conformer_max_iterations):
+                         conformer_max_iterations, augment_ref_pos=True):
   """Embeds every residue's conformer on threads before the serial loop asks for it.
 
-  The loop draws, per residue, a conformer seed (when a molecule exists) and then
-  the augmentation's rotation and translation; replaying those draws on a copy of
-  the random state gives each seed. A seed replayed wrongly only misses the cache.
+  The loop draws, per residue, a conformer seed (when a molecule exists) and then,
+  when augment_ref_pos, the augmentation's rotation and translation; replaying
+  those draws on a copy of the random state gives each seed. A seed replayed
+  wrongly only misses the cache, so the flag must be get_reference's.
   """
   state = copy.deepcopy(random_state)
   mols, jobs, seen = {}, [], set()
@@ -2124,8 +2127,9 @@ def _prefetch_conformers(layout, ccd, chemical_components_data, random_state,
       if mols[res_name] is not None:
         seed = int(state.randint(1, 1 << 31))
         jobs.append((Chem.Mol(mols[res_name]), seed, conformer_max_iterations, res_name))
-      state.normal(size=(2, 3))
-      state.normal(size=(3,))
+      if augment_ref_pos:
+        state.normal(size=(2, 3))
+        state.normal(size=(3,))
   except ValueError:
     pass  # get_reference raises the same, and the embeds collected so far still hold
   if len(jobs) > 1:
@@ -2160,6 +2164,7 @@ class RefStructure:
       ref_max_modified_date: datetime.date,
       conformer_max_iterations: int | None,
       ligand_ligand_bonds: atom_layout.AtomLayout | None = None,
+      augment_ref_pos: bool = True,
   ) -> tuple[Self, Any]:
     """Reference structure information for each residue."""
 
@@ -2179,7 +2184,8 @@ class RefStructure:
     res_ids_all = []
 
     _prefetch_conformers(all_token_atoms_layout, ccd, chemical_components_data,
-                         random_state, conformer_max_iterations)
+                         random_state, conformer_max_iterations,
+                         augment_ref_pos=augment_ref_pos)
     # Cache reference conformations for each residue.
     conformations = {}
     ref_space_uids = {}
@@ -2200,6 +2206,7 @@ class RefStructure:
               random_state=random_state,
               ref_max_modified_date=ref_max_modified_date,
               conformer_max_iterations=conformer_max_iterations,
+              augment_ref_pos=augment_ref_pos,
           )
           conformations[(chain_id, res_id)] = conf
 

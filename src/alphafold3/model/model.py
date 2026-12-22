@@ -24,6 +24,7 @@ import concurrent
 import copy
 import dataclasses
 import functools
+import math
 import os
 from typing import Any, TypeAlias
 
@@ -1175,14 +1176,40 @@ class Model(hk.Module):
     if self.global_config.model in model_config.PAIR_ONLY_TRUNK:
       # ESMFold2's parcae recurrence carries the trunk stack's output, while the
       # `pair` the trunk RETURNS has been through parcae_readout + the coda. Two
-      # different tensors, so two carry entries; seeded with zeros like `pair`.
-      embeddings['pair_pre_coda'] = jnp.zeros(
-          [num_res, num_res, self.config.evoformer.pair_channel],
-          dtype=jnp.float32)
+      # different tensors, so two carry entries.
+      c_pair = self.config.evoformer.pair_channel
+      has_carried_pair_pre_coda = (
+          stage != 'all'
+          and recycle_carry is not None
+          and 'pair_pre_coda' in recycle_carry
+      )
       if 'pair_state0' in injected:
-        # native draws this state, trunc_normal(std=sqrt(2 / (5 c)), +-3 std)
-        # (esm EsmFold2Model._init_pair_state); ours starts from its mean
-        embeddings['pair_pre_coda'] = jnp.asarray(injected['pair_state0'], jnp.float32)
+        embeddings['pair_pre_coda'] = jnp.asarray(
+            injected['pair_state0'], jnp.float32
+        )
+      elif (
+          self.global_config.model in model_config.SSM_RECYCLE
+          and not has_carried_pair_pre_coda
+      ):
+        # Stock EsmFold2Model._init_pair_state draws trunc_normal(0, std, +-3 std)
+        # with std = sqrt(2 / (5 * c_pair)). Experimental models (non-Parcae)
+        # zero-initialise z instead.
+        key, pair_key = jax.random.split(key)
+        std = math.sqrt(2.0 / (5.0 * c_pair))
+        embeddings['pair_pre_coda'] = (
+            jax.random.truncated_normal(
+                pair_key,
+                -3.0,
+                3.0,
+                shape=(num_res, num_res, c_pair),
+                dtype=jnp.float32,
+            )
+            * std
+        )
+      else:
+        embeddings['pair_pre_coda'] = jnp.zeros(
+            [num_res, num_res, c_pair], dtype=jnp.float32
+        )
     if self.global_config.model == 'chai1':
       # chai's diffusion conditions on z_init as well as z_trunk. The recycle
       # loop carries `embeddings` as a scan carry, so this key has to exist in

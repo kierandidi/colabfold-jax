@@ -265,6 +265,7 @@ class WholePdbPipeline:
     fix_standalone_glycans: bool = False
     ccd_leaving_atoms: bool = False
     keep_modified_nucleotide_op3: bool = False
+    augment_ref_pos: bool = True
 
   def __init__(self, *, config: Config):
     """Initializes WholePdb data pipeline.
@@ -518,6 +519,7 @@ class WholePdbPipeline:
             ref_max_modified_date=ref_max_modified_date,  # pyrefly: ignore[bad-argument-type]
             conformer_max_iterations=conformer_max_iterations,
             ligand_ligand_bonds=ligand_ligand_bonds,
+            augment_ref_pos=self._config.augment_ref_pos,
         )
     )
     deterministic_ref_structure = None
@@ -539,6 +541,7 @@ class WholePdbPipeline:
           ref_max_modified_date=ref_max_modified_date,  # pyrefly: ignore[bad-argument-type]
           conformer_max_iterations=None,
           ligand_ligand_bonds=ligand_ligand_bonds,
+          augment_ref_pos=self._config.augment_ref_pos,
       )
 
     # Create ligand-polymer bond features.
