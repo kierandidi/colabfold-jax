@@ -321,3 +321,31 @@ def test_the_lm_tier_pair_are_served_from_the_repos_that_have_the_head():
 
   assert sources.SOURCES['esmfold2_lm600m']['repo'] == 'Synthyra/ESMFold2-600'
   assert sources.SOURCES['esmfold2_lm300m']['repo'] == 'Synthyra/ESMFold2-300'
+
+
+def test_esmfold2_released_and_lm_tier_defaults_match_stock():
+  """Biohub ESMFold2/2.1 use 21 passes, 200 steps, protein MSA; Synthyra uses 4 passes, 15 steps, no MSA."""
+  import numpy as np
+  from alphafold3.model.network import diffusion_head
+
+  for name in ('esmfold2', 'esmfold2_fast', 'esmfold2_1', 'esmfold2_1_fast'):
+    spec = model_registry.get(name)
+    assert spec.default_num_recycles == 20, name
+    assert af3_model.num_trunk_passes(spec.default_num_recycles, spec.family) == 21, name
+    assert spec.msa_chain_types == ('protein',), name
+    assert model_config.LM_PAIR_DROPOUT[name] == 0.3, name
+    ev = spec.configure(af3_model.Model.Config()).heads.diffusion.eval
+    assert ev.steps == 200, name
+    assert ev.max_sigma == 256.0, name
+    assert ev.schedule_tail == 'append', name
+    levels = np.asarray(diffusion_head.noise_schedule_for(ev, False))
+    assert len(levels) == 135, name  # 134 denoiser steps + terminal 0.0
+
+  for name in ('esmfold2_lm600m', 'esmfold2_lm300m'):
+    spec = model_registry.get(name)
+    assert spec.default_num_recycles == 3, name
+    assert af3_model.num_trunk_passes(spec.default_num_recycles, spec.family) == 4, name
+    assert spec.msa_chain_types == (), name
+    assert model_config.LM_PAIR_DROPOUT[name] == 0.0, name
+    ev = spec.configure(af3_model.Model.Config()).heads.diffusion.eval
+    assert ev.steps == 15, name

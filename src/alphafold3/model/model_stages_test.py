@@ -105,3 +105,62 @@ def test_heads_and_score_still_require_carry(stages, stage):
     stages.run(stage)
   stages.trunk.assert_not_called()
   stages.sample.assert_not_called()
+
+
+def test_esmfold2_parcae_initializes_pair_pre_coda_with_truncated_normal(monkeypatch):
+  from alphafold3.model import model_registry
+
+  config = model_registry.get('esmfold2_fast').configure(model.Model.Config(num_recycles=1))
+  num_res = 8
+  pair_channel = config.evoformer.pair_channel
+  batch = SimpleNamespace(num_res=num_res)
+  target = jnp.zeros((num_res, config.evoformer.seq_channel), dtype=jnp.float32)
+
+  def fake_trunk(**kw):
+    z = kw['prev']['pair_pre_coda'] + jax.random.normal(kw['key'], kw['prev']['pair_pre_coda'].shape) * 1e-3
+    return {**kw['prev'], 'pair': z, 'pair_pre_coda': z, 'single': kw['prev']['single']}
+
+  trunk = mock.Mock(side_effect=fake_trunk)
+  trunk.config = config.evoformer
+  monkeypatch.setattr(model.feat_batch.Batch, 'from_data_dict', lambda _: batch)
+  monkeypatch.setattr(model, 'create_target_feat_embedding', lambda **_: target)
+  monkeypatch.setattr(model.evoformer_network, 'Evoformer', lambda *_: trunk)
+  distogram_inputs = []
+  monkeypatch.setattr(
+      model.distogram_head,
+      'DistogramHead',
+      lambda *_: (lambda b, emb, **kw: distogram_inputs.append(emb) or {'contact_probs': jnp.zeros((num_res, num_res))}),
+  )
+
+  def run(stage, *, seed=0, batch_dict=None, carry=None, key=None):
+    k = jax.random.PRNGKey(seed) if key is None else key
+    forward = hk.transform(lambda: model.Model(config)(
+        {} if batch_dict is None else batch_dict,
+        key=k, stage=stage, recycle_carry=carry, structure=False))
+    return forward.apply({}, None)
+
+  emb0, key0 = run('embed', seed=0)
+  emb1, _ = run('embed', seed=1)
+  p0 = np.asarray(emb0['pair_pre_coda'])
+  p1 = np.asarray(emb1['pair_pre_coda'])
+  std = np.sqrt(2.0 / (5.0 * pair_channel))
+
+  assert p0.shape == (num_res, num_res, pair_channel)
+  assert p0.dtype == np.float32
+  assert not np.allclose(p0, 0.0)
+  assert not np.allclose(p0, p1)
+  assert np.max(np.abs(p0)) <= 3.0 * std + 1e-6
+  # Standard normal truncated to [-3, 3] has std ~ 0.9866 * std.
+  assert abs(float(np.std(p0)) - std) < 0.1 * std
+
+  # Explicit pair_state0 injection (used by deterministic parity harnesses) must still override.
+  zero_override = np.zeros((num_res, num_res, pair_channel), dtype=np.float32)
+  emb_inj, _ = run('embed', seed=0, batch_dict={'inject/pair_state0': zero_override})
+  np.testing.assert_array_equal(np.asarray(emb_inj['pair_pre_coda']), zero_override)
+
+  # Staged embed + 2x trunk must match fused stage='all' identically (same RNG stream).
+  carry, k = emb0, key0
+  for _ in range(2):
+    carry, k, _ = run('trunk', carry=carry, key=k)
+  run('all', seed=0)
+  np.testing.assert_allclose(np.asarray(carry['pair']), np.asarray(distogram_inputs[-1]['pair']), rtol=0, atol=1e-6)

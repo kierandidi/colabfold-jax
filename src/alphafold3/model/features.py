@@ -1984,6 +1984,7 @@ def get_reference(
     random_state: np.random.RandomState,
     ref_max_modified_date: datetime.date,
     conformer_max_iterations: int | None,
+    augment_ref_pos: bool = True,
 ) -> tuple[dict[str, Any], Any, Any]:
   """Reference structure for residue from CCD or SMILES.
 
@@ -2050,7 +2051,8 @@ def get_reference(
     )
 
   # Augment reference positions.
-  pos = random_augmentation(pos, random_state)  # pyrefly: ignore[bad-argument-type]
+  if augment_ref_pos:
+    pos = random_augmentation(pos, random_state)  # pyrefly: ignore[bad-argument-type]
 
   # Extract atom and bond information from CCD cif.
   from_atom = ccd_cif.get('_chem_comp_bond.atom_id_1', None)
@@ -2160,6 +2162,7 @@ class RefStructure:
       ref_max_modified_date: datetime.date,
       conformer_max_iterations: int | None,
       ligand_ligand_bonds: atom_layout.AtomLayout | None = None,
+      augment_ref_pos: bool = True,
   ) -> tuple[Self, Any]:
     """Reference structure information for each residue."""
 
@@ -2200,6 +2203,7 @@ class RefStructure:
               random_state=random_state,
               ref_max_modified_date=ref_max_modified_date,
               conformer_max_iterations=conformer_max_iterations,
+              augment_ref_pos=augment_ref_pos,
           )
           conformations[(chain_id, res_id)] = conf
 

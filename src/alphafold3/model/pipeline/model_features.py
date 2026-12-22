@@ -448,6 +448,28 @@ def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=Fa
   return n_replaced
 
 
+def _zero_unknown_nucleotide_ref_pos(batch):
+  """Zero ref_pos on non-atomised unknown nucleotides (N, DN) to match stock ESMFold2."""
+  aatype = np.asarray(batch['aatype']).reshape(-1)
+  is_nuc = (
+      (np.asarray(batch['is_rna']).reshape(-1) > 0)
+      | (np.asarray(batch['is_dna']).reshape(-1) > 0)
+  )
+  asym = np.asarray(batch['asym_id']).reshape(-1)
+  resi = np.asarray(batch['residue_index']).reshape(-1)
+  counts = {}
+  for key in zip(asym.tolist(), resi.tolist()):
+    counts[key] = counts.get(key, 0) + 1
+  atomised = np.array([counts[k] > 1 for k in zip(asym.tolist(), resi.tolist())])
+  unk_nuc = (aatype == 30) & is_nuc & (~atomised)
+  if not np.any(unk_nuc):
+    return 0
+  pos = np.array(batch['ref_pos'])
+  pos[unk_nuc] = 0.0
+  batch['ref_pos'] = pos.astype(np.asarray(batch['ref_pos']).dtype)
+  return int(np.sum(unk_nuc))
+
+
 def _raw_last_conformer(batch):
   """boltz2 never centres or rotates its last conformer group: give it boltz's stored conformer, raw."""
   from alphafold3.constants import boltz2_conformers
@@ -2743,6 +2765,9 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     # coordinate it already had rather than being zeroed.
     from alphafold3.constants import esmfold2_ref_pos
     _override_ref_conformers(batch, esmfold2_ref_pos.as_conformers())
+    # Stock prepare_input.py zeroes ref_pos for unknown nucleotides (N, DN)
+    # because they have no CCD conformer; AF3's pipeline gave them CCD coords.
+    _zero_unknown_nucleotide_ref_pos(batch)
   # after any refeaturise above, BEFORE the key-window rewrites below (they read the live-query mask)
   if knobs.get('mask_padded_atoms'):
     _mask_padded_atoms(batch)

@@ -835,7 +835,7 @@ def check_release_config(checkpoint, model_name):
   """
   import json
   import os
-  from alphafold3.model import model_registry
+  from alphafold3.model import model_config, model_registry
 
   cfg_path = os.path.join(os.path.expanduser(str(checkpoint)), 'config.json')
   if not os.path.isdir(os.path.expanduser(str(checkpoint))) or not os.path.exists(cfg_path):
@@ -854,11 +854,25 @@ def check_release_config(checkpoint, model_name):
       'sigma_max': sh.get('inference_s_max'),
       'rho': sh.get('inference_p'),
   }
+  # Biohub's ESMFold2Processor.fold() overrides config.json's model.forward()
+  # fallback (`inference_num_steps`: 14 on 2.0, 68 on 2.1) with 200 sampling
+  # steps; validate that the checkpoint still carries its expected release
+  # fallback while the registry carries Biohub's inference default (200).
+  _biohub_cfg_steps = {
+      'esmfold2': 14,
+      'esmfold2_fast': 14,
+      'esmfold2_1': 68,
+      'esmfold2_1_fast': 68,
+  }
   from alphafold3.model.network import diffusion_head
   defaults = diffusion_head.SampleConfig(steps=200)
   bad = {}
   for k, v in want.items():
     if v is None:
+      continue
+    if k == 'steps' and model_name in _biohub_cfg_steps:
+      if abs(float(v) - float(_biohub_cfg_steps[model_name])) > 1e-9:
+        bad[k] = (_biohub_cfg_steps[model_name], v)
       continue
     got = sampler.get(k, getattr(defaults, k))
     if abs(float(got) - float(v)) > 1e-9:
@@ -868,9 +882,19 @@ def check_release_config(checkpoint, model_name):
   # against that constant rather than against the release.
   if sampler.get('max_sigma') not in (None, 256.0):
     bad['max_sigma'] = (sampler.get('max_sigma'), 256.0)
+  num_loops = cfg.get('num_loops')
+  if num_loops is not None:
+    # 2.1 releases carry their inference num_loops (20) in config.json and
+    # Synthyra configs carry their inference num_loops (3); 2.0 configs carry
+    # the training default (3) which ESMFold2Processor.fold() overrides to 20.
+    allow_train_default = model_name in ('esmfold2', 'esmfold2_fast')
+    if int(num_loops) != spec.default_num_recycles and not (
+        allow_train_default and int(num_loops) == 3
+    ):
+      bad['num_loops'] = (spec.default_num_recycles, num_loops)
   if bad:
     raise ValueError(
-        'sampler constants for %r disagree with %s: %s (registry, config.json)'
+        'release config for %r disagrees with %s: %s (registry, config.json)'
         % (model_name, cfg_path, bad))
   return cfg
 
