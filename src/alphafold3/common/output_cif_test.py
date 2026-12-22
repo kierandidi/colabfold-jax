@@ -113,3 +113,19 @@ def test_finalize_prediction_cif_dict_handles_ins_code_and_dot_seq():
   out = finalize_prediction_cif_dict(cif_dict.CifDict(source), inp)
   assert out['_atom_site.id'] == ['1', '2', '3']
   assert out['_struct_conn.id'] == ['link1']
+
+
+@pytest.mark.parametrize('kind,order', [('covale', 'doub'), ('metalc', '?')])
+def test_nonpolymer_preserved_auth_seq_id_resolves_declared_metadata(kind, order):
+  source = _output(emitted=True, order='?', kind='covale')
+  source['_atom_site.auth_seq_id'] = ['3', '301']
+  source['_struct_conn.ptnr1_label_seq_id'] = ['3']
+  source['_struct_conn.ptnr1_auth_seq_id'] = ['3']
+  source['_struct_conn.ptnr2_label_seq_id'] = ['.']
+  source['_struct_conn.ptnr2_auth_seq_id'] = ['301']
+  inp = SimpleNamespace(bonded_atom_pairs=((('A', 3, 'N'), ('B', 1, 'MG')),),
+                        bonded_atom_types=(kind,), bonded_atom_orders=(order,), user_ccd=None)
+  result = dict(cif_dict.from_string(finalize_prediction_cif(cif_dict.CifDict(source).to_string(), inp)))
+  assert result['_struct_conn.conn_type_id'] == [kind]
+  assert result['_struct_conn.pdbx_value_order'] == [order]
+  assert result['_atom_site.auth_seq_id'] == ['3', '301']

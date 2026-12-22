@@ -128,3 +128,37 @@ def test_crosslink_expansion_preserves_optional_bond_metadata(metadata):
   assert len(expanded['bondedAtomPairs']) == len(pairs) + 2
   assert expanded['bondedAtomOrders'] == (None if metadata is None else [*metadata, 'sing', 'sing'])
   assert expanded['bondedAtomTypes'] == (None if metadata is None else ['covale'] * (len(pairs) + 2))
+
+
+def test_template_coordinate_target_survives_json_roundtrip():
+  target = folding_input.Template(
+      mmcif='data_t\n_atom_site.id 1\n',
+      query_to_template_map={0: 0, 1: 1},
+      coordinate_target=True,
+  )
+  ordinary = folding_input.Template(
+      mmcif='data_t\n_atom_site.id 1\n',
+      query_to_template_map={0: 0},
+  )
+  assert 'coordinateTarget' not in ordinary.to_dict()
+  assert target.to_dict().get('coordinateTarget') is True
+  original = folding_input.Input(
+      name='coord_target_roundtrip',
+      rng_seeds=(1,),
+      chains=[
+          folding_input.ProteinChain(
+              id='A', sequence='AA', ptms=(), unpaired_msa='', paired_msa='',
+              templates=(target, ordinary),
+          )
+      ],
+  )
+  reloaded = folding_input.Input.from_json(original.to_json())
+  assert reloaded == original
+  assert [t.coordinate_target for t in reloaded.protein_chains[0].templates] == [True, False]
+  with pytest.raises(ValueError, match='coordinateTarget'):
+    folding_input.Template.from_dict({
+        'mmcif': 'data_t\n_atom_site.id 1\n',
+        'queryIndices': [0],
+        'templateIndices': [0],
+        'coordinateTarget': 'yes',
+    })
