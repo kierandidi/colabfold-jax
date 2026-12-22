@@ -159,6 +159,55 @@ def _trivial_msa(msa, seq):
   return (not msa) or msa.strip() == '>q\n%s' % seq
 
 
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
+def _ensure_poly_seq_scheme(cif):
+  """Inject _pdbx_poly_seq_scheme when a synthetic template mmCIF omits it.
+  Stock OF3 metadata.py:310-311 reads cif_file.block['pdbx_poly_seq_scheme']
+  ['asym_id' / 'entity_id'] and preprocessing/template.py:1975-1998 silently
+  drops the template on KeyError."""
+  if '_pdbx_poly_seq_scheme.asym_id' in cif:
+    return cif
+  import gemmi
+  blk = gemmi.cif.read_string(cif).sole_block()
+  asyms = list(blk.find_values('_struct_asym.id'))
+  a_ents = list(blk.find_values('_struct_asym.entity_id'))
+  ent_to_asyms = {}
+  for aid, eid in zip(asyms, a_ents):
+    ent_to_asyms.setdefault(eid, []).append(aid)
+  e_ids = list(blk.find_values('_entity_poly_seq.entity_id'))
+  nums = list(blk.find_values('_entity_poly_seq.num'))
+  mons = list(blk.find_values('_entity_poly_seq.mon_id'))
+  if not e_ids or not ent_to_asyms:
+    return cif
+  out = [
+      'loop_',
+      '_pdbx_poly_seq_scheme.asym_id',
+      '_pdbx_poly_seq_scheme.entity_id',
+      '_pdbx_poly_seq_scheme.seq_id',
+      '_pdbx_poly_seq_scheme.mon_id',
+      '_pdbx_poly_seq_scheme.ndb_seq_num',
+      '_pdbx_poly_seq_scheme.pdb_seq_num',
+      '_pdbx_poly_seq_scheme.auth_seq_num',
+      '_pdbx_poly_seq_scheme.pdb_mon_id',
+      '_pdbx_poly_seq_scheme.auth_mon_id',
+      '_pdbx_poly_seq_scheme.pdb_strand_id',
+      '_pdbx_poly_seq_scheme.pdb_ins_code',
+      '_pdbx_poly_seq_scheme.hetero',
+  ]
+  for eid, num, mon in zip(e_ids, nums, mons):
+    for aid in ent_to_asyms.get(eid, ()):
+      out.append(f'{aid} {eid} {num} {mon} {num} {num} {num} {mon} {mon} {aid} . n')
+  return cif.rstrip() + '\n#\n' + '\n'.join(out) + '\n#\n'
+
+
 def _of3_query(j, msa_root):
   """AF3 fold-input JSON -> OF3's InferenceQuerySet JSON.
 
@@ -212,7 +261,7 @@ def _of3_query(j, msa_root):
         for k, t in enumerate(e['templates']):
           p = os.path.join(d, 't%s%d.cif' % (ids[0].lower(), k))
           with open(p, 'w') as f:
-            f.write(t['mmcif'])
+            f.write(_ensure_poly_seq_scheme(t['mmcif']))
           import gemmi
           paths.append(p)
           tchains.append(gemmi.cif.read(p).sole_block().find_value('_entity_poly.pdbx_strand_id').split(',')[0].strip())
@@ -237,7 +286,7 @@ def _of3_query(j, msa_root):
   # So the input is NOT EXPRESSIBLE in stock OF3: exit 3, which
   # vendor_native_parity reports as N/A (dropping the bond would compare a
   # different input -- NAG then keeps its leaving O1, 33 tokens to our 32).
-  if j.get('bondedAtomPairs'):
+  if _covalent_bond_pairs(j):
     print('VENDOR_NA: stock OpenFold3 has no covalent-bond input '
           '(Query.covalent_bonds is never read)', file=sys.stderr)
     sys.exit(3)

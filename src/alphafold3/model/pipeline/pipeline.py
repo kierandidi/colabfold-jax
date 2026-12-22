@@ -262,6 +262,7 @@ class WholePdbPipeline:
     deterministic_frames: bool = True
     conformer_max_iterations: int | None = None
     resolve_msa_overlaps: bool = True
+    pair_homomer_msa: bool = False
     fix_standalone_glycans: bool = False
     ccd_leaving_atoms: bool = False
     keep_modified_nucleotide_op3: bool = False
@@ -493,6 +494,7 @@ class WholePdbPipeline:
         logging_name=logging_name,
         max_paired_sequence_per_species=self._config.max_paired_sequence_per_species,
         resolve_msa_overlaps=self._config.resolve_msa_overlaps,
+        pair_homomer_msa=self._config.pair_homomer_msa,
         query_sequence_by_chain_id=query_sequence_by_chain_id,
     )
 

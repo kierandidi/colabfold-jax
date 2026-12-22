@@ -829,6 +829,300 @@ class CrossModelParityRound2Test(absltest.TestCase):
     mask = batch['tokens_to_polymer_ligand_bonds:gather_mask'].all(axis=1)
     self.assertEqual(int(mask.sum()), 1)
 
+  def test_mse_conventions_across_models(self):
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    from alphafold3.model import model_registry
+
+    ccd = decoded_ccd.get_ccd()
+    inp = fi.Input(
+        name='mse_test', rng_seeds=(1,),
+        chains=[fi.ProteinChain(
+            id='A', sequence='ACDMFGHI', ptms=(('MSE', 4),),
+            unpaired_msa='', paired_msa='', templates=(),
+        )],
+    )
+    # 1. AF3: 1-token MSE keeping SE (atomic number 34).
+    af3_spec = model_registry.get('alphafold3')
+    af3_in = model_features.prepare_input(inp, af3_spec)
+    af3_batch = featurisation.featurise_input(
+        af3_in, ccd, buckets=None, **model_registry.featurise_kwargs(af3_spec))[0]
+    self.assertEqual(int(af3_batch['seq_mask'].sum()), 8)
+    self.assertIn(34, set(af3_batch['ref_element'][af3_batch['ref_mask']].tolist()))
+
+    # 2. mse_to_met models: 1-token MET (SD, atomic number 16) in batch, restored to MSE/SE on output_struc.
+    for model_name in ('boltz2', 'intellifold2', 'protenix2', 'mol1', 'opendde', 'opendde_v2'):
+      with self.subTest(mse_to_met=model_name):
+        batch = self._featurise_apply(inp, model_name)
+        self.assertEqual(int(batch['seq_mask'].sum()), 8)
+        elems = set(batch['ref_element'][batch['ref_mask']].tolist())
+        self.assertNotIn(34, elems)
+        self.assertIn(16, elems)
+        out_struc = batch['empty_output_struc'].item()
+        res4 = out_struc.filter(chain_id='A', res_id=4)
+        self.assertTrue(np.all(res4.res_name == 'MSE'))
+        self.assertIn('SE', set(res4.atom_name.tolist()))
+        self.assertNotIn('SD', set(res4.atom_name.tolist()))
+
+    # 3. atomize_mse models: 7 standard tokens + MSE heavy atoms (8, or 9 incl. OXT on helixfold3), keeping SE.
+    for model_name in ('openfold3', 'openbind0', 'rosettafold3', 'chai1', 'bioemu2', 'esmfold2', 'helixfold3'):
+      with self.subTest(atomize_mse=model_name):
+        spec = model_registry.get(model_name)
+        prep = model_features.prepare_input(inp, spec)
+        batch = featurisation.featurise_input(
+            prep, ccd, buckets=None, **model_registry.featurise_kwargs(spec))[0]
+        self.assertEqual(int(batch['seq_mask'].sum()), 16 if model_name == 'helixfold3' else 15)
+        self.assertIn(34, set(batch['ref_element'][batch['ref_mask']].tolist()))
+
+  def test_protenix2_mol1_keep_self_msa_and_opendde_single_seq_dna_unknown(self):
+    from alphafold3.common import folding_input as fi
+
+    # #3a: protenix1 still dedupes the self MSA row (1 live row); protenix2 & mol1 keep it (2 live rows).
+    mono = fi.Input(
+        name='self_msa', rng_seeds=(1,),
+        chains=[fi.ProteinChain(
+            id='A', sequence='ACDEFGHI', ptms=(),
+            unpaired_msa='>q\nACDEFGHI\n', paired_msa='', templates=(),
+        )],
+    )
+    for model_name, expected in (('protenix1', 1), ('protenix2', 2), ('mol1', 2)):
+      with self.subTest(self_msa=model_name):
+        batch = self._featurise_apply(mono, model_name)
+        self.assertEqual(int(batch['msa_mask'].any(axis=-1).sum()), expected)
+
+    # #4b + #7: OpenDDE single-seq uses aatype (20 for UNK-typed modified residue AIB even when
+    # sequence letter is K=11) and DNA unknown -> MSA slot 31.
+    hybrid = fi.Input(
+        name='opendde_dna_unk', rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence='AKDEFGHI', ptms=(('AIB', 2),),
+                            unpaired_msa='', paired_msa='', templates=()),
+            fi.DnaChain(id='B', sequence='ACNG', modifications=()),
+        ],
+    )
+    for model_name in ('opendde', 'opendde_v2', 'protenix2', 'mol1'):
+      with self.subTest(dna_unk=model_name):
+        batch = self._featurise_apply(hybrid, model_name)
+        layout = batch['token_atoms_layout'].item()
+        dna_unk_tok = int(np.flatnonzero((layout.chain_id[:, 0] == 'B') & (layout.res_id[:, 0] == 3))[0])
+        self.assertEqual(int(batch['msa'][0, dna_unk_tok]), 31)
+        self.assertAlmostEqual(float(batch['profile'][dna_unk_tok, 30]), 1.0, places=5)
+        if model_name.startswith('opendde'):
+          # OpenDDE single-seq uses final aatype (0=ALA for AIB), not query letter K=11.
+          mod_toks = np.flatnonzero((layout.chain_id[:, 0] == 'A') & (layout.res_id[:, 0] == 2))
+          self.assertTrue(np.all(batch['msa'][0, mod_toks] == 0))
+          self.assertTrue(np.allclose(batch['profile'][mod_toks, 0], 1.0))
+
+  def test_boltz2_largest_modified_residue_excludes_leaving_atoms(self):
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    from alphafold3.model import model_registry
+
+    ccd = decoded_ccd.get_ccd()
+    # OMG has 25 heavy atoms total (24 non-leaving + OP3 leaving); Boltz-2 drops leaving atoms
+    # on modified residues, so dense atom width must stay 24, not widen to 32.
+    inp = fi.Input(
+        name='boltz2_omg', rng_seeds=(1,),
+        chains=[fi.RnaChain(id='R', sequence='AGCAUU', modifications=(('OMG', 2),),
+                            unpaired_msa='')],
+    )
+    spec = model_registry.get('boltz2')
+    prep = model_features.prepare_input(inp, spec)
+    batch = featurisation.featurise_input(
+        prep, ccd, buckets=None, **model_registry.featurise_kwargs(spec))[0]
+    self.assertEqual(batch['ref_pos'].shape[1], 24)
+
+  def test_opendde_structural_batch_invariants(self):
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    from alphafold3.model import model_registry
+
+    ccd = decoded_ccd.get_ccd()
+    inp = fi.Input(
+        name='struct_invariants', rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence='ACDE', ptms=(),
+                            unpaired_msa='', paired_msa='', templates=()),
+            fi.Ligand(id='L', ccd_ids=('EDO',), smiles=None),
+        ],
+        residue_numbering={'A': (1, 2, 10, 11)},
+    )
+    spec = model_registry.get('opendde')
+    prep = model_features.prepare_input(inp, spec)
+    def raw():
+      return featurisation.featurise_input(
+          prep, ccd, buckets=(64,), **model_registry.featurise_kwargs(spec))
+    batch = raw()[0]
+    batch = model_features.apply(
+        batch, spec, fold_input=prep, refeaturise=raw, has_msa=False, seed=1,
+        cyclic=['A'])
+
+    # #1: No live struct query gathers a padded struct/ref_mask==False slot.
+    s_ref = np.asarray(batch['struct/ref_mask']).astype(bool).reshape(-1)
+    sq_idx = np.asarray(batch['struct/token_atoms_to_queries:gather_idxs'])
+    sq_mask = np.asarray(batch['struct/token_atoms_to_queries:gather_mask']).astype(bool)
+    self.assertTrue(np.all(s_ref[sq_idx[sq_mask]]))
+
+    # #2: struct/ref_pos matches batch['ref_pos'] scattered through residue_atom_gather.
+    gather = np.asarray(batch['structbook/residue_atom_gather'])
+    valid = gather >= 0
+    s_pos = np.asarray(batch['struct/ref_pos']).reshape(-1, 3)
+    np.testing.assert_allclose(s_pos[gather[valid]], np.asarray(batch['ref_pos'])[valid], atol=0.0)
+
+    # #3: struct/cyclic_period propagated onto cyclic protein tokens and 0 on ligand.
+    self.assertIn('struct/cyclic_period', batch)
+    s_cp = np.asarray(batch['struct/cyclic_period'])
+    s_prot = np.asarray(batch['struct/is_protein']).astype(bool)
+    s_seq = np.asarray(batch['struct/seq_mask']).astype(bool)
+    self.assertTrue(np.all(s_cp[s_seq & s_prot] == 4))
+    self.assertTrue(np.all(s_cp[s_seq & ~s_prot] == 0))
+
+    # #4: Gap between res_id 2 and 10 must NOT link via prev_parent / next_parent.
+    s_res = np.asarray(batch['struct/residue_index'])
+    s_asym = np.asarray(batch['struct/asym_id'])
+    prev_p = np.asarray(batch['structbook/prev_parent_residue_idx'])
+    next_p = np.asarray(batch['structbook/next_parent_residue_idx'])
+    parent = np.asarray(batch['structbook/parent_residue_idx'])
+    res_idx_parent = np.asarray(batch['residue_index'])
+    asym_parent = np.asarray(batch['asym_id'])
+    for tok in np.flatnonzero(s_seq & s_prot):
+      if prev_p[tok] >= 0:
+        self.assertEqual(int(asym_parent[parent[tok]]), int(asym_parent[prev_p[tok]]))
+        self.assertEqual(int(res_idx_parent[parent[tok]]) - int(res_idx_parent[prev_p[tok]]), 1)
+      if next_p[tok] >= 0:
+        self.assertEqual(int(asym_parent[parent[tok]]), int(asym_parent[next_p[tok]]))
+        self.assertEqual(int(res_idx_parent[next_p[tok]]) - int(res_idx_parent[parent[tok]]), 1)
+
+  def test_cyclic_period_edge_cases_and_2mer_head_to_tail_bond(self):
+    # #9: single-residue polymer and FREE_RESIDUE_CHAINS stay non-cyclic.
+    batch = {
+        'seq_mask': np.array([1, 1, 1, 1], dtype=np.float32),
+        'asym_id': np.array([1, 2, 2, 3], dtype=np.int32),
+        'is_protein': np.array([1, 1, 1, 1], dtype=np.float32),
+        'is_rna': np.zeros(4, dtype=np.float32),
+        'is_dna': np.zeros(4, dtype=np.float32),
+        'residue_index': np.array([0, 0, 1, 0], dtype=np.int32),
+        'token_atoms_layout': np.array(
+            type('L', (), {'chain_id': np.array([['A'], ['B'], ['B'], ['F']], dtype=object)})(),
+            dtype=object),
+    }
+    prev_free = model_features.FREE_RESIDUE_CHAINS
+    try:
+      model_features.FREE_RESIDUE_CHAINS = frozenset({'F'})
+      model_features.cyclic_period(batch, chains=True)
+    finally:
+      model_features.FREE_RESIDUE_CHAINS = prev_free
+    np.testing.assert_array_equal(batch['cyclic_period'], [0, 2, 2, 0])
+
+    # #10: 2-residue cyclic head-to-tail bond (res 2 C -> res 1 N) succeeds on protenix2
+    # (does not raise in _filter_continuous_polymer_bonds) and stays unmasked when present.
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    from alphafold3.model import model_registry
+    inp2 = fi.Input(
+        name='cyc2', rng_seeds=(1,),
+        chains=[fi.ProteinChain(id='A', sequence='AC', ptms=(),
+                                unpaired_msa='', paired_msa='', templates=())],
+        bonded_atom_pairs=((('A', 2, 'C'), ('A', 1, 'N')),),
+    )
+    spec = model_registry.get('protenix2')
+    prep2 = model_features.prepare_input(inp2, spec)
+    fb2 = featurisation.featurise_input(
+        prep2, decoded_ccd.get_ccd(), buckets=(64,), **model_registry.featurise_kwargs(spec))[0]
+    fb2 = model_features.apply(
+        fb2, spec, fold_input=prep2, has_msa=False, seed=1, cyclic=True)
+    np.testing.assert_array_equal(fb2['cyclic_period'][:2], [2, 2])
+    # A non-backbone adjacent polymer bond (e.g. adjacent sidechain staple) must still raise.
+    bad_inp = fi.Input(
+        name='bad_adj', rng_seeds=(1,),
+        chains=[fi.ProteinChain(id='A', sequence='CC', ptms=(),
+                                unpaired_msa='', paired_msa='', templates=())],
+        bonded_atom_pairs=((('A', 1, 'SG'), ('A', 2, 'SG')),),
+    )
+    bad_prep = model_features.prepare_input(bad_inp, spec)
+    bad_fb = featurisation.featurise_input(
+        bad_prep, decoded_ccd.get_ccd(), buckets=(64,), **model_registry.featurise_kwargs(spec))[0]
+    with self.assertRaisesRegex(ValueError, 'non-backbone bond'):
+      model_features.apply(bad_fb, spec, fold_input=bad_prep, has_msa=False, seed=1)
+
+  def test_oracle_helpers_align_chem_comp_and_metalc(self):
+    import importlib.util
+    import pathlib
+    repo_root = pathlib.Path(__file__).resolve().parents[4]
+
+    def _load(name):
+      spec = importlib.util.spec_from_file_location(name, repo_root / 'dev' / 'oracles' / f'{name}.py')
+      mod = importlib.util.module_from_spec(spec)
+      spec.loader.exec_module(mod)
+      return mod
+
+    vnp = _load('vendor_native_parity')
+    # Item 2: align() must not raise KeyError when feat.ref_element is absent.
+    raw = {
+        'ref_atom_name_chars': np.array([[[ord('S') - 32, ord('D') - 32, 0, 0]]], dtype=np.int32),
+        'ref_mask': np.array([[True]]),
+        'seq_mask': np.array([True]),
+        'ref_element': np.array([[16]], dtype=np.int32),
+    }
+    lay = {
+        'atom_name': np.array(['SE']),
+        'atom_token': np.array([0]),
+        'atom_pad': np.array([True]),
+        'token_pad': np.array([True]),
+    }
+    _, rows = vnp.align(raw, lay)
+    self.assertTrue(any(r[2] == 'BAD' and '0:SE' in r[1] for r in rows))
+
+    # Item 5 & 6: _covalent_bond_pairs filters metalc; _ensure_chem_comp injects _chem_comp.
+    px = _load('protenix_upstream_runner')
+    case = {
+        'bondedAtomPairs': [[['A', 2, 'SG'], ['B', 1, 'ZN']], [['A', 6, 'NZ'], ['C', 1, 'PG']]],
+        'bondedAtomTypes': ['metalc', 'covale'],
+    }
+    self.assertEqual(px._covalent_bond_pairs(case), [[['A', 6, 'NZ'], ['C', 1, 'PG']]])
+    minimal_cif = 'data_9SYA\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n1 1 ALA\n1 2 GLY\n'
+    patched = px._ensure_chem_comp(minimal_cif)
+    self.assertIn('_chem_comp.id', patched)
+    self.assertIn("ALA 'L-peptide linking'", patched)
+    self.assertEqual(px._ensure_chem_comp(patched), patched)
+
+    # Item 5 (Chai-1): non-sugar CCDs (ZN, ATP) are not misclassified as glycans.
+    chai = _load('chai1_upstream_runner')
+    self.assertFalse(chai._is_chai_glycan(['ZN'], 'B', []))
+    self.assertFalse(chai._is_chai_glycan(['ATP'], 'C', []))
+    self.assertTrue(chai._is_chai_glycan(['NAG', 'BMA'], 'G', [[['G', 1, 'O4'], ['G', 2, 'C1']]]))
+
+  def test_bioemu2_smiles_non_one_residue_numbering(self):
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    from alphafold3.model import model_registry
+
+    ccd = decoded_ccd.get_ccd()
+    spec = model_registry.get('bioemu2')
+    base_chains = [
+        fi.ProteinChain(id='A', sequence='ACDE', ptms=(),
+                        unpaired_msa='', paired_msa='', templates=()),
+        # SMILES with oxygen + carbon where BioEmu2 atom naming differs from AF3 C1/C2/O1.
+        fi.Ligand(id='L', ccd_ids=None, smiles='CCO'),
+    ]
+    def _run(numbering):
+      inp = fi.Input(name='be2_smiles', rng_seeds=(1,), chains=base_chains,
+                     residue_numbering=numbering)
+      prep = model_features.prepare_input(inp, spec)
+      batch = featurisation.featurise_input(
+          prep, ccd, buckets=None, **model_registry.featurise_kwargs(spec))[0]
+      return model_features.apply(batch, spec, fold_input=prep, has_msa=False, seed=1)
+
+    b_default = _run(None)
+    b_shifted = _run({'L': (101,)})
+    np.testing.assert_array_equal(b_shifted['bioemu2/af3_index'], b_default['bioemu2/af3_index'])
+    np.testing.assert_array_equal(b_shifted['bioemu2/af3_token'], b_default['bioemu2/af3_token'])
+
 
 if __name__ == '__main__':
   absltest.main()

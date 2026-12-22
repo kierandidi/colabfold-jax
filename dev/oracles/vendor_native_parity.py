@@ -309,6 +309,51 @@ def _strip_cyclic(j):
   return j
 
 
+def _chain_id_rank(cid):
+  """Reverse-spreadsheet rank matching structure.mmcif.str_id_to_int_id."""
+  v, p = 0, 1
+  for ch in str(cid):
+    v += (ord(ch) - ord('A') + 1) * p
+    p *= 26
+  return v
+
+
+def _sort_input_chains(j):
+  """Sort `sequences` into canonical AF3 chain order (str_id_to_int_id) so
+  token-indexed parity comparison aligns when an external JSON lists chains out
+  of canonical order (for models using SORT_CHAINS=True)."""
+  seqs = j.get('sequences') or []
+  if not seqs:
+    return j, False
+  cids = [c for entry in seqs for (_, e) in entry.items()
+          for c in (e['id'] if isinstance(e['id'], list) else [e['id']])]
+  if [_chain_id_rank(c) for c in cids] == sorted(_chain_id_rank(c) for c in cids):
+    return j, False
+  out = json.loads(json.dumps(j))
+  keyed = []
+  for entry in out['sequences']:
+    (_, e), = entry.items()
+    if isinstance(e['id'], list):
+      e['id'] = sorted(e['id'], key=_chain_id_rank)
+      keyed.append((_chain_id_rank(e['id'][0]), entry))
+    else:
+      keyed.append((_chain_id_rank(e['id']), entry))
+  keyed.sort(key=lambda x: x[0])
+  out['sequences'] = [entry for _, entry in keyed]
+  flat = [c for entry in out['sequences'] for (_, e) in entry.items()
+          for c in (e['id'] if isinstance(e['id'], list) else [e['id']])]
+  if [_chain_id_rank(c) for c in flat] != sorted(_chain_id_rank(c) for c in flat):
+    split = []
+    for entry in out['sequences']:
+      (kind, e), = entry.items()
+      ids = e['id'] if isinstance(e['id'], list) else [e['id']]
+      for cid in ids:
+        split.append((_chain_id_rank(cid), {kind: dict(e, id=cid)}))
+    split.sort(key=lambda x: x[0])
+    out['sequences'] = [entry for _, entry in split]
+  return out, True
+
+
 def featurise_ours(model, j, recycles, bf16):
   import fold_check
   from alphafold3.common import folding_input
@@ -414,7 +459,7 @@ def align(raw, lay):
   # token, so within a token a single unmatched atom on each side is the same
   # atom if the ELEMENT agrees. Reported, so a name convention is never mistaken
   # for agreement on atoms.
-  if missing_ours:
+  if missing_ours and 'feat.ref_element' in lay:
     o_el = np.asarray(raw['ref_element'])
     b_el = (lay['feat.ref_element'].argmax(-1)
             if lay['feat.ref_element'].ndim == 2 else lay['feat.ref_element'])
@@ -560,6 +605,10 @@ def trajectory_case(model, name, j, recycles):
   import jax.numpy as jnp
   from alphafold3.model.network import diffusion_head as dh
   rows = []
+  if model != 'helixfold3':
+    j, sorted_chains = _sort_input_chains(j)
+    if sorted_chains:
+      rows.append(('feat', 'input chains sorted to canonical order for token alignment', 'INFO'))
   with tempfile.TemporaryDirectory() as tmp:
     cj = os.path.join(tmp, 'case.json')
     with open(cj, 'w') as f:
@@ -712,6 +761,7 @@ def _bioemu2_setup(j, recycles, tmp):
   -> model_features), the vendor's SMILES conformer draw handed over."""
   if any(e.get('protein', {}).get('templates') for e in j['sequences']):
     raise VendorNA('bioemu2 has no template input')
+  j, _ = _sort_input_chains(j)
   from alphafold3.model.pipeline import bioemu2_features as bf
   cj = os.path.join(tmp, 'case.json')
   with open(cj, 'w') as f:
@@ -1052,6 +1102,10 @@ def run_case(model, name, j, recycles, bf16, graded=False):
   if model == 'bioemu2':
     return bioemu2_case(name, j, recycles)
   rows = []
+  if model != 'helixfold3':
+    j, sorted_chains = _sort_input_chains(j)
+    if sorted_chains:
+      rows.append(('feat', 'input chains sorted to canonical order for token alignment', 'INFO'))
   with tempfile.TemporaryDirectory() as tmp:
     cj = os.path.join(tmp, 'case.json')
     with open(cj, 'w') as f:

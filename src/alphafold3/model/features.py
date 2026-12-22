@@ -506,6 +506,7 @@ class MSA:
       logging_name: str,
       max_paired_sequence_per_species: int,
       resolve_msa_overlaps: bool = True,
+      pair_homomer_msa: bool = False,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
   ) -> Self:
     """Compute the msa features."""
@@ -518,8 +519,11 @@ class MSA:
     )
     prot = substruct.filter_to_entity_type(protein=True)
     query_sequences = substruct.chain_single_letter_sequence() | (query_sequence_by_chain_id or {})
-    num_unique_chains = len({query_sequences[c] for c in prot.chain_single_letter_sequence()})
-    need_msa_pairing = num_unique_chains > 1
+    prot_chains = prot.chain_single_letter_sequence()
+    num_unique_chains = len({query_sequences[c] for c in prot_chains})
+    need_msa_pairing = (
+        len(prot_chains) > 1 if pair_homomer_msa else num_unique_chains > 1
+    )
 
     np_chains_list = []
     nonempty_chain_ids = set(all_tokens.chain_id)

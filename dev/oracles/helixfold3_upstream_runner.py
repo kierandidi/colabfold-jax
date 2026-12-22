@@ -93,9 +93,18 @@ def _int_id_to_str_id(num):
 
 # ------------------------------------------------------------------ input translation
 
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
 def _hf3_json(j):
   """AF3 fold-input JSON -> (HF3 input JSON, [(case chain id, HF3 chain id, kind, entry)])."""
-  if j.get('bondedAtomPairs'):
+  if _covalent_bond_pairs(j):
     # HF3's featuriser passes coval_bonds_info=[] (feature_processing_aa.py) and its JSON
     # schema has no bond field: there is no way to give it a user bond.
     _vendor_na('bondedAtomPairs: HF3 inference takes no covalent bond input')

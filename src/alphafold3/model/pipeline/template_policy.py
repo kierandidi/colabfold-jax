@@ -172,6 +172,10 @@ def atomized_template_centers(batch, fold_input):
   for chain in fold_input.chains:
     if not isinstance(chain, fi.ProteinChain) or not chain.templates:
       continue
+    chain_tokens = np.flatnonzero(layout.chain_id[:, 0] == chain.id)
+    if len(chain_tokens) <= 4:
+      # AF3's Templates.compute_features skips chains with <= 4 tokens.
+      continue
     tokens = np.flatnonzero(atomized & (layout.chain_id[:, 0] == chain.id))
     if not len(tokens):
       continue
@@ -184,6 +188,8 @@ def atomized_template_centers(batch, fold_input):
           template.mmcif, fix_mse_residues=False, fix_arginines=False,
           include_bonds=False, include_water=False, include_other=True,
       ).filter_to_entity_type(protein=True)
+      if not struc.num_residues:
+        continue
       arrays = struc.to_res_arrays(include_missing_residues=True, atom_order=atom_order)
       for t in tokens:
         residue = int(layout.res_id[t, 0])
@@ -227,12 +233,16 @@ def unknown_restype_templates(batch, fold_input):
     if not isinstance(chain, fi.ProteinChain) or not chain.templates:
       continue
     grp = asym_of.get(str(chain.id))
-    if grp is None:
-      continue                  # the cleaning dropped this chain
+    if grp is None or int((asym == grp).sum()) <= 4:
+      continue                  # dropped during cleaning, or skipped by AF3 (<= 4 tokens)
     for k, t in enumerate(chain.templates[:aatype.shape[0]]):
+      if t.coordinate_target:
+        continue
       struc = structure.from_mmcif(t.mmcif, fix_mse_residues=False, fix_arginines=False, include_bonds=False,
                                    include_water=False, include_other=True).filter_to_entity_type(protein=True)
-      names = next(iter(struc.chain_res_name_sequence(include_missing_residues=True).values()))
+      names = next(iter(struc.chain_res_name_sequence(include_missing_residues=True).values()), ())
+      if not names:
+        continue
       arrays = struc.to_res_arrays(include_missing_residues=True, atom_order=atom_types.ATOM37_ORDER)
       for q, j in t.query_to_template_map.items():
         if j >= len(names) or names[j] in _STANDARD_AA:
@@ -272,17 +282,20 @@ def template_seqres(cif, modified_letter='X'):
   struc = structure.from_mmcif(cif, fix_mse_residues=False, fix_arginines=False, include_bonds=False,
                                include_water=False, include_other=True)
   prot = struc.filter_to_entity_type(protein=True)
-  names = next(iter(prot.chain_res_name_sequence(include_missing_residues=True).values()))
+  names = next(iter(prot.chain_res_name_sequence(include_missing_residues=True).values()), ())
+  dates = (re.findall(r'(\d{4}-\d{2}-\d{2})', cif.split('_pdbx_audit_revision_history', 1)[1][:4000])
+           if '_pdbx_audit_revision_history' in cif else [])
+  date = min(dates) if dates else ''
+  if not names:
+    return '', date
   one = residue_names.PROTEIN_COMMON_THREE_TO_ONE
   if modified_letter == 'parent':
     parents = next(iter(prot.chain_res_name_sequence(
-        include_missing_residues=True, fix_non_standard_polymer_res=True).values()))
+        include_missing_residues=True, fix_non_standard_polymer_res=True).values()), ())
     seq = ''.join(one.get(n, one.get(pn, 'X')) for n, pn in zip(names, parents))
   else:
     seq = ''.join('M' if n == 'MSE' else one.get(n, 'X') for n in names)
-  dates = (re.findall(r'(\d{4}-\d{2}-\d{2})', cif.split('_pdbx_audit_revision_history', 1)[1][:4000])
-           if '_pdbx_audit_revision_history' in cif else [])
-  return seq, (min(dates) if dates else '')
+  return seq, date
 
 
 def global_align(a, b):
@@ -314,50 +327,113 @@ def rewrite_mmcif(cif, first_altloc=False, modified_unk_n=False):
   then reproduces. first_altloc: each residue keeps its FIRST altloc, where AF3 keeps the highest occupancy (5K9P: LYS
   29 and GLY 76 move 0.09 / 0.17 A). modified_unk_n: a modified amino acid (outside the 20 and MSE, which every vendor
   maps to MET as AF3 does) becomes an UNK residue holding only its N atom; AF3's dense layout for UNK is N throughout.
-  Line-level on the _atom_site loop; every other category only has the residue names swapped."""
-  lines = cif.splitlines()
-  out, cols, i = [], [], 0
-  modified = set()
-  tok = re.compile(r"'[^']*'|\"[^\"]*\"|\S+")
-  while i < len(lines):
-    line = lines[i]
-    if line.startswith('_atom_site.'):
-      while i < len(lines) and lines[i].startswith('_atom_site.'):
-        cols.append(lines[i].split('.', 1)[1].strip())
-        out.append(lines[i])
-        i += 1
-      c = {k: n for n, k in enumerate(cols)}
-      rows = []
-      while i < len(lines) and lines[i].strip() and not lines[i].startswith(('#', '_', 'loop_')):
-        rows.append(tok.findall(lines[i]))
-        i += 1
-      first_alt, seen_n = {}, set()
-      for r in rows:
-        if len(r) != len(cols):
-          out.append(' '.join(r))
+  Parsed structurally via cif_dict so wrapped rows, ATOM-tagged modified residues, colliding tokens, and _chem_comp
+  deduplication are all handled safely."""
+  if not first_altloc and not modified_unk_n:
+    return cif
+  from alphafold3.cpp import cif_dict
+  has_data = any(l.lstrip().startswith('data_') for l in cif.splitlines())
+  d = {k: list(v) for k, v in cif_dict.from_string(cif if has_data else 'data_template\n' + cif).items()}
+
+  # Identify protein polymer entities when _entity_poly is present so nucleic chains
+  # in a multi-entity template are left untouched.
+  protein_entities = None
+  if '_entity_poly.entity_id' in d and '_entity_poly.type' in d:
+    protein_entities = {
+        eid for eid, etype in zip(d['_entity_poly.entity_id'], d['_entity_poly.type'])
+        if 'peptide' in etype.lower()
+    }
+
+  modified_comps = set()
+  modified_asyms = set()
+  atom_cols = [k for k in d if k.startswith('_atom_site.')]
+  if atom_cols:
+    n_rows = len(d[atom_cols[0]])
+    asym = d['_atom_site.label_asym_id']
+    seq_id = d['_atom_site.label_seq_id']
+    ins = d.get('_atom_site.pdbx_PDB_ins_code', seq_id)
+    alt = d.get('_atom_site.label_alt_id')
+    comp = d['_atom_site.label_comp_id']
+    atom_id = d['_atom_site.label_atom_id']
+    entity_id = d.get('_atom_site.label_entity_id')
+    group_pdb = d.get('_atom_site.group_PDB')
+    auth_comp = d.get('_atom_site.auth_comp_id')
+    skip_std = _STANDARD_AA | frozenset(('MSE', 'UNK'))
+    if protein_entities is None:
+      skip_std = skip_std | frozenset(('A', 'G', 'C', 'U', 'DA', 'DG', 'DC', 'DT'))
+
+    first_alt, seen_n, kept_rows = {}, set(), []
+    for r in range(n_rows):
+      key = (asym[r], seq_id[r], ins[r])
+      if first_altloc and alt is not None and alt[r] not in ('.', '?'):
+        if first_alt.setdefault(key, alt[r]) != alt[r]:
           continue
-        key = (r[c['label_asym_id']], r[c['label_seq_id']], r[c.get('pdbx_PDB_ins_code', c['label_seq_id'])])
-        alt = r[c['label_alt_id']]
-        if first_altloc and alt not in ('.', '?'):
-          if first_alt.setdefault(key, alt) != alt:
-            continue
-          r[c['label_alt_id']] = '.'
-        comp = r[c['label_comp_id']]
-        if modified_unk_n and r[c['group_PDB']] == 'HETATM' and comp not in _STANDARD_AA \
-            and comp not in ('MSE', 'UNK') and r[c['label_seq_id']] not in ('.', '?'):
-          modified.add(comp)
-          if r[c['label_atom_id']] != 'N' or key in seen_n:
-            continue
-          seen_n.add(key)
-          for k in ('label_comp_id', 'auth_comp_id'):
-            if k in c:
-              r[c[k]] = 'UNK'
-          r[c['group_PDB']] = 'ATOM'
-        out.append(' '.join(r))
-      continue
-    out.append(line)
-    i += 1
-  text = '\n'.join(out) + '\n'
-  for comp in modified:
-    text = re.sub(r'(?<=\s)%s(?=\s)' % re.escape(comp), 'UNK', text).replace('(%s)' % comp, '(UNK)')
+        alt[r] = '.'
+      in_protein = (protein_entities is None or entity_id is None
+                    or entity_id[r] in protein_entities)
+      if (modified_unk_n and in_protein and seq_id[r] not in ('.', '?')
+          and comp[r] not in skip_std):
+        modified_comps.add(comp[r])
+        modified_asyms.add(asym[r])
+        if atom_id[r] != 'N' or key in seen_n:
+          continue
+        seen_n.add(key)
+        comp[r] = 'UNK'
+        if auth_comp is not None:
+          auth_comp[r] = 'UNK'
+        if group_pdb is not None:
+          group_pdb[r] = 'ATOM'
+      kept_rows.append(r)
+    for k in atom_cols:
+      d[k] = [d[k][r] for r in kept_rows]
+
+  if modified_comps:
+    if '_entity_poly.pdbx_seq_one_letter_code' in d:
+      eids = d.get('_entity_poly.entity_id')
+      seqs = d['_entity_poly.pdbx_seq_one_letter_code']
+      for i, s in enumerate(seqs):
+        if protein_entities is None or eids is None or eids[i] in protein_entities:
+          for mc in modified_comps:
+            s = s.replace(f'({mc})', '(UNK)')
+          seqs[i] = s
+    if '_entity_poly_seq.mon_id' in d:
+      eids = d.get('_entity_poly_seq.entity_id')
+      mids = d['_entity_poly_seq.mon_id']
+      for i, m in enumerate(mids):
+        if m in modified_comps and (protein_entities is None or eids is None or eids[i] in protein_entities):
+          mids[i] = 'UNK'
+    if '_pdbx_poly_seq_scheme.mon_id' in d:
+      asyms = d.get('_pdbx_poly_seq_scheme.asym_id')
+      eids = d.get('_pdbx_poly_seq_scheme.entity_id')
+      cols_to_fix = [k for k in ('_pdbx_poly_seq_scheme.mon_id', '_pdbx_poly_seq_scheme.pdb_mon_id',
+                                 '_pdbx_poly_seq_scheme.auth_mon_id') if k in d]
+      n_s = len(d['_pdbx_poly_seq_scheme.mon_id'])
+      for i in range(n_s):
+        in_mod = ((asyms is not None and asyms[i] in modified_asyms)
+                  or (protein_entities is not None and eids is not None and eids[i] in protein_entities)
+                  or (asyms is None and protein_entities is None))
+        if in_mod and d['_pdbx_poly_seq_scheme.mon_id'][i] in modified_comps:
+          for k in cols_to_fix:
+            if d[k][i] in modified_comps:
+              d[k][i] = 'UNK'
+    if '_chem_comp.id' in d:
+      remaining = set(d.get('_atom_site.label_comp_id', ()))
+      cc_cols = [k for k in d if k.startswith('_chem_comp.')]
+      cc_ids = d['_chem_comp.id']
+      for i, cid in enumerate(cc_ids):
+        if cid in modified_comps and cid not in remaining:
+          cc_ids[i] = 'UNK'
+      seen_cc, cc_keep = set(), []
+      for i, cid in enumerate(cc_ids):
+        if cid not in seen_cc:
+          seen_cc.add(cid)
+          cc_keep.append(i)
+      for k in cc_cols:
+        d[k] = [d[k][i] for i in cc_keep]
+
+  text = cif_dict.CifDict(d).to_string()
+  if not has_data and text.startswith('data_template\n'):
+    text = text[len('data_template\n'):]
+    if text.startswith('#\n'):
+      text = text[2:]
   return text

@@ -128,7 +128,14 @@ def test_free_residue_policy_ignores_coordination(model, kind):
       bonded_atom_types=(kind,), bonds_are_topology=True)
   batch, _, tokens, matrix = _features(inp, model)
   residue_tokens = {t for (c, _, _), t in tokens.items() if c == 'L'}
-  assert (len(residue_tokens) == 1) == (kind == 'metalc')
+  # OpenDDE atomises free amino-acid ligands (no free_residue_one_token); models with
+  # free_residue_one_token (Protenix-2/Mol-1, and HelixFold3 once enabled) keep
+  # unbonded/metal-coordinated free residues on one token.
+  if model in ('opendde', 'opendde_v2'):
+    assert not model_registry.get(model).featurise.get('free_residue_one_token')
+  one_tok = kind == 'metalc' and bool(
+      model_registry.get(model).featurise.get('free_residue_one_token'))
+  assert (len(residue_tokens) == 1) == one_tok
   left, right = tokens['L', 1, 'OE1'], tokens['Z', 1, 'ZN']
   assert bool(matrix[left, right] or matrix[right, left]) == (kind == 'covale')
 
@@ -251,11 +258,15 @@ def test_mse_tokens_and_backbone_follow_authored_numbering(model, topology, ids)
   gly_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[0]}
   mse_tokens = {t for (c, r, _), t in tokens.items() if c == 'A' and r == ids[1]}
   assert len(gly_tokens) == 1
-  assert (len(mse_tokens) > 1) == (topology or model == 'helixfold3')
+  # helixfold3 & openfold3 atomise MSE unconditionally; intellifold2 maps MSE -> MET (1 token);
+  # alphafold3 keeps MSE on 1 token unless authored topology bonds atomise it.
+  expected_atomised = (model in ('helixfold3', 'openfold3')
+                       or (topology and model == 'alphafold3'))
+  assert (len(mse_tokens) > 1) == expected_atomised
   if topology:
     for left, right in pairs:
       a, b = tokens[left], tokens[right]
-      assert bool(matrix[a, b] or matrix[b, a]) == (model != 'openfold3')
+      assert bool(matrix[a, b] or matrix[b, a]) == (model in ('alphafold3', 'helixfold3'))
   assert inp.to_json() == original
 
 

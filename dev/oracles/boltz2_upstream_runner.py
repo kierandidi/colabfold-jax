@@ -44,6 +44,15 @@ def _boltz_csv(paired, unpaired):
                                         zip(keys + [-1] * len(ur), pr + ur)])
 
 
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
 def _yaml_from_af3(j, msa_dir):
   """AF3 fold-input JSON -> boltz YAML text (the schema boltz documents)."""
   import yaml
@@ -75,15 +84,17 @@ def _yaml_from_af3(j, msa_dir):
         d['modifications'] = mods
       for k, t in enumerate(e.get('templates') or ()):
         # boltz reads a template as a CIF path per query chain and aligns it
-        # itself (schema.get_template_records_from_matching); the template
-        # chain is the CIF's first protein chain, as the AF3 case maps it
-        p = os.path.join(msa_dir, 'template_%s_%d.cif' % (ids[0], k))
-        with open(p, 'w') as f:
-          f.write(t['mmcif'])
+        # itself (schema.get_template_records_from_matching); emit one CIF file
+        # per (cid, k) so homomer chains sharing an AF3 single-chain template do
+        # not collide on pdb_id and receive bogus 0 A inter-chain distances.
         import gemmi
-        tchain = next(sc for ent in gemmi.cif.read(p).sole_block().find_values('_entity_poly.pdbx_strand_id')
+        tchain = next(sc for ent in gemmi.cif.read_string(t['mmcif']).sole_block().find_values('_entity_poly.pdbx_strand_id')
                       for sc in [ent.split(',')[0].strip()])
-        templates.append({'cif': p, 'chain_id': list(ids), 'template_id': [tchain] * len(ids)})
+        for cid in ids:
+          p = os.path.join(msa_dir, 'template_%s_%d.cif' % (cid, k))
+          with open(p, 'w') as f:
+            f.write(t['mmcif'])
+          templates.append({'cif': p, 'chain_id': cid, 'template_id': tchain})
     elif kind in ('rna', 'dna'):
       d = {'id': ids, 'sequence': e['sequence']}
       mods = [{'position': m['basePosition'], 'ccd': m['modificationType']}
@@ -103,9 +114,10 @@ def _yaml_from_af3(j, msa_dir):
   y = {'version': 1, 'sequences': seqs}
   if templates:
     y['templates'] = templates
-  if j.get('bondedAtomPairs'):
+  cov_bonds = _covalent_bond_pairs(j)
+  if cov_bonds:
     y['constraints'] = [{'bond': {'atom1': list(a), 'atom2': list(b)}}
-                        for a, b in j['bondedAtomPairs']]
+                        for a, b in cov_bonds]
   if j.get('constraints'):
     # ours [chain, res] / [chain, res, atom] -> boltz's [chain, res] for a polymer, [chain, atom] for a ligand
     ligands = {i for entry in j['sequences'] for kind, e in entry.items() if kind == 'ligand'

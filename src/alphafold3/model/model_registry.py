@@ -660,7 +660,11 @@ _FEATURISE = {
     # Keep ligand leaving atoms in the AF3 output layout so non-donor glycan
     # monomers (e.g. a reducing-end O1) match bioemu2_features' atom keys;
     # _bioemu2 masks out every AF3 atom not emitted by bioemu2_features.
-    'bioemu2': dict(bioemu2_features=True, keep_ligand_leaving_atoms=True),
+    'bioemu2': dict(
+        bioemu2_features=True,
+        keep_ligand_leaving_atoms=True,
+        atomize_mse=True,
+    ),
     # ESMFold2 attends +/-64 atoms by rank, which needs 32 + 2*64 = 160 keys of
     # context around a query block; AF3's default 128 is too narrow, so widen the
     # key subset and let the exact window ride in as a mask.
@@ -684,7 +688,8 @@ _FEATURISE = {
     # unpaired); native emits depth 1. See model_features._dedupe_self_msa for
     # the measurement -- it moves the trunk's MSA injection by 4.3%.
     # AF3_NO_ESM_DEDUPE_MSA=1 keeps AF3's two rows, for the A/B.
-    **{m: dict(atom_keys_subset_size=192, lm_pair=True,
+    **{m: dict(atom_keys_subset_size=192, lm_pair=True, atomize_mse=True,
+               pair_homomer_msa=True,
                # SMILES atoms named as esm's tokenize_ligand_smiles names them --
                # AddHs, CanonicalRankAtoms, SYMBOL + (rank + 1): boltz's rule
                # exactly (stock-ESMFold2 ligand_smiles: s_inputs corr 0.989)
@@ -756,7 +761,7 @@ _FEATURISE = {
     # already use.
     # declared_polymer_bonds: boltz's `bond` constraint between two tokens is a token bond, polymer-polymer included
     # constraints: pocket/contact conditioning from the input's `constraints` (model_features._boltz2_constraints)
-    'boltz2': dict(modified_as_one_token=True, padded_keys=True, declared_polymer_bonds=True, constraints='boltz2',
+    'boltz2': dict(modified_as_one_token=True, mse_to_met=True, padded_keys=True, declared_polymer_bonds=True, constraints='boltz2',
                    templates=TEMPLATE_POLICIES['boltz2'],
                    **({} if os.environ.get('AF3_NO_BOLTZ2_DROP_OXT')
                       else dict(drop_atoms=('OXT', 'OP3', 'O3P'))),
@@ -808,7 +813,8 @@ _FEATURISE = {
     # dev/oracles/featurisation_diff.py existing.
     # dedupe_self_msa: a protenix fork, and its featuriser too emits a depth-1 self MSA; the duplicate query row
     # moved a single-sequence protein+RNA trunk to another basin (u1a pair rel 0.35 -> 0.06 against native)
-    'opendde': dict(opendde=True, padded_keys=True, templates=TEMPLATE_POLICIES['opendde'],
+    'opendde': dict(opendde=True, mse_to_met=True, padded_keys=True, templates=TEMPLATE_POLICIES['opendde'],
+                    protenix_msa_dna_unknown=True,
                     # a protenix fork: same include_discont_poly_poly_bonds=True rule for declared bonds
                     declared_polymer_bonds=not os.environ.get('AF3_NO_DECLARED_BONDS') and 'discontinuous',
                     # and its leaving atoms by the CCD flags: the group at each declared bond atom goes before
@@ -855,9 +861,13 @@ _FEATURISE = {
     # that can be flipped without an edit.
     # native_nonprotein_msa: the same msa_featurizer as opendde's -- ligands UNK, nucleic all-gap rows filled with the query
     **{m: dict(padded_keys=True,
+               mse_to_met=True,
+               protenix_msa_dna_unknown=True,
                empty_template_gap=not os.environ.get('AF3_NO_PX_TEMPLATE_GAP'),
                templates=TEMPLATE_POLICIES[m],
-               dedupe_self_msa=not os.environ.get('AF3_NO_PX_DEDUPE_MSA'),
+               # Protenix v2.0.0 and Mol-1 keep paired+unpaired query rows on monomers/homomers
+               # (same AF3 rule as features.py:510-572); only v1 emits a depth-1 self-MSA.
+               dedupe_self_msa=(m == 'protenix1' and not os.environ.get('AF3_NO_PX_DEDUPE_MSA')),
                native_nonprotein_msa=not os.environ.get('AF3_NO_PX_NONPROTEIN_MSA'),
                dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
                # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
@@ -927,6 +937,7 @@ _FEATURISE = {
     # one; decided 2026-10-19). AF3_NO_IF2_DEDUPE_MSA / AF3_NO_TERMINAL_DROP
     # give the AF3-engine behaviour.
     'intellifold2': dict(qblock_keys=True,
+                         mse_to_met=True,
                          templates=TEMPLATE_POLICIES['intellifold2'],
                          # its boltz-derived a3m parser drops a row repeating an earlier one (gaps removed, upper-cased)
                          boltz_msa_dedupe=True,
@@ -975,6 +986,7 @@ _FEATURISE = {
     'rosettafold3': dict(**({} if os.environ.get('AF3_NO_TERMINAL_DROP')
                             else dict(drop_atoms=('OXT', 'OP3', 'O3P'))),
                          chirals=True, atomized_element_names=True,
+                         atomize_mse=True,
                          template_atomized_centers=True,
                          # atomworks keeps OXT/OP3 of an atomised residue only at the chain end
                          drop_inner_terminal_atoms=True,
@@ -1017,6 +1029,7 @@ _FEATURISE = {
     # atomized_unknown_restype='chai': a modified nucleotide's atomised tokens are chai's DX/RX (our N), not the parent
     # chai_msa: its uint8 profile and single-sequence context for chains without an alignment (model_features._chai_msa)
     'chai1': dict(circular_keys=True, drop_atoms=('OXT', 'OP3'), constraints='chai1',
+                  atomize_mse=True,
                   zero_msa_without_alignment=True, esm=True, full_msa=True,
                   atomized_unknown_restype='chai', chai_msa=True,
                   templates=TEMPLATE_POLICIES['chai1'], template_padding_restype=21,
@@ -1060,8 +1073,8 @@ for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
 for _m in ('boltz2', 'intellifold2'):
   _FEATURISE.setdefault(_m, {})['entity_key'] = 'kind'
 # the protenix family's parser gives a free standard amino acid or nucleotide its polymer type and one token
-# (model_features._free_residues_as_polymers)
-for _m in ('protenix2', 'mol1', 'opendde', 'opendde_v2'):
+# (model_features._free_residues_as_polymers); OpenDDE keeps free amino acids/nucleotides as atomized ligands.
+for _m in ('protenix2', 'mol1'):
   _FEATURISE.setdefault(_m, {})['free_residue_one_token'] = True
 
 
@@ -1081,6 +1094,7 @@ for _m in ('protenix2', 'mol1', 'opendde', 'opendde_v2'):
 # residue 1, so carrying it shifts the ENTIRE flat atom axis of a nucleic chain
 # by one against native's, where OXT only displaces the tail of a protein chain.
 for _m in ('openfold3', 'openbind0'):
+  _FEATURISE.setdefault(_m, {})['atomize_mse'] = True
   if not os.environ.get('AF3_NO_TERMINAL_DROP'):
     _FEATURISE.setdefault(_m, {})['drop_atoms'] = ('OXT', 'OP3', 'O3P')
   # of3's query featuriser drops a non-canonical polymer residue's CCD leaving atoms wherever it sits (PXZ OXT', a
@@ -1611,7 +1625,8 @@ def featurise_kwargs(spec):
           knobs.get('keep_modified_nucleotide_op3', False)),
       # ESMFold2 passes raw unaugmented conformers (no random rotation / N(0,1)
       # translation), including for ions, ligands, and PTMs.
-      augment_ref_pos=not knobs.get('esmfold2_ref_pos', False))
+      augment_ref_pos=not knobs.get('esmfold2_ref_pos', False),
+      pair_homomer_msa=bool(knobs.get('pair_homomer_msa', False)))
 
 
 def get(name):

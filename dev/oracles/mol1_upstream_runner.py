@@ -129,6 +129,7 @@ def featurise(model, case_json, out_dir):
            token_pad=np.ones(f['residue_index'].shape[-1], bool),
            **{'feat.ref_pos': f['ref_pos'].numpy(),
               'feat.ref_space_uid': f['ref_space_uid'].numpy(),
+              'feat.ref_element': f['ref_element'].numpy(),
               **{'feat.' + k: f[k].float().numpy() for k in ('msa', 'has_deletion', 'deletion_value', 'profile',
                                                             'deletion_mean') if k in f}},
            **{'feat.' + k: np.asarray(v) for k, v in f.items()

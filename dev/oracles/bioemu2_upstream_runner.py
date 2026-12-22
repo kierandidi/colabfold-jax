@@ -66,12 +66,21 @@ def _msa(e, key, base):
   return None
 
 
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
 def system_and_msa(j, base='.'):
   from bioemu2.data_interface import System
   from bioemu2.data_interface.structure_hierarchy import (
       Atom, Bond, Branched, DNA, Ligand, ModifiedResidue, Protein, RNA)
   from bioemu2.msa.alignment import MSA
-  bonds = j.get('bondedAtomPairs') or []
+  bonds = _covalent_bond_pairs(j)
   bonded = {a[0] for pair in bonds for a in pair}
   groups, order = {}, []
   for kind, cid, e in _chains(j):

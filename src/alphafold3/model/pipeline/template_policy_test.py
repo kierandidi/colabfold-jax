@@ -149,6 +149,130 @@ class TemplatePolicyTest(absltest.TestCase):
     np.testing.assert_array_equal(batch['template_atom_positions'], expected_pos)
     np.testing.assert_array_equal(batch['template_atom_mask'], expected_mask)
 
+  def test_empty_protein_template_and_short_chain_skip(self):
+    import types
+    import numpy as np
+    from alphafold3.common import folding_input as fi
+
+    ligand_only_cif = (
+        'data_LIG\n'
+        '_entry.id LIG\n'
+        '_pdbx_audit_revision_history.revision_date 2020-01-01\n'
+        'loop_\n'
+        '_entity.id\n'
+        '_entity.type\n'
+        '1 non-polymer\n'
+        'loop_\n'
+        '_struct_asym.id\n'
+        '_struct_asym.entity_id\n'
+        'L 1\n'
+        'loop_\n'
+        '_atom_site.group_PDB\n'
+        '_atom_site.id\n'
+        '_atom_site.type_symbol\n'
+        '_atom_site.label_atom_id\n'
+        '_atom_site.label_alt_id\n'
+        '_atom_site.label_comp_id\n'
+        '_atom_site.label_asym_id\n'
+        '_atom_site.label_entity_id\n'
+        '_atom_site.label_seq_id\n'
+        '_atom_site.pdbx_PDB_ins_code\n'
+        '_atom_site.Cartn_x\n'
+        '_atom_site.Cartn_y\n'
+        '_atom_site.Cartn_z\n'
+        '_atom_site.occupancy\n'
+        '_atom_site.B_iso_or_equiv\n'
+        '_atom_site.auth_seq_id\n'
+        '_atom_site.auth_comp_id\n'
+        '_atom_site.auth_asym_id\n'
+        '_atom_site.auth_atom_id\n'
+        '_atom_site.pdbx_PDB_model_num\n'
+        'HETATM 1 C C1 . EDO L 1 . ? 0.0 0.0 0.0 1.0 20.0 1 EDO L C1 1\n'
+    )
+    seq, date = template_policy.template_seqres(ligand_only_cif)
+    self.assertEqual((seq, date), ('', '2020-01-01'))
+
+    # <= 4-token chain and coordinate_target=True template must not crash or modify batch.
+    short_inp = fi.Input(name='short', rng_seeds=[1], chains=[fi.ProteinChain(
+        id='A', sequence='ACDE', ptms=(), unpaired_msa='', paired_msa='',
+        templates=[fi.Template(mmcif=ligand_only_cif, query_to_template_map={0: 0},
+                               coordinate_target=True)])])
+    names = np.full((4, 24), '', dtype=object)
+    names[:, 0] = 'CA'
+    batch = dict(
+        token_atoms_layout=types.SimpleNamespace(
+            chain_id=np.full((4, 24), 'A', dtype=object),
+            res_id=np.broadcast_to(np.arange(1, 5)[:, None], (4, 24)),
+            atom_name=names),
+        ref_mask=names != '', is_protein=np.ones(4, bool),
+        asym_id=np.ones(4, np.int32), residue_index=np.arange(4, dtype=np.int32),
+        template_aatype=np.full((1, 4), 21, np.int32),
+        template_atom_positions=np.zeros((1, 4, 24, 3), np.float32),
+        template_atom_mask=np.zeros((1, 4, 24), bool))
+    template_policy.unknown_restype_templates(batch, short_inp)
+    template_policy.atomized_template_centers(batch, short_inp)
+    self.assertFalse(batch['template_atom_mask'].any())
+
+  def test_rewrite_mmcif_structured_edge_cases(self):
+    # ATOM-tagged modified residue, wrapped row, colliding chain/monomer ID 'I', duplicate UNK in _chem_comp.
+    cif = (
+        'data_EDGE\n'
+        'loop_\n'
+        '_entity_poly.entity_id\n'
+        '_entity_poly.type\n'
+        '_entity_poly.pdbx_seq_one_letter_code\n'
+        '1 polypeptide(L) A(SEP)(I)\n'
+        'loop_\n'
+        '_entity_poly_seq.entity_id\n'
+        '_entity_poly_seq.num\n'
+        '_entity_poly_seq.mon_id\n'
+        '1 1 ALA\n'
+        '1 2 SEP\n'
+        '1 3 I\n'
+        'loop_\n'
+        '_chem_comp.id\n'
+        '_chem_comp.type\n'
+        'ALA "L-peptide linking"\n'
+        'SEP "L-peptide linking"\n'
+        'I "L-peptide linking"\n'
+        'UNK "L-peptide linking"\n'
+        'loop_\n'
+        '_atom_site.group_PDB\n'
+        '_atom_site.id\n'
+        '_atom_site.type_symbol\n'
+        '_atom_site.label_atom_id\n'
+        '_atom_site.label_alt_id\n'
+        '_atom_site.label_comp_id\n'
+        '_atom_site.label_asym_id\n'
+        '_atom_site.label_entity_id\n'
+        '_atom_site.label_seq_id\n'
+        '_atom_site.Cartn_x\n'
+        '_atom_site.Cartn_y\n'
+        '_atom_site.Cartn_z\n'
+        '_atom_site.occupancy\n'
+        '_atom_site.B_iso_or_equiv\n'
+        '_atom_site.auth_comp_id\n'
+        '_atom_site.auth_asym_id\n'
+        '_atom_site.pdbx_PDB_model_num\n'
+        'ATOM 1 N N . ALA I 1 1 0.0 0.0 0.0 1.0 10.0 ALA I 1\n'
+        'ATOM 2 N N . SEP I 1 2 1.0 0.0 0.0 1.0 10.0 SEP I 1\n'
+        'ATOM 3 C CA . SEP I 1 2 2.0 0.0 0.0 1.0 10.0 SEP I 1\n'
+        'ATOM 4 N N . I I 1 3\n'
+        '  3.0 0.0 0.0 1.0 10.0 I I 1\n'
+        'ATOM 5 C CA . I I 1 3 4.0 0.0 0.0 1.0 10.0 I I 1\n'
+    )
+    out = template_policy.rewrite_mmcif(cif, modified_unk_n=True)
+    from alphafold3.cpp import cif_dict
+    d = cif_dict.from_string(out)
+    # Only ALA:N, SEP(->UNK):N, and wrapped I(->UNK):N survive; chain ID 'I' is preserved!
+    self.assertEqual(list(d['_atom_site.label_comp_id']), ['ALA', 'UNK', 'UNK'])
+    self.assertEqual(list(d['_atom_site.label_asym_id']), ['I', 'I', 'I'])
+    self.assertEqual(list(d['_atom_site.auth_asym_id']), ['I', 'I', 'I'])
+    # _chem_comp.id has no duplicate UNK entries.
+    cc_ids = list(d['_chem_comp.id'])
+    self.assertEqual(cc_ids.count('UNK'), 1)
+    self.assertEqual(list(d['_entity_poly_seq.mon_id']), ['ALA', 'UNK', 'UNK'])
+
 
 if __name__ == '__main__':
   absltest.main()

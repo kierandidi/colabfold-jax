@@ -419,5 +419,70 @@ def test_identical_sequences_keep_distinct_templates(second, length, template_pa
   assert aatype[0, 0] == 21
   np.testing.assert_array_equal(aatype[0, positions], 0)
 
+
+def test_pair_homomer_msa_esmfold2_vs_af3():
+  """ESMFold2 pairs identical-entity homomer chains (pair_homomer_msa=True); AF3 does not."""
+  from alphafold3.model import model_registry
+  from alphafold3.model.pipeline import model_features
+
+  ccd = chemical_components.Ccd()
+  seq = 'GSAKLVEE'
+  paired = '\n'.join(
+      ['>q', seq]
+      + [f'>tr|P{i:04d}|SYN_SP{i:02d}\n{"ACDEFHIKLM"[i]}{seq[1:]}' for i in range(10)]
+  ) + '\n'
+  unpaired = '\n'.join(
+      ['>q', seq]
+      + [f'>u{i}\n{seq[:1]}{"ACDEFGHIKLM"[i]}{seq[2:]}' for i in range(11)]
+  ) + '\n'
+  inp = folding_input.Input(
+      name='homomer_a3_ptm_asym', rng_seeds=(1,),
+      chains=(
+          folding_input.ProteinChain(
+              id='A', sequence=seq, ptms=(('SEP', 2),),
+              unpaired_msa=unpaired, paired_msa=paired, templates=(),
+          ),
+          folding_input.ProteinChain(
+              id='B', sequence=seq, ptms=(),
+              unpaired_msa=unpaired, paired_msa=paired, templates=(),
+          ),
+          folding_input.ProteinChain(
+              id='C', sequence=seq, ptms=(),
+              unpaired_msa=unpaired, paired_msa=paired, templates=(),
+          ),
+      ),
+  )
+
+  def _live_rows(model_name):
+    spec = model_registry.get(model_name)
+    prep = model_features.prepare_input(inp, spec)
+    (batch,) = featurise_input(
+        prep, ccd, buckets=None, **model_registry.featurise_kwargs(spec))
+    batch = model_features.apply(
+        batch, spec, fold_input=prep,
+        has_msa=model_features.input_has_msa(prep), seed=1)
+    return (
+        int(batch['msa_mask'].any(axis=-1).sum()),
+        int(batch['num_paired_alignments']),
+        batch,
+    )
+
+  af3_rows, af3_paired, _ = _live_rows('alphafold3')
+  esm_rows, esm_paired, esm_batch = _live_rows('esmfold2')
+  # AF3 skips pairing on identical-sequence homomers (num_paired=1, plus 1 self + 11 unpaired = 13 rows);
+  # ESMFold2 pairs across all chains including homomer copies B & C (num_paired=11, plus 11 unpaired = 22 rows
+  # after esmfold2's dedupe_self_msa).
+  assert af3_paired == 1, f'expected 1 AF3 paired row, got {af3_paired}'
+  assert esm_paired == 11, f'expected 11 ESMFold2 paired rows, got {esm_paired}'
+  assert af3_rows == 13, f'expected 13 AF3 rows, got {af3_rows}'
+  assert esm_rows == 22, f'expected 22 ESMFold2 rows, got {esm_rows}'
+  # On ESMFold2, chains B and C share species-paired rows (non-gap in both B and C).
+  asym = esm_batch['asym_id']
+  b_tok = int(np.flatnonzero(asym == 2)[0])
+  c_tok = int(np.flatnonzero(asym == 3)[0])
+  both_non_gap = (esm_batch['msa'][1:esm_paired, b_tok] != 21) & (esm_batch['msa'][1:esm_paired, c_tok] != 21)
+  assert int(both_non_gap.sum()) == 10
+
+
 if __name__ == '__main__':
   absltest.main()

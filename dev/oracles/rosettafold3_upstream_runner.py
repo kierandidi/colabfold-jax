@@ -167,10 +167,11 @@ def _rf3_json(j, msa_dir):
     else:
       raise NotImplementedError(kind)
   out = {'name': j['name'], 'components': comps}
-  if j.get('bondedAtomPairs'):
+  cov_bonds = _covalent_bond_pairs(j)
+  if cov_bonds:
     out['bonds'] = [['%s/%s/%d/%s' % (a[0], resname[a[0]][a[1] - 1], a[1], a[2]),
                      '%s/%s/%d/%s' % (b[0], resname[b[0]][b[1] - 1], b[1], b[2])]
-                    for a, b in j['bondedAtomPairs']]
+                    for a, b in cov_bonds]
   return [out]
 
 
@@ -232,10 +233,19 @@ class _Stop(Exception):
 _TEMPLATE_CASE = []
 
 
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
 def _template_cif(j, out_dir):
   """The case's template as rf3 takes one: the query as a CIF on the template's
-  coordinates, with template_selection over that chain. Only a single protein
-  chain with one template maps onto this (otherwise N/A). A residue the template
+  coordinates, with template_selection over those chains. Only a single protein
+  entity (monomer or homomer) with one template maps onto this (otherwise N/A). A residue the template
   carries modified where the query has the standard one (5K9P's SEP20 under
   ubiquitin's S20) is written as the query's residue with the extra atoms gone,
   which is also what our template featurisation reads (the parent restype)."""
@@ -271,12 +281,17 @@ def _template_cif(j, out_dir):
       # the modified residue's extra atoms (SEP's phosphate) are not the query's
       drop[lo:hi] |= np.isin(arr.atom_name[lo:hi], ['P', 'O1P', 'O2P', 'O3P'])
   arr = arr[~drop]
-  arr.chain_id[:] = ids[0]
+  copies = []
+  for cid in ids:
+    c = arr.copy()
+    c.chain_id[:] = cid
+    copies.append(c)
+  arr = bs.concatenate(copies) if len(copies) > 1 else copies[0]
   out = pdbx.CIFFile()
   pdbx.set_structure(out, arr)
   path = os.path.join(out_dir, 'rf3_template_input.cif')
   out.write(path)
-  return path, [ids[0]]
+  return path, list(ids)
 
 
 def _run(out_dir, n_recycles, precision, on_pipeline, patch=None):

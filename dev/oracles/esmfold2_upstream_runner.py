@@ -123,6 +123,15 @@ def _structure_input(j, bonds=None, model='esmfold2'):
   return StructurePredictionInput(sequences=seqs, covalent_bonds=bonds)
 
 
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
 def _features(j, seed=1, model='esmfold2'):
   """esm's own featurisation; a declared bond's atom names become esm's per-residue atom indices."""
   if model in _SYNTHYRA:
@@ -144,10 +153,9 @@ def _features(j, seed=1, model='esmfold2'):
         print('VENDOR_NA: %s' % e, file=sys.stderr)
         sys.exit(3)
       raise
-  feats, chains = prepare(_structure_input(j, model=model))
-  pairs = j.get('bondedAtomPairs') or ()
+  pairs = _covalent_bond_pairs(j)
   if not pairs:
-    return feats, chains
+    return prepare(_structure_input(j, model=model))
   def bonds_from(feats, chains):
     # esm resolves a bond's atom_idx against the residue's FINAL atom list --
     # after the bond's own leaving atoms are gone -- so the indices are read off
@@ -169,6 +177,14 @@ def _features(j, seed=1, model='esmfold2'):
       out.append(CovalentBond(chain_id1=a[0], res_idx1=a[1] - 1, atom_idx1=idx[0],
                               chain_id2=b[0], res_idx2=b[1] - 1, atom_idx2=idx[1]))
     return out
+  # Bootstrap with dummy atom_idx=0 bonds so prepare_input puts every bonded
+  # chain in covalent_chain_ids and strips CCD leaving atoms (e.g. glycan O1)
+  # BEFORE we look up atom indices; otherwise an index past the stripped length
+  # crashes prepare_input.py:1063 on the first pass.
+  seed_bonds = [CovalentBond(chain_id1=a[0], res_idx1=a[1] - 1, atom_idx1=0,
+                             chain_id2=b[0], res_idx2=b[1] - 1, atom_idx2=0)
+                for a, b in pairs]
+  feats, chains = prepare(_structure_input(j, seed_bonds, model=model))
   bonds = bonds_from(feats, chains)
   for _ in range(4):
     feats, chains = prepare(_structure_input(j, bonds, model=model))

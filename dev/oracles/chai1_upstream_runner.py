@@ -51,17 +51,47 @@ class _Stop(Exception):
   pass
 
 
+_CHAI_SUGARS = frozenset((
+    'NAG', 'NDG', 'BMA', 'MAN', 'FUC', 'FUL', 'GAL', 'GLA', 'GLC', 'BGC',
+    'SIA', 'SLB', 'XYS', 'XYP', 'NGA', 'A2G', 'RAM', 'ARA', 'RIB', 'FCA',
+    'FCB', 'GUP', 'IDR', 'IDS', 'GCU', 'BDP', 'MUB', 'NGZ', 'A2M', 'SGN',
+))
+
+
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
+def _is_chai_glycan(codes, cid, bonds):
+  """True only when `codes` are saccharides accepted by Chai-1's >glycan parser."""
+  if not codes or not all(c in _CHAI_SUGARS for c in codes):
+    return False
+  try:
+    _glycan_string(codes, cid, bonds)
+  except Exception:
+    return False
+  return True
+
+
 def _case_inputs(j, d):
   """AF3 fold-input JSON -> (fasta path, msa dir or None, restraints path or None)."""
   from chai_lab.data.parsing.msas.aligned_pqt import expected_basename
   import pandas as pd
   lines, restraints, msa_dir = [], [], None
+  cov_bonds = _covalent_bond_pairs(j)
   glycan_chains = set()
-  for pair in j.get('bondedAtomPairs') or ():
+  for pair in cov_bonds:
     for a in pair:
       for entry in j['sequences']:
         (kind, e), = entry.items()
-        if kind == 'ligand' and a[0] in (e['id'] if isinstance(e['id'], list) else [e['id']]):
+        if (kind == 'ligand' and 'ccdCodes' in e
+            and a[0] in (e['id'] if isinstance(e['id'], list) else [e['id']])
+            and _is_chai_glycan(e['ccdCodes'], a[0], cov_bonds)):
           glycan_chains.add(a[0])
   for entry in j['sequences']:
     (kind, e), = entry.items()
@@ -82,7 +112,7 @@ def _case_inputs(j, d):
             _write_pqt(e['sequence'], e.get('unpairedMsa') or '', path, pd, e.get('pairedMsa') or '')
       elif kind == 'ligand':
         if cid in glycan_chains:
-          lines += ['>glycan|name=%s' % cid, _glycan_string(e['ccdCodes'], cid, j.get('bondedAtomPairs'))]
+          lines += ['>glycan|name=%s' % cid, _glycan_string(e['ccdCodes'], cid, cov_bonds)]
         elif 'smiles' in e:
           lines += ['>ligand|name=%s' % cid, e['smiles']]
         else:
@@ -96,7 +126,7 @@ def _case_inputs(j, d):
                 file=sys.stderr)
           sys.exit(3)
           lines += ['>ligand|name=%s' % cid, _CCD_SMILES[code]]
-  for k, (a, b) in enumerate(j.get('bondedAtomPairs') or ()):
+  for k, (a, b) in enumerate(cov_bonds):
     if a[0] == b[0] and a[0] in glycan_chains:
       continue  # a glycosidic bond: in the glycan string
     def ref(x):

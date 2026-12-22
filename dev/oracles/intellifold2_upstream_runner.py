@@ -55,6 +55,51 @@ def _template_dir(out_dir):
   return os.path.join(out_dir, 'templates_in')
 
 
+def _covalent_bond_pairs(j):
+  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
+  pairs = j.get('bondedAtomPairs') or ()
+  types = j.get('bondedAtomTypes')
+  if types is None:
+    return list(pairs)
+  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
+
+
+def _ensure_chem_comp(cif):
+  """Inject a minimal _chem_comp loop when a synthetic template mmCIF omits it.
+  Protenix/Mol-1/OpenDDE/IntelliFold TemplateParser._get_protein_chains requires
+  'peptide' in _chem_comp.type for every protein chain."""
+  if '_chem_comp.id' in cif:
+    return cif
+  lines = cif.splitlines()
+  mons = []
+  i = 0
+  while i < len(lines):
+    if lines[i].strip() == 'loop_':
+      cols = []
+      j = i + 1
+      while j < len(lines) and lines[j].strip().startswith('_'):
+        cols.append(lines[j].strip())
+        j += 1
+      if '_entity_poly_seq.mon_id' in cols:
+        idx = cols.index('_entity_poly_seq.mon_id')
+        while j < len(lines):
+          s = lines[j].strip()
+          if not s or s.startswith('#') or s.startswith('_') or s == 'loop_':
+            break
+          parts = s.split()
+          if len(parts) > idx:
+            mons.append(parts[idx].strip("'\""))
+          j += 1
+      i = j
+    else:
+      i += 1
+  if not mons:
+    return cif
+  block = ['loop_', '_chem_comp.id', '_chem_comp.type']
+  block += ["%s 'L-peptide linking'" % m for m in sorted(set(mons))]
+  return cif.rstrip() + '\n#\n' + '\n'.join(block) + '\n#\n'
+
+
 def _template_a3m(e, cid, out_dir):
   """The case's AF3 templates as IntelliFold's template search output (the yaml `template:` path, an hmmsearch
   a3m `>pdbid_chain/start-end mol:protein length:N`, the hit aligned to the query), each mmCIF pre-placed in an
@@ -71,7 +116,7 @@ def _template_a3m(e, cid, out_dir):
   q = e['sequence']
   lines = []
   for t in e['templates']:
-    cif = t['mmcif']
+    cif = _ensure_chem_comp(t['mmcif'])
     pdb_id = re.search(r'_entry\.id\s+(\S+)', cif).group(1).lower()
     with open(os.path.join(tdir, 'mmcif', '%s.cif' % pdb_id), 'w') as f:
       f.write(cif)
@@ -168,9 +213,10 @@ def _yaml_from_af3(j, msa_dir):
       raise NotImplementedError(kind)
     seqs.append({kind: d})
   y = {'version': 1, 'sequences': seqs}
-  if j.get('bondedAtomPairs'):
+  cov_bonds = _covalent_bond_pairs(j)
+  if cov_bonds:
     y['constraints'] = [{'bond': {'atom1': list(a), 'atom2': list(b)}}
-                        for a, b in j['bondedAtomPairs']]
+                        for a, b in cov_bonds]
   return yaml.safe_dump(y, sort_keys=False)
 
 

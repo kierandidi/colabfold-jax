@@ -206,16 +206,31 @@ def build_structural_layout(all_tokens, all_token_atoms_layout):
       twin[members[0]] = members[1]
       twin[members[1]] = members[0]
 
-  # chain-adjacent parents: prev/next residue in the SAME chain, else -1.
+  # chain-adjacent parents: prev/next residue in the SAME polymer chain with
+  # consecutive residue IDs (never link across gapped residue_numbering breaks
+  # or non-polymer chains), else -1.
   chain_of = np.array(chain_of, dtype=object)
   res_chain = np.array([all_tokens.chain_id[r] for r in range(n_res)], dtype=object)
+  res_id = np.array([int(all_tokens.res_id[r]) for r in range(n_res)], dtype=np.int64)
+  res_is_poly = np.array([
+      (_mol_type(all_tokens.chain_type[r]) in _ROLE
+       if all_tokens.chain_type is not None else True)
+      and bool(all_tokens.atom_name[r])
+      for r in range(n_res)
+  ], dtype=bool)
   prev_parent = np.full(n_struct, -1, dtype=np.int64)
   next_parent = np.full(n_struct, -1, dtype=np.int64)
   for i in range(n_struct):
     r = parent[i]
-    if r - 1 >= 0 and res_chain[r - 1] == res_chain[r]:
+    if not res_is_poly[r]:
+      continue
+    if (r - 1 >= 0 and res_is_poly[r - 1]
+        and res_chain[r - 1] == res_chain[r]
+        and res_id[r] - res_id[r - 1] == 1):
       prev_parent[i] = r - 1
-    if r + 1 < n_res and res_chain[r + 1] == res_chain[r]:
+    if (r + 1 < n_res and res_is_poly[r + 1]
+        and res_chain[r + 1] == res_chain[r]
+        and res_id[r + 1] - res_id[r] == 1):
       next_parent[i] = r + 1
 
   # Gather to reconstruct the residue-level atom layout from structural coords:
@@ -497,10 +512,23 @@ def attach_structural_batch(batch_dict, refeaturise, *,
   out = dict(batch_dict)
   for k, v in structural.as_data_dict().items():
     out['struct/' + k] = v
+  # Reuse the residue batch's seeded, centred, and translated reference conformer
+  # positions instead of build_structural_batch's hardcoded RandomState(0).
+  if 'ref_pos' in batch_dict and 'struct/ref_pos' in out:
+    g = book['residue_atom_gather']
+    src_pos = np.asarray(batch_dict['ref_pos'])[:g.shape[0], :g.shape[1]]
+    dst_pos = np.zeros_like(np.asarray(out['struct/ref_pos']))
+    valid = g >= 0
+    dst_pos.reshape(-1, 3)[g[valid]] = src_pos[valid]
+    out['struct/ref_pos'] = dst_pos
   if 'model_residue_index' in batch_dict:
     out['struct/model_residue_index'] = np.where(
         out['struct/seq_mask'],
         batch_dict['model_residue_index'][book['parent_residue_idx']], 0)
+  if 'cyclic_period' in batch_dict:
+    out['struct/cyclic_period'] = np.where(
+        out['struct/seq_mask'],
+        batch_dict['cyclic_period'][book['parent_residue_idx']], 0)
   for k in ('parent_residue_idx', 'subtoken_role_id', 'twin_token_idx',
             'prev_parent_residue_idx', 'next_parent_residue_idx'):
     out['structbook/' + k] = book[k]
