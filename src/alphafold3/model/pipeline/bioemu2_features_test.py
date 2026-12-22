@@ -94,6 +94,63 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     self.assertIn(edge(('A', 3, 'C'), ('A', 6, 'N')), bonds)
     self.assertNotIn(edge(('A', 6, 'C'), ('A', 9, 'N')), bonds)
 
+  def test_heteromer_unpaired_msa_preserved_without_paired_msa(self):
+    # Matches stock bioemu2 get_msa() for heteromers with 0 paired hits (e.g. 2w3o_msa):
+    # chain A has deep unpaired MSA, chain B is a short peptide with 0 unpaired hits, pairedMsa="".
+    msa_a = '>q\nACDEF\n>h1\nACDEG\n>h2\nACDEH\n>h3\nACDEI\n>h4\nACDEK\n'
+    fi = _input([
+        {'protein': {'id': 'A', 'sequence': 'ACDEF', 'unpairedMsa': msa_a,
+                     'pairedMsa': '', 'templates': []}},
+        {'protein': {'id': 'B', 'sequence': 'GHP', 'unpairedMsa': '',
+                     'pairedMsa': '', 'templates': []}},
+    ])
+    features, _ = bf.featurise(fi, self.ccd)
+    self.assertEqual(features['msa'].shape, (5, 8, bf.NUM_TOKENS))
+    np.testing.assert_array_equal(features['msa_paired'][0], np.ones(8, np.int64))
+    np.testing.assert_array_equal(features['msa_paired'][1:], np.zeros((4, 8), np.int64))
+    # Chain B (tokens 5..7) is GAP in unpaired rows 1..4; chain A retains all 4 hits.
+    self.assertTrue(np.all(features['msa'][1:, 5:, bf.GAP] == 1))
+    self.assertTrue(np.all(features['msa'][1:, :5, bf.GAP] == 0))
+
+  def test_branched_leaving_atom_uses_authored_residue_numbering(self):
+    fi = _input([{'ligand': {'id': 'B', 'ccdCodes': ['NAG', 'NAG']}}])
+    fi = dataclasses.replace(
+        fi,
+        residue_numbering={'B': (10, 20)},
+        bonded_atom_pairs=((('B', 10, 'C1'), ('B', 20, 'O4')),),
+    )
+    _, keys = bf.featurise(fi, self.ccd)
+    res10_atoms = {name for c, r, name in keys if c == 'B' and r == 10}
+    res20_atoms = {name for c, r, name in keys if c == 'B' and r == 20}
+    self.assertNotIn('O1', res10_atoms)
+    self.assertIn('O1', res20_atoms)
+
+  def test_bioemu2_af3_output_layout_keeps_non_donor_glycan_o1(self):
+    from alphafold3.model import feat_batch, model_registry
+    from alphafold3.model.pipeline import pipeline as af3_pipeline
+
+    opts = model_registry.featurise_kwargs(model_registry.get('bioemu2'))
+    self.assertFalse(opts['drop_ligand_leaving_atoms'])
+    fi = _input([
+        {'protein': {'id': 'A', 'sequence': 'GSGS', 'unpairedMsa': '>q\nGSGS\n',
+                     'pairedMsa': '', 'templates': []}},
+        {'ligand': {'id': 'H', 'ccdCodes': ['GLC']}},
+    ])
+    _, keys = bf.featurise(fi, self.ccd)
+    self.assertIn(('H', 1, 'O1'), keys)
+    cfg = af3_pipeline.WholePdbPipeline.Config(
+        drop_ligand_leaving_atoms=opts['drop_ligand_leaving_atoms'],
+    )
+    out = af3_pipeline.WholePdbPipeline(config=cfg).process_item(
+        fold_input=fi,
+        ccd=self.ccd,
+        random_state=np.random.RandomState(0),
+        random_seed=0,
+    )
+    s = feat_batch.Batch.from_data_dict(out).convert_model_output.empty_output_struc
+    af3_keys = set(zip(s.chain_id.tolist(), s.res_id.astype(int).tolist(), s.atom_name.tolist()))
+    self.assertEqual(set(keys) - af3_keys, set())
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -663,7 +663,10 @@ _WIDENERS = {
 _FEATURISE = {
     # BioEmu2 reads its own feature dict (pipeline/bioemu2_features.py), built
     # from the fold input; the AF3 batch only carries it and the output layout.
-    'bioemu2': dict(bioemu2_features=True),
+    # Keep ligand leaving atoms in the AF3 output layout so non-donor glycan
+    # monomers (e.g. a reducing-end O1) match bioemu2_features' atom keys;
+    # _bioemu2 masks out every AF3 atom not emitted by bioemu2_features.
+    'bioemu2': dict(bioemu2_features=True, keep_ligand_leaving_atoms=True),
     # ESMFold2 attends +/-64 atoms by rank, which needs 32 + 2*64 = 160 keys of
     # context around a query block; AF3's default 128 is too narrow, so widen the
     # key subset and let the exact window ride in as a mask.

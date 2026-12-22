@@ -367,11 +367,16 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
         # chains share: a residue that donates in any copy loses its leaving
         # atoms in every copy
         entity_ids = {x.id for x in chains}
+        pos_by_chain = {
+            x.id: {r: i for i, r in enumerate(
+                (fold_input.residue_numbering or {}).get(x.id, range(1, len(payload) + 1)))}
+            for x in chains
+        }
         atoms_by_res = {}
         for pair in bonds:
           for c, r, a in pair:
-            if c in entity_ids:
-              atoms_by_res.setdefault(r - 1, []).append(a)
+            if c in entity_ids and r in pos_by_chain[c]:
+              atoms_by_res.setdefault(pos_by_chain[c][r], []).append(a)
         residues = [_Residue(ccd_template(ccd, code, remove_leaving=is_leaving_atom_donor(
             ccd, code, atoms_by_res.get(i, [])) if i in atoms_by_res else False), UNK_PROT, True,
                              None, code)
@@ -673,12 +678,12 @@ def _msa_features(chain_order, chain_info, f, centre, T):
     return rows
 
   heteromeric = len(set(seqs.values())) > 1
-  paired_given = heteromeric and all(chain_info[i][0].paired_msa for i in protein)
   n_chains = len(chain_info)
   msas, pairing, is_paired = {}, [], []
-  if paired_given:
-    paired_rows = {i: [r for r in _a3m_rows(chain_info[i][0].paired_msa)[:MAX_PAIRED_SEQS + 1][1:]
-                       if r.replace('-', '')][:MAX_PAIRED_SEQS] for i in protein}
+  if heteromeric:
+    paired_rows = {i: ([r for r in _a3m_rows(chain_info[i][0].paired_msa)[:MAX_PAIRED_SEQS + 1][1:]
+                        if r.replace('-', '')][:MAX_PAIRED_SEQS]
+                       if chain_info[i][0].paired_msa else []) for i in protein}
     unpaired = {i: unpaired_rows(i)[:MAX_SEQS] for i in protein}
     depth = min(min(len(r) for r in paired_rows.values()), MAX_SEQS - 1)
     for i in protein:
