@@ -125,6 +125,32 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     self.assertNotIn('O1', res10_atoms)
     self.assertIn('O1', res20_atoms)
 
+  def test_bioemu2_af3_output_layout_keeps_non_donor_glycan_o1(self):
+    from alphafold3.model import feat_batch, model_registry
+    from alphafold3.model.pipeline import pipeline as af3_pipeline
+
+    opts = model_registry.featurise_kwargs(model_registry.get('bioemu2'))
+    self.assertFalse(opts['drop_ligand_leaving_atoms'])
+    fi = _input([
+        {'protein': {'id': 'A', 'sequence': 'GSGS', 'unpairedMsa': '>q\nGSGS\n',
+                     'pairedMsa': '', 'templates': []}},
+        {'ligand': {'id': 'H', 'ccdCodes': ['GLC']}},
+    ])
+    _, keys = bf.featurise(fi, self.ccd)
+    self.assertIn(('H', 1, 'O1'), keys)
+    cfg = af3_pipeline.WholePdbPipeline.Config(
+        drop_ligand_leaving_atoms=opts['drop_ligand_leaving_atoms'],
+    )
+    out = af3_pipeline.WholePdbPipeline(config=cfg).process_item(
+        fold_input=fi,
+        ccd=self.ccd,
+        random_state=np.random.RandomState(0),
+        random_seed=0,
+    )
+    s = feat_batch.Batch.from_data_dict(out).convert_model_output.empty_output_struc
+    af3_keys = set(zip(s.chain_id.tolist(), s.res_id.astype(int).tolist(), s.atom_name.tolist()))
+    self.assertEqual(set(keys) - af3_keys, set())
+
 
 if __name__ == '__main__':
   absltest.main()
