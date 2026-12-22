@@ -1376,7 +1376,8 @@ def _rf3_msa(batch, fold_input):
   stacked side by side, padded with gaps. pairedMsa row r pairs with row r of every other chain, keyed 900000+r -
   ColabFold's MMseqs2 pairing, row r one organism in every chain - and an unpaired row pairs nothing: a header's
   `TaxID=N` is not read (every model takes ColabFold's pairs as given, 2026-12-05). A chain without an MSA has its query (restype)
-  and then padding. Profile and insertion mean count non-padded rows only; the mean is of raw insertion counts."""
+  and then padding. Profile and insertion mean count non-padded rows only; the mean is scaled as
+  (2 / pi) * arctan(mean / 3) (atomworks featurize_msa_like_af3)."""
   from alphafold3.common import folding_input as fi
   from alphafold3.constants import residue_names
   from alphafold3.data import parsers
@@ -1390,7 +1391,7 @@ def _rf3_msa(batch, fold_input):
   real = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
   query = np.asarray(batch['msa'])[0].copy()
   aatype = np.asarray(batch['aatype']).reshape(-1)
-  # entities with an MSA, in chain order: (sequence, paired, unpaired) -> (classes, insertions, TaxIDs), query first
+  # entities with an MSA, in chain order: (rna, ccd_seq, paired, unpaired) -> (classes, insertions, TaxIDs), query first
   entity_msa, chain_entity = {}, {}
   for i, c in enumerate(fold_input.chains):
     rna = isinstance(c, fi.RnaChain)
@@ -1400,7 +1401,9 @@ def _rf3_msa(batch, fold_input):
     u_seq, u_desc = parsers.parse_fasta(c.unpaired_msa or '')
     if len(p_seq) < 2 and len(u_seq) < 2:
       continue
-    key = (c.sequence, getattr(c, 'paired_msa', None), c.unpaired_msa)
+    # Key on chain kind and per-residue CCD sequence (matching AtomWorks chain_entity, which
+    # distinguishes asymmetric PTMs and prevents Protein/RNA alphabet collisions).
+    key = (rna, tuple(c.to_ccd_sequence()), getattr(c, 'paired_msa', None), c.unpaired_msa)
     if key not in entity_msa:
       # a paired row with no aligned residue is ColabFold's placeholder for an organism this chain lacks: atomworks
       # has no such row (a missing species, msa.py:1164), so it is neither counted nor paired
@@ -1472,7 +1475,10 @@ def _rf3_msa(batch, fold_input):
   pad = _set_msa(batch, msa, dele, real, gap)
   batch['msa_paired'] = pad(is_paired, 0)
   batch['profile'] = (counts / n_live[:, None]).astype(np.asarray(batch['profile']).dtype)
-  batch['deletion_mean'] = ((dele * live).sum(0) / n_live).astype(np.asarray(batch['deletion_mean']).dtype)
+  mean_del = (dele * live).sum(0) / n_live
+  batch['deletion_mean'] = ((2.0 / np.pi) * np.arctan(mean_del / 3.0)).astype(
+      np.asarray(batch['deletion_mean']).dtype
+  )
   return batch
 
 
@@ -1519,9 +1525,6 @@ def _ccd_restype(batch, fold_input, *, dna_unknown=False):
   return batch
 
 
-# atomworks.constants.DEFAULT_VALENCE, keys as written there: the element it is
-# matched against is the CCD type_symbol, so 'CL'/'BR' never hit 'Cl'/'Br'.
-_ATOMWORKS_VALENCE = {'H': 1, 'C': 4, 'N': 3, 'O': 2, 'F': 1, 'Cl': 1, 'Br': 1, 'B': 3}
 _BOND_ORDER = {'SING': 1, 'DOUB': 2, 'TRIP': 3, 'QUAD': 4}
 
 
@@ -1559,55 +1562,131 @@ def _unresolved_leaving_atoms(batch, fold_input):
 
 
 def _declared_bond_charge(batch, fold_input):
-  """RF3's formal charge on an atom a declared bond forms on: bond degree minus default valence.
+  """RF3's formal charge updates on declared covalent bonds (atomworks 3.1.2 link_chemistry.py).
 
-  atomworks (io/tools/inference.py) adds each bondedAtomPairs bond, drops each bonded atom's CCD leaving group,
-  then -- hydrogens still present -- resets the charge of every atom in such a bond to the sum of its bond orders
-  minus DEFAULT_VALENCE (correct_formal_charges_for_specified_atoms). The amide nitrogen of an N-glycosylated Asn
-  keeps both hydrogens and gains the C1 bond: four bonds on a trivalent N, charge +1 where the CCD says 0. Measured
-  against stock RF3 (vendor_native_parity covalent): ND2 the one atom of 147 whose features differed.
+  Each unit of new covalent bond order removes a CCD leaving group (in CCD atom order), else
+  displaces an explicit hydrogen on the bonded atom, and only neutralises an existing -1 formal
+  charge when neither pays for it. If a leaving group had higher bond order than the new bond
+  (e.g., a double-bonded O leaving for one single bond, as in cacodylate CAC:AS), the order
+  deficit is restored on a single-bonded terminal O/S/N neighbour (neutralising -1 -> 0 first).
   """
-  from alphafold3.constants import chemical_components
-  pairs = getattr(fold_input, 'bonded_atom_pairs', None) or ()
+  from alphafold3.constants import decoded_ccd
+  pairs = tuple(getattr(fold_input, 'bonded_atom_pairs', None) or ())
   layout = batch.get('token_atoms_layout')
   if not pairs or layout is None or 'ref_charge' not in batch:
     return batch
+  types = getattr(fold_input, 'bonded_atom_types', None)
+  orders = getattr(fold_input, 'bonded_atom_orders', None)
+  # Deduplicate undirected covalent inter-residue bonds (skipping metalc and same-residue links)
+  # and sum declared bond order per endpoint atom.
+  seen = set()
+  order_sum = {}
+  for idx, pair in enumerate(pairs):
+    if types is not None and types[idx] == 'metalc':
+      continue
+    a, b = pair
+    ka = (str(a[0]), int(a[1]), str(a[2]))
+    kb = (str(b[0]), int(b[1]), str(b[2]))
+    if (ka[0], ka[1]) == (kb[0], kb[1]):
+      continue
+    edge = (ka, kb) if ka <= kb else (kb, ka)
+    if edge in seen:
+      continue
+    seen.add(edge)
+    raw_order = orders[idx] if orders is not None else None
+    val = _BOND_ORDER.get(str(raw_order).upper(), 1) if raw_order else 1
+    order_sum[ka] = order_sum.get(ka, 0) + val
+    order_sum[kb] = order_sum.get(kb, 0) + val
+  if not order_sum:
+    return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
-  ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
-  n_declared = {}
-  for pair in pairs:
-    for atom in pair:
-      key = (str(atom[0]), int(atom[1]), str(atom[2]))
-      n_declared[key] = n_declared.get(key, 0) + 1
+  ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   amask = np.asarray(batch['ref_mask']).astype(bool)
   charge = np.array(batch['ref_charge'], copy=True)
-  for (chain, res, atom), n_bonds in n_declared.items():
-    where = np.argwhere(amask & (layout.chain_id == chain) & (layout.res_id == res) & (layout.atom_name == atom))
-    if not len(where):
+
+  def _locate(chain_id, res_id, atom_name):
+    where = np.argwhere(
+        amask & (layout.chain_id == chain_id) & (layout.res_id == res_id)
+        & (layout.atom_name == atom_name)
+    )
+    return (int(where[0, 0]), int(where[0, 1])) if len(where) else None
+
+  for (chain, res, atom), n_order in order_sum.items():
+    loc = _locate(chain, res, atom)
+    if loc is None:
       continue
-    t, s = where[0]
+    t, s = loc
     entry = ccd.get(str(layout.res_name[t, s])) or {}
     names = list(entry.get('_chem_comp_atom.atom_id', ()))
     if atom not in names:
       continue
-    element = entry['_chem_comp_atom.type_symbol'][names.index(atom)]
-    if element not in _ATOMWORKS_VALENCE:
-      continue
-    leaving = {n for n, f in zip(names, entry['_chem_comp_atom.pdbx_leaving_atom_flag']) if f == 'Y'}
-    nbrs = {}
-    for x, y, order in zip(entry.get('_chem_comp_bond.atom_id_1', ()), entry.get('_chem_comp_bond.atom_id_2', ()),
+    atom_idx = names.index(atom)
+    elements = [str(e).upper() for e in entry.get('_chem_comp_atom.type_symbol', ())]
+    if len(elements) < len(names):
+      elements.extend([''] * (len(names) - len(elements)))
+    leaving_flags = entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ())
+    leaving = {i for i, f in enumerate(leaving_flags) if str(f).upper() == 'Y'}
+    name_to_idx = {n: i for i, n in enumerate(names)}
+    nbrs = [[] for _ in names]
+    for x, y, order in zip(entry.get('_chem_comp_bond.atom_id_1', ()),
+                           entry.get('_chem_comp_bond.atom_id_2', ()),
                            entry.get('_chem_comp_bond.value_order', ())):
-      nbrs.setdefault(x, []).append((y, order))
-      nbrs.setdefault(y, []).append((x, order))
-    # the leaving group: what disconnects with this atom's leaving neighbours (get_chem_comp_leaving_atom_names)
-    gone, todo = set(), [n for n, _ in nbrs.get(atom, ()) if n in leaving]
-    while todo:
-      n = todo.pop()
-      if n not in gone:
-        gone.add(n)
-        todo.extend(m for m, _ in nbrs.get(n, ()) if m in leaving and m != atom)
-    degree = sum(_BOND_ORDER.get(o.upper(), 1) for n, o in nbrs.get(atom, ()) if n not in gone) + n_bonds
-    charge[t, s] = degree - _ATOMWORKS_VALENCE[element]
+      ix, iy = name_to_idx.get(x), name_to_idx.get(y)
+      if ix is None or iy is None:
+        continue
+      ord_upper = str(order).upper()
+      nbrs[ix].append((iy, ord_upper))
+      nbrs[iy].append((ix, ord_upper))
+    # Leaving groups connected to this atom, ordered by minimum CCD atom index;
+    # each unit of declared bond order consumes at most one leaving group.
+    groups = []
+    for first, _ in nbrs[atom_idx]:
+      if first not in leaving or any(first in g for g in groups):
+        continue
+      group, todo = set(), [first]
+      while todo:
+        m = todo.pop()
+        if m in group:
+          continue
+        group.add(m)
+        for nxt, _ in nbrs[m]:
+          if nxt in leaving and nxt != atom_idx:
+            todo.append(nxt)
+      groups.append(group)
+    groups.sort(key=min)
+    gone = set()
+    for g in groups[:n_order]:
+      gone.update(g)
+    need = n_order - sum(_BOND_ORDER.get(o, 1) for m, o in nbrs[atom_idx] if m in gone)
+    if need > 0:
+      hydrogens = sum(1 for m, _ in nbrs[atom_idx] if elements[m] in ('H', 'D') and m not in gone)
+      need -= min(need, hydrogens)
+    if need > 0 and charge[t, s] == -1:
+      charge[t, s] = 0
+    # Restore bond-order deficit when a multi-bonded leaving atom was removed for fewer new bonds
+    # (atomworks link_chemistry.py _restore_leaving_bond_orders_or_raise).
+    raised = set()
+    for _ in range(max(0, -need)):
+      pick = None
+      for m, order in nbrs[atom_idx]:
+        if m in gone or m in raised or order != 'SING' or elements[m] not in ('O', 'S', 'N'):
+          continue
+        only_here = all(k == atom_idx or elements[k] in ('H', 'D') for k, _ in nbrs[m])
+        if not only_here:
+          continue
+        has_h = any(elements[k] in ('H', 'D') for k, _ in nbrs[m])
+        nb_loc = _locate(chain, res, names[m])
+        if nb_loc is None:
+          continue
+        if not has_h and charge[nb_loc] != -1:
+          continue
+        if pick is None or (pick[1] and not has_h):      # prefer deprotonated (-1) neighbour first
+          pick = (m, has_h, nb_loc)
+      if pick is None:
+        break
+      raised.add(pick[0])
+      if not pick[1]:
+        charge[pick[2]] = 0
   batch['ref_charge'] = charge.astype(np.asarray(batch['ref_charge']).dtype)
   return batch
 
@@ -2147,13 +2226,15 @@ def _ligand_bonded_residues(fold_input, rule=True):
 
 
 def _entity_keys(fold_input, rule):
-  """chain_id -> entity key for a polymer chain, by the lab's rule; {} keeps AF3's (residue names: the kind and the
-  modifications count).
+  """chain_id -> entity key for a chain, by the lab's rule; {} keeps AF3's (post-tokenisation residue names).
 
-    'kind'     boltz-2 and intellifold-2 group chains by (entity type, sequence) (boltz 2.2.1 data/parse/schema.py:1037):
-               a protein and its phosphorylated form are one entity, DNA and RNA spelt alike are two.
-    'letters'  openfold3/openbind0 key an entity on the sequence string alone (openfold3 0.5.0
-               core/data/primitives/structure/query.py:547).
+    'kind'      boltz-2 and intellifold-2 group chains by (entity type, sequence) (boltz 2.2.1 data/parse/schema.py:1037):
+                a protein and its phosphorylated form are one entity, DNA and RNA spelt alike are two.
+    'letters'   openfold3/openbind0 key an entity on the sequence string alone (openfold3 0.5.0
+                core/data/primitives/structure/query.py:547).
+    'residues'  rosettafold3/atomworks annotate entities from per-residue CCD names before covalent-ligand
+                atomisation or leaving-atom removal: asymmetric PTMs still split entities, while an
+                asymmetric covalent ligand bond does not split identical homomer or ligand copies.
   """
   if not rule:
     return {}
@@ -2161,8 +2242,16 @@ def _entity_keys(fold_input, rule):
   out = {}
   for c in fold_input.chains:
     if isinstance(c, (fi.ProteinChain, fi.RnaChain, fi.DnaChain)):
-      letters = getattr(c, '_sequence', None) or c.sequence
-      out[str(c.id)] = (f'{type(c).__name__}:' if rule == 'kind' else 'polymer:') + letters
+      if rule == 'residues':
+        out[str(c.id)] = (type(c).__name__,) + tuple(c.to_ccd_sequence())
+      else:
+        letters = getattr(c, '_sequence', None) or c.sequence
+        out[str(c.id)] = (f'{type(c).__name__}:' if rule == 'kind' else 'polymer:') + letters
+    elif rule == 'residues' and isinstance(c, fi.Ligand):
+      if c.ccd_ids is not None:
+        out[str(c.id)] = ('Ligand', 'ccd') + tuple(c.ccd_ids)
+      elif c.smiles is not None:
+        out[str(c.id)] = ('Ligand', 'smiles', str(c.smiles))
   return out
 
 
@@ -2804,10 +2893,11 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _boltz_msa(batch, fold_input, knobs['boltz_msa'] if isinstance(knobs['boltz_msa'], str) else 'boltz2')
   if knobs.get('rf3_msa') and fold_input is not None and 'msa' in batch:
     _rf3_msa(batch, fold_input)
-  boltz_built = bool(knobs.get('boltz_msa') and fold_input is not None and 'msa' in batch)
-  if knobs.get('dedupe_self_msa') == 'query' and not boltz_built:
-    # (_boltz_msa writes boltz's rows itself, the query once -- or twice when a keyed query pairs into a row of its
-    # own, which this would drop)
+  msa_built = bool((knobs.get('boltz_msa') or knobs.get('rf3_msa')) and fold_input is not None and 'msa' in batch)
+  if knobs.get('dedupe_self_msa') == 'query' and not msa_built:
+    # (_boltz_msa and _rf3_msa write their own query-once rows and msa_paired/profile/deletion_mean;
+    # running _dedupe_query_row afterward would drop real 100%-id homologs with insertions, desync
+    # msa_paired, and rebuild profile/deletion_mean over padded gap rows)
     dm = np.array(batch['deletion_mean']) if knobs.get('hf3_features') and 'deletion_mean' in batch else None
     _dedupe_query_row(batch)
     if dm is not None:
@@ -3508,8 +3598,15 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
 
 
 def _ligand_bonded_units(batch, fold_input):
-  """atomworks moves a residue it atomises for a ligand bond into the ligand's pn_unit: its tokens take the ligand's
-  asym_id, keep their entity, and are the entity's next copy (sym_id).
+  """AtomWorks pn_unit merging and covalent-modification reassignment for RF3.
+
+  1. Covalently linked non-polymer (ligand) chains merge via union-find into one pn_unit
+     (sharing the first chain's asym_id and a composite entity_id).
+  2. Each atomised polymer residue bonded to a ligand moves into that ligand's final pn_unit
+     (taking its asym_id while keeping its polymer entity_id; a dual-ligand bridge takes the
+     last ligand unit in chain order deterministically).
+  3. Within each entity, sym_id is renumbered 1..K by lexicographically sorted final pn_unit_iid
+     (matching AtomWorks get_within_entity_idx).
 
   Keep all retained adjacency here, matching RF3's supplied-AtomArray path:
   InferenceInput.from_atom_array -> AnnotateCovalentModifications -> AtomWorks'
@@ -3517,30 +3614,131 @@ def _ligand_bonded_units(batch, fold_input):
   annotated-CIF documentation for the distinct native file-parser policy.
   """
   from alphafold3.model import features as af3_features
-  atomized = af3_features.ATOMIZED_RESIDUES
+  pairs = getattr(fold_input, 'bonded_atom_pairs', None) or ()
   layout = batch.get('token_atoms_layout')
-  if not atomized or layout is None:
+  if not pairs or layout is None:
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   chain = layout.chain_id[:, 0].astype(str)
   res = layout.res_id[:, 0].astype(int)
-  asym, entity, sym = (np.array(batch[k]) for k in ('asym_id', 'entity_id', 'sym_id'))
-  asym_of = {c: int(asym[np.flatnonzero(chain == c)[0]]) for c in set(chain) if c}
-  new_sym = {}
-  ligands = {str(c.id) for c in fold_input.chains if isinstance(c, input_lib.Ligand)}
-  for a, b in getattr(fold_input, 'bonded_atom_pairs', None) or ():
-    poly, lig = (a, b) if (str(a[0]), int(a[1])) in atomized else (b, a)
-    # Backbone neighbors do not move an atomized residue into a ligand unit.
-    if (str(poly[0]), int(poly[1])) not in atomized or str(lig[0]) not in ligands or str(lig[0]) not in asym_of:
-      continue
-    toks = np.flatnonzero((chain == str(poly[0])) & (res == int(poly[1])))
-    if not len(toks):
-      continue
-    e, unit = int(entity[toks[0]]), asym_of[str(lig[0])]
-    if (e, unit) not in new_sym:
-      new_sym[(e, unit)] = int(sym[entity == e].max()) + 1
-    asym[toks], sym[toks] = unit, new_sym[(e, unit)]
-  batch['asym_id'], batch['sym_id'] = asym, sym
+  real = np.asarray(batch['seq_mask']).astype(bool)
+  asym = np.array(batch['asym_id'], copy=True)
+  entity = np.array(batch['entity_id'], copy=True)
+  sym = np.array(batch['sym_id'], copy=True)
+
+  live_idx = np.flatnonzero(real)
+  toks_of = {}
+  for cid in set(chain[live_idx]):
+    if cid:
+      toks_of[cid] = np.flatnonzero(real & (chain == cid))
+  lig_chains = [c for c in fold_input.chains if isinstance(c, input_lib.Ligand)]
+  lig_ids = [str(c.id) for c in lig_chains]
+  lig_set = set(lig_ids)
+  present_ligs = [cid for cid in lig_ids if cid in toks_of]
+
+  # Step 1: Union-find merge covalently linked ligand-ligand chains into one pn_unit.
+  merged = False
+  if len(present_ligs) > 1:
+    lig_idx = {cid: k for k, cid in enumerate(present_ligs)}
+    root = list(range(len(present_ligs)))
+
+    def _find(k):
+      while root[k] != k:
+        root[k] = root[root[k]]
+        k = root[k]
+      return k
+
+    lig_edges = set()
+    for a, b in pairs:
+      ia, ib = lig_idx.get(str(a[0])), lig_idx.get(str(b[0]))
+      if ia is None or ib is None or ia == ib:
+        continue
+      lig_edges.add((ia, ib) if ia < ib else (ib, ia))
+      ra, rb = _find(ia), _find(ib)
+      if ra != rb:
+        root[max(ra, rb)] = min(ra, rb)
+        merged = True
+
+    if merged:
+      old_ent = [int(entity[toks_of[cid][0]]) for cid in present_ligs]
+      old_asym = [int(asym[toks_of[cid][0]]) for cid in present_ligs]
+      members = {}
+      for k in range(len(present_ligs)):
+        members.setdefault(_find(k), []).append(k)
+      comp_key = {}
+      for r, mems in members.items():
+        deg = {k: 0 for k in mems}
+        edges = []
+        for u, v in lig_edges:
+          if _find(u) == r:
+            deg[u] += 1
+            deg[v] += 1
+            eu, ev = old_ent[u], old_ent[v]
+            edges.append((eu, ev) if eu <= ev else (ev, eu))
+        comp_key[r] = (
+            'lig',
+            tuple(sorted((old_ent[k], deg[k]) for k in mems)),
+            tuple(sorted(edges)),
+        )
+      # Update asym_id of merged ligand chains to their component root's asym_id.
+      lig_root_of = {present_ligs[k]: _find(k) for k in range(len(present_ligs))}
+      for cid, r in lig_root_of.items():
+        asym[toks_of[cid]] = old_asym[r]
+      # Reassign contiguous entity_id in first-appearance token order across polymers and ligand units.
+      key_to_ent = {}
+      for t in live_idx:
+        cid = chain[t]
+        ekey = comp_key[lig_root_of[cid]] if cid in lig_root_of else ('poly', int(entity[t]))
+        if ekey not in key_to_ent:
+          key_to_ent[ekey] = len(key_to_ent) + 1
+        entity[t] = key_to_ent[ekey]
+
+  # Step 2: Move atomised polymer residues bonded to a ligand into the ligand's final pn_unit.
+  atomized = af3_features.ATOMIZED_RESIDUES
+  destinations = {}
+  if atomized:
+    asym_of = {cid: int(asym[toks[0]]) for cid, toks in toks_of.items()}
+    for a, b in pairs:
+      ca, ra = str(a[0]), int(a[1])
+      cb, rb = str(b[0]), int(b[1])
+      if (ca, ra) in atomized and cb in lig_set and cb in asym_of:
+        poly_key, lig_asym = (ca, ra), asym_of[cb]
+      elif (cb, rb) in atomized and ca in lig_set and ca in asym_of:
+        poly_key, lig_asym = (cb, rb), asym_of[ca]
+      else:
+        continue
+      # Dual-ligand bridges deterministically take the last ligand unit in chain order.
+      destinations[poly_key] = max(destinations.get(poly_key, -1), lig_asym)
+    for (p_chain, p_res), dest_asym in destinations.items():
+      toks = np.flatnonzero(real & (chain == p_chain) & (res == p_res))
+      if toks.size:
+        asym[toks] = dest_asym
+
+  if not merged and not destinations:
+    return batch
+
+  # Step 3: Renumber sym_id per entity by sorted final pn_unit_iid (AtomWorks get_within_entity_idx).
+  lig_members = {}
+  for cid in present_ligs:
+    lig_members.setdefault(int(asym[toks_of[cid][0]]), set()).add(f'{cid}_1')
+  unit_name = {}
+  for t in live_idx:
+    u = int(asym[t])
+    if u not in unit_name:
+      unit_name[u] = ','.join(sorted(lig_members[u])) if u in lig_members else f'{chain[t]}_1'
+  units_by_ent = {}
+  for t in live_idx:
+    e, u = int(entity[t]), int(asym[t])
+    units_by_ent.setdefault(e, set()).add((unit_name[u], u))
+  sym_of = {
+      (e, u): idx
+      for e, units in units_by_ent.items()
+      for idx, (_, u) in enumerate(sorted(units), start=1)
+  }
+  for t in live_idx:
+    sym[t] = sym_of[(int(entity[t]), int(asym[t]))]
+
+  batch['asym_id'], batch['entity_id'], batch['sym_id'] = asym, entity, sym
   return batch
 
 

@@ -901,8 +901,9 @@ class RoseTTAFold3TemplateEmbedding(Boltz2TemplateEmbedding):
     PRESENT templates, so with zero templates it returns exactly 0 -- dropping a real term
     from the RF3 trunk and leaving the pair representation (and the distogram) wrong.
 
-    RF3 conditions on ONE distogram_condition, so of several templates the first present one is used
-    (identical to the single-template case, zeros when none).
+    RF3 conditions on ONE distogram_condition, so multiple templates are merged
+    per (i, j) pair by taking the first slot covering that pair (identical to
+    the single-template case when one template covers the chain, zeros when none).
     """
     c = self.config
     gc = self.global_config
@@ -911,15 +912,16 @@ class RoseTTAFold3TemplateEmbedding(Boltz2TemplateEmbedding):
     aatype = templates.aatype
     atom_positions = templates.atom_positions.astype(jnp.float32)
     atom_mask = templates.atom_mask
-    T = aatype.shape[0]
 
     feats = hk.vmap(
         lambda aa, pos, am: self._features(aa, pos, am, multichain_mask_2d),
         in_axes=0, out_axes=0, split_rng=False)(aatype, atom_positions, atom_mask)
-    present = (atom_mask.reshape(T, -1).sum(-1) > 0).astype(feats.dtype)   # (T,)
-    # the first present template (the top hit): a mean over several blurs the one-hot distogram rf3 is trained on
-    first = present * (jnp.cumsum(present) == 1).astype(feats.dtype)
-    a_tij = jnp.einsum('t,tijc->ijc', first, feats).astype(dtype)
+    # Per-pair merge: take the first slot covering each (i, j) pair (has_condition
+    # channel 64 > 0) so partial/multi-domain templates fill disjoint pairs without
+    # blurring the one-hot distogram RF3 is trained on.
+    covered = (feats[..., 64] > 0).astype(feats.dtype)                    # (T, N, N)
+    first = covered * (jnp.cumsum(covered, axis=0) == 1).astype(feats.dtype)
+    a_tij = jnp.einsum('tij,tijc->ijc', first, feats).astype(dtype)
 
     v = hm.Linear(c.num_channels, use_bias=False, name='z_proj')(
         hm.LayerNorm(name='z_norm', use_fast_variance=False)(z))

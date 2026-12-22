@@ -988,7 +988,9 @@ _FEATURISE = {
                          declared_polymer_bonds=not os.environ.get('AF3_NO_DECLARED_BONDS') and 'ligand',
                          # atomworks atomises a residue covalently bound to a ligand (covalent_modifications.py)
                          atomize_ligand_bonded=not os.environ.get('AF3_NO_RF3_ATOMIZE_BONDED'),
-                         # atomworks recharges a declared bond's atoms from their bond degree (Asn ND2 +1)
+                         # atomworks annotates entities on per-residue CCD names before ligand-bonded atomisation
+                         entity_key='residues',
+                         # atomworks link_chemistry.py charge updates on declared covalent bonds
                          declared_bond_charge=not os.environ.get('AF3_NO_RF3_BOND_CHARGE'),
                          # atomworks atomises an unknown amino acid (X -> UNK) like any non-standard residue
                          atomize_unknown=not os.environ.get('AF3_NO_RF3_ATOMIZE_UNK'),

@@ -253,11 +253,14 @@ def _ligand_centres(fold_input):
       out[f'LIG_{c.id}'] = lambda smiles=c.smiles: _smiles_centres(smiles)
   user_ccd = getattr(fold_input, 'user_ccd', None)
   if user_ccd:
-    from alphafold3.constants import chemical_components
-    ccd = chemical_components.Ccd(user_ccd=user_ccd)
-    for c in fold_input.chains:
-      for code in (getattr(c, 'ccd_ids', None) or ()):
-        out.setdefault(code, lambda code=code: _cif_centres(ccd.get(code)))
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.cpp import cif_dict
+    ccd = decoded_ccd.get_ccd(user_ccd=user_ccd)
+    for code in cif_dict.parse_multi_data_cif(user_ccd):
+      out.setdefault(
+          code,
+          functools.lru_cache(maxsize=1)(lambda code=code: _cif_centres(ccd.get(code))),
+      )
   return out
 
 

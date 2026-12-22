@@ -98,6 +98,59 @@ class TemplateModulesTest(absltest.TestCase):
     )
     self.assertTrue(np.isfinite(result).all())
 
+  def test_rf3_merges_partial_templates_per_pair(self):
+    n_res, n_tmpl, ch = 12, 4, 8
+    cfg = template_modules.TemplateEmbedding.Config(num_channels=ch)
+    cfg.template_stack.num_layer = 0
+    gc = model_config.GlobalConfig()
+
+    def fwd(z, tmpl, pad2d, multi2d):
+      return template_modules.RoseTTAFold3TemplateEmbedding(cfg, gc)(
+          z, tmpl, pad2d, multi2d, jax.random.PRNGKey(0), use_dropout=False
+      )
+
+    fn = hk.transform(fwd)
+    z = jnp.ones((n_res, n_res, ch), dtype=jnp.float32) * 0.1
+    pad2d = jnp.ones((n_res, n_res), dtype=jnp.float32)
+    multi2d = jnp.ones((n_res, n_res), dtype=jnp.float32)
+
+    # Disjoint partial templates: slot 0 covers residues 0..5, slot 1 covers 6..11.
+    pos_split = np.zeros((n_tmpl, n_res, NUM_DENSE, 3), dtype=np.float32)
+    mask_split = np.zeros((n_tmpl, n_res, NUM_DENSE), dtype=np.float32)
+    for i in range(6):
+      pos_split[0, i, 1] = [i * 3.8, 0.0, 0.0]
+      mask_split[0, i, 1] = 1.0
+    for i in range(6, 12):
+      pos_split[1, i, 1] = [i * 3.8, 1.0, 0.0]
+      mask_split[1, i, 1] = 1.0
+
+    pos_s0, mask_s0 = pos_split.copy(), mask_split.copy()
+    pos_s0[1], mask_s0[1] = 0.0, 0.0
+
+    # Overlapping slot 1 with distinct coordinates on 0..5: slot 0 must win on 0..5.
+    pos_ov, mask_ov = pos_split.copy(), mask_split.copy()
+    for i in range(6):
+      pos_ov[1, i, 1] = [i * 1.5, 5.0, 0.0]
+      mask_ov[1, i, 1] = 1.0
+
+    def _tmpl(p, m):
+      return features.Templates(
+          aatype=jnp.zeros((n_tmpl, n_res), dtype=jnp.int32),
+          atom_positions=jnp.asarray(p),
+          atom_mask=jnp.asarray(m),
+      )
+
+    tmpl_split, tmpl_s0, tmpl_ov = _tmpl(pos_split, mask_split), _tmpl(pos_s0, mask_s0), _tmpl(pos_ov, mask_ov)
+    params = fn.init(jax.random.PRNGKey(0), z, tmpl_split, pad2d, multi2d)
+    out_split = np.asarray(fn.apply(params, None, z, tmpl_split, pad2d, multi2d))
+    out_s0 = np.asarray(fn.apply(params, None, z, tmpl_s0, pad2d, multi2d))
+    out_ov = np.asarray(fn.apply(params, None, z, tmpl_ov, pad2d, multi2d))
+
+    np.testing.assert_allclose(out_split[:6, :6], out_s0[:6, :6], atol=1e-6)
+    np.testing.assert_allclose(out_ov[:6, :6], out_s0[:6, :6], atol=1e-6)
+    self.assertGreater(float(np.max(np.abs(out_split[6:, 6:] - out_s0[6:, 6:]))), 1e-2)
+    np.testing.assert_allclose(out_ov[6:, 6:], out_split[6:, 6:], atol=1e-6)
+
 
 if __name__ == '__main__':
   absltest.main()
