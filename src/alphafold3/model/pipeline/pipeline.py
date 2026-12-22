@@ -638,6 +638,28 @@ class WholePdbPipeline:
         # boltz parses a ligand whole: its side of a declared bond keeps the CCD leaving atoms
         ligand = set(struct.chain_id[np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))].tolist())
         ccd_leaving = {k: v for k, v in ccd_leaving.items() if k[0] not in ligand}
+      elif self._config.ccd_leaving_atoms == 'all_bonded' and leaving_bonds:
+        # esmfold2 (esm/models/esmfold2/prepare_input.py:694-696,754-768,523) drops every heavy CCD leaving atom of
+        # every component on any ligand chain participating in a covalent bond (e.g. both O1 and O2 of CAC when bonded)
+        ccd_leaving = {k: set(v) for k, v in ccd_leaving.items()}
+        ligand_chains = set(
+            struct.chain_id[np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))].tolist()
+        )
+        bonded_ligand_chains = {
+            str(end[0]) for a, b in leaving_bonds for end in (a, b) if str(end[0]) in ligand_chains
+        }
+        for key, code in res_name_of.items():
+          if key[0] not in bonded_ligand_chains:
+            continue
+          entry = ccd.get(code) if code else None
+          if not entry:
+            continue
+          names = entry.get('_chem_comp_atom.atom_id', ())
+          flags = entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ())
+          elements = entry.get('_chem_comp_atom.type_symbol', ())
+          leaving = {n for n, f, e in zip(names, flags, elements) if f == 'Y' and e.upper() not in ('H', 'D')}
+          if leaving:
+            ccd_leaving.setdefault(key, set()).update(leaving)
     if not self._config.flatten_non_standard_residues:
       # boltz2 keeps a modified residue as ONE token, and genuine Boltz-2 parses it with drop_leaving_atoms=True: every
       # CCD leaving atom goes, a chain end's OXT or 5' OP3 included - so a 5' 2-methylguanosine is 24 atoms, where AF3's

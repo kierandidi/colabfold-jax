@@ -717,8 +717,9 @@ _FEATURISE = {
                # prepare_input.py compute_token_bonds, input.covalent_bonds
                declared_polymer_bonds='esm',
                # esm prepare_input atomises a modified residue or nucleotide from its CCD minus the CCD leaving atoms
-               # unless it ends the chain (FGA: OE2 off, OXT kept), and drops nothing from an unbonded glycan (O1 kept)
-               ccd_leaving_atoms=not os.environ.get('AF3_NO_ESM_LEAVING'),
+               # unless it ends the chain (FGA: OE2 off, OXT kept), drops nothing from an unbonded ligand (O1 kept),
+               # and drops every heavy CCD leaving atom of any ligand chain appearing in a covalent bond ('all_bonded')
+               ccd_leaving_atoms=not os.environ.get('AF3_NO_ESM_LEAVING') and 'all_bonded',
                drop_inner_terminal_atoms=not os.environ.get('AF3_NO_ESM_LEAVING') and 'leaving',
                # DIAGNOSTIC: AF3_ESM_PTM_ONE_TOKEN=1 keeps a modified residue
                # as ONE token holding all its atoms (boltz2's convention)
@@ -938,6 +939,7 @@ _FEATURISE = {
     # give the AF3-engine behaviour.
     'intellifold2': dict(qblock_keys=True,
                          mse_to_met=True,
+                         declared_polymer_bonds=True,
                          templates=TEMPLATE_POLICIES['intellifold2'],
                          # its boltz-derived a3m parser drops a row repeating an earlier one (gaps removed, upper-cased)
                          boltz_msa_dedupe=True,
@@ -1072,9 +1074,9 @@ for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
 # boltz-2 and intellifold-2 group chains by (entity type, sequence): modifications do not split an entity
 for _m in ('boltz2', 'intellifold2'):
   _FEATURISE.setdefault(_m, {})['entity_key'] = 'kind'
-# the protenix family's parser gives a free standard amino acid or nucleotide its polymer type and one token
-# (model_features._free_residues_as_polymers); OpenDDE keeps free amino acids/nucleotides as atomized ligands.
-for _m in ('protenix2', 'mol1'):
+# the protenix family's parser (protenix1/2, mol1, opendde v1/v2) gives a free standard amino acid or nucleotide
+# its polymer type and one token (model_features._free_residues_as_polymers).
+for _m in ('protenix1', 'protenix2', 'mol1', 'opendde'):
   _FEATURISE.setdefault(_m, {})['free_residue_one_token'] = True
 
 

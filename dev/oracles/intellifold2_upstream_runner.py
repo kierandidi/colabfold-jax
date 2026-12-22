@@ -65,11 +65,12 @@ def _covalent_bond_pairs(j):
 
 
 def _ensure_chem_comp(cif):
-  """Inject a minimal _chem_comp loop when a synthetic template mmCIF omits it.
-  Protenix/Mol-1/OpenDDE/IntelliFold TemplateParser._get_protein_chains requires
-  'peptide' in _chem_comp.type for every protein chain."""
+  """Inject or case-normalize a _chem_comp loop for synthetic template mmCIFs.
+  Protenix/Mol-1/OpenDDE/IntelliFold TemplateParser._get_protein_chains checks
+  lowercase 'peptide' in _chem_comp.type for every protein chain."""
   if '_chem_comp.id' in cif:
-    return cif
+    import re
+    return re.sub(r'PEPTIDE', 'peptide', cif)
   lines = cif.splitlines()
   mons = []
   i = 0
@@ -159,6 +160,17 @@ def _yaml_from_af3(j, msa_dir):
   included -- is a CCD ligand (`ccd:`); the YAML has no separate ion type."""
   import yaml
   seqs = []
+  msa_paths = {}
+
+  def _write_msa(ext, content, cid):
+    key = (ext, content)
+    if key not in msa_paths:
+      p = os.path.join(msa_dir, '%s.%s' % (cid, ext))
+      with open(p, 'w') as f:
+        f.write(content)
+      msa_paths[key] = p
+    return msa_paths[key]
+
   for entry in j['sequences']:
     (kind, e), = entry.items()
     ids = e['id'] if isinstance(e['id'], list) else [e['id']]
@@ -168,25 +180,16 @@ def _yaml_from_af3(j, msa_dir):
         d['cyclic'] = True
       msa = e.get('unpairedMsa')
       if len((e.get('pairedMsa') or '').splitlines()) > 2:
-        p = os.path.join(msa_dir, '%s.csv' % ids[0])
-        with open(p, 'w') as f:
-          f.write(_boltz_csv(e['pairedMsa'], msa or ''))
-        d['msa'] = p
+        d['msa'] = _write_msa('csv', _boltz_csv(e['pairedMsa'], msa or ''), ids[0])
       elif ((not msa) or msa.strip() == '>q\n%s' % e['sequence']) and not e.get('templates'):
         d['msa'] = 'empty'
       elif (not msa) or msa.strip() == '>q\n%s' % e['sequence']:
         # a template is only reachable beside a parsed MSA (data_tools.process_inputs copies chain i's template
         # to processed/templates as templates[msa_idx]; with `msa: empty` its templatesPath points at nothing),
         # so a templated chain without alignments gets its query as a one-row a3m
-        p = os.path.join(msa_dir, '%s.a3m' % ids[0])
-        with open(p, 'w') as f:
-          f.write('>query\n%s\n' % e['sequence'])
-        d['msa'] = p
+        d['msa'] = _write_msa('a3m', '>query\n%s\n' % e['sequence'], ids[0])
       else:
-        p = os.path.join(msa_dir, '%s.a3m' % ids[0])
-        with open(p, 'w') as f:
-          f.write(msa)
-        d['msa'] = p
+        d['msa'] = _write_msa('a3m', msa, ids[0])
       mods = [{'position': m['ptmPosition'], 'ccd': m['ptmType']}
               for m in e.get('modifications', [])]
       if mods:

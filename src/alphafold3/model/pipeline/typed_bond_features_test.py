@@ -119,7 +119,7 @@ def test_bond_dependent_atomization_uses_the_vendor_projection(model, kind, reve
     assert batch['asym_id'][tokens['A', 2, 'CA']] != batch['asym_id'][tokens['L', 1, 'C2']]
 
 
-@pytest.mark.parametrize('model', ['protenix2', 'mol1', 'opendde', 'opendde_v2'])
+@pytest.mark.parametrize('model', ['protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2'])
 @pytest.mark.parametrize('kind', ['covale', 'metalc'])
 def test_free_residue_policy_ignores_coordination(model, kind):
   inp = fi.Input(name='free_residue_projection', rng_seeds=(7,), chains=(
@@ -128,13 +128,10 @@ def test_free_residue_policy_ignores_coordination(model, kind):
       bonded_atom_types=(kind,), bonds_are_topology=True)
   batch, _, tokens, matrix = _features(inp, model)
   residue_tokens = {t for (c, _, _), t in tokens.items() if c == 'L'}
-  # OpenDDE atomises free amino-acid ligands (no free_residue_one_token); models with
-  # free_residue_one_token (Protenix-2/Mol-1, and HelixFold3 once enabled) keep
-  # unbonded/metal-coordinated free residues on one token.
-  if model in ('opendde', 'opendde_v2'):
-    assert not model_registry.get(model).featurise.get('free_residue_one_token')
-  one_tok = kind == 'metalc' and bool(
-      model_registry.get(model).featurise.get('free_residue_one_token'))
+  # All Protenix-family models (protenix1, protenix2, mol1, opendde, opendde_v2) keep
+  # unbonded/metal-coordinated free standard residues on one token (free_residue_one_token).
+  assert model_registry.get(model).featurise.get('free_residue_one_token')
+  one_tok = kind == 'metalc'
   assert (len(residue_tokens) == 1) == one_tok
   left, right = tokens['L', 1, 'OE1'], tokens['Z', 1, 'ZN']
   assert bool(matrix[left, right] or matrix[right, left]) == (kind == 'covale')

@@ -190,8 +190,13 @@ def _is_float(arr):
           or arr.dtype.name in ('bfloat16', 'float8_e4m3fn', 'float8_e5m2'))
 
 
-def _quantisable(arr, min_elements):
-  return _is_float(arr) and arr.ndim >= 2 and arr.size >= min_elements
+def _layer_axes(scope, name):
+  """Leading stacked-layer axes: Haiku `__layer_stack` scopes plus BioEmu2 `/layers/` stacks."""
+  return scope.count('__layer_stack') + int('/layers/' in name)
+
+
+def _quantisable(arr, min_elements, *, layer_axes=0):
+  return _is_float(arr) and arr.ndim - layer_axes >= 2 and arr.size >= min_elements
 
 
 SCHEMES = ('fp32', 'fp16', 'bf16', 'int8', 'int8-bf16')
@@ -220,8 +225,9 @@ def quantise_records(records, scheme, *, min_elements=MIN_ELEMENTS):
       continue
     if arr.dtype != np.float32:
       arr = arr.astype(np.float32)         # bfloat16 in, from an older converter
-    if use_int8 and _quantisable(arr, min_elements):
-      q, scale = quantise_int8(arr, layer_axes=scope.count('__layer_stack'))
+    layer_axes = _layer_axes(scope, name)
+    if use_int8 and _quantisable(arr, min_elements, layer_axes=layer_axes):
+      q, scale = quantise_int8(arr, layer_axes=layer_axes)
       out.append((scope, name, q))
       out.append((scope, name + SCALE_SUFFIX, scale))
     elif half == 'fp16' and arr.size and np.abs(arr[np.isfinite(arr)]).max(initial=0) > _FP16_MAX:

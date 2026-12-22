@@ -167,11 +167,10 @@ def _rf3_json(j, msa_dir):
     else:
       raise NotImplementedError(kind)
   out = {'name': j['name'], 'components': comps}
-  cov_bonds = _covalent_bond_pairs(j)
-  if cov_bonds:
+  if j.get('bondedAtomPairs'):
     out['bonds'] = [['%s/%s/%d/%s' % (a[0], resname[a[0]][a[1] - 1], a[1], a[2]),
                      '%s/%s/%d/%s' % (b[0], resname[b[0]][b[1] - 1], b[1], b[2])]
-                    for a, b in cov_bonds]
+                    for a, b in j['bondedAtomPairs']]
   return [out]
 
 
@@ -231,15 +230,6 @@ class _Stop(Exception):
 
 
 _TEMPLATE_CASE = []
-
-
-def _covalent_bond_pairs(j):
-  """Filter out metalc coordination entries, matching folding_input.covalent_bond_pairs."""
-  pairs = j.get('bondedAtomPairs') or ()
-  types = j.get('bondedAtomTypes')
-  if types is None:
-    return list(pairs)
-  return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
 
 
 def _template_cif(j, out_dir):

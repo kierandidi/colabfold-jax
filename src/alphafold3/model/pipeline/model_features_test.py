@@ -724,7 +724,7 @@ class CrossModelParityRound2Test(absltest.TestCase):
     prot_mod = np.flatnonzero((asym == 1) & (np.asarray(batch['residue_index']) == 1))
     np.testing.assert_allclose(prof[prot_mod, 12], 1.0 / 3.0, atol=1e-5)
 
-  def test_of3_entity_keys_separate_dna_and_rna_and_ligand_numbering(self):
+  def test_of3_entity_keys_and_ligand_numbering(self):
     from alphafold3.common import folding_input as fi
     from alphafold3.constants import chemical_components
     inp = fi.Input(
@@ -736,8 +736,12 @@ class CrossModelParityRound2Test(absltest.TestCase):
         ],
         residue_numbering={'L': (10, 20)},
     )
-    keys = model_features._entity_keys(inp, 'letters')
-    self.assertNotEqual(keys['B'], keys['C'])
+    # OpenFold3 ('letters') keys entities on sequence string alone (query.py:547);
+    # Boltz2/IntelliFold2 ('kind') separate DNA and RNA spelt alike.
+    self.assertEqual(model_features._entity_keys(inp, 'letters')['B'],
+                     model_features._entity_keys(inp, 'letters')['C'])
+    self.assertNotEqual(model_features._entity_keys(inp, 'kind')['B'],
+                        model_features._entity_keys(inp, 'kind')['C'])
     ccd = chemical_components.Ccd()
     self.assertEqual(model_features._ligand_atom_element(inp, ccd, ('L', 10, 'ZN')), 'ZN')
     self.assertEqual(model_features._ligand_atom_element(inp, ccd, ('L', 20, 'C1')), 'C')
@@ -755,12 +759,12 @@ class CrossModelParityRound2Test(absltest.TestCase):
     model_features.cyclic_period(batch, chains=True)
     np.testing.assert_array_equal(batch['cyclic_period'], [3, 3, 3, 0, 0, 0])
 
-  def test_pair_raw_hits_by_species_handles_equal_depth_mixed_species(self):
+  def test_pair_raw_hits_by_species_matches_depth_gate(self):
     from alphafold3.common import folding_input as fi
-    msa_a = '>q\nACDEF\n>tr|A1|SYN_HUMAN\nACDEY\n>tr|A2|SYN_CAEEL\nGCDEF\n'
+    msa_a = '>q\nACDEF\n>tr|A1|SYN_HUMAN\nACDEY\n>tr|A2|SYN_CAEEL\nGCDEF\n>tr|A3|SYN_MOUSE\nACDEA\n'
     msa_b = '>q\nMKVLA\n>tr|B1|SYN_CAEEL\nMKVLG\n>tr|B2|SYN_HUMAN\nMKVLS\n'
-    inp = fi.Input(
-        name='equal_depth_raw', rng_seeds=(1,),
+    inp_unequal = fi.Input(
+        name='unequal_depth_raw', rng_seeds=(1,),
         chains=[
             fi.ProteinChain(id='A', sequence='ACDEF', ptms=(),
                             paired_msa=msa_a, unpaired_msa='', templates=()),
@@ -768,13 +772,26 @@ class CrossModelParityRound2Test(absltest.TestCase):
                             paired_msa=msa_b, unpaired_msa='', templates=()),
         ],
     )
-    out = model_features._pair_raw_hits_by_species(inp)
+    out = model_features._pair_raw_hits_by_species(inp_unequal)
     a_lines = out.chains[0].paired_msa.splitlines()
     b_lines = out.chains[1].paired_msa.splitlines()
-    # Every paired homolog row must now align the same species across A and B.
     self.assertEqual(len(a_lines), len(b_lines))
     for ha, hb in zip(a_lines[2::2], b_lines[2::2]):
       self.assertEqual(ha.split('_')[-1], hb.split('_')[-1])
+    # Equal-depth blocks below the 50,000 AF3 pipeline cap stay row-aligned (matches C++/JS rowAlignBySpecies).
+    msa_a_eq = '>q\nACDEF\n>tr|A1|SYN_HUMAN\nACDEY\n>tr|A2|SYN_CAEEL\nGCDEF\n'
+    inp_equal = fi.Input(
+        name='equal_depth_aligned', rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence='ACDEF', ptms=(),
+                            paired_msa=msa_a_eq, unpaired_msa='', templates=()),
+            fi.ProteinChain(id='B', sequence='MKVLA', ptms=(),
+                            paired_msa=msa_b, unpaired_msa='', templates=()),
+        ],
+    )
+    out_eq = model_features._pair_raw_hits_by_species(inp_equal)
+    self.assertEqual(out_eq.chains[0].paired_msa, msa_a_eq)
+    self.assertEqual(out_eq.chains[1].paired_msa, msa_b)
 
   def test_fold_check_setup_forwards_user_ccd_and_bond_types(self):
     import importlib.util
@@ -1122,6 +1139,118 @@ class CrossModelParityRound2Test(absltest.TestCase):
     b_shifted = _run({'L': (101,)})
     np.testing.assert_array_equal(b_shifted['bioemu2/af3_index'], b_default['bioemu2/af3_index'])
     np.testing.assert_array_equal(b_shifted['bioemu2/af3_token'], b_default['bioemu2/af3_token'])
+    # Dropped AF3 atoms (C-terminal OXT) must be masked out of ref_mask too, matching compacted layouts.
+    self.assertEqual(int(np.sum(b_default['ref_mask'])), int(np.sum(b_default['bioemu2/atom_pad_mask'])))
+
+  def test_boltz_chain_seqs_skips_all_gap_rows(self):
+    from alphafold3.common import folding_input as fi
+    chain = fi.ProteinChain(
+        id='A',
+        sequence='ACDE',
+        ptms=(),
+        paired_msa='>q\nACDE\n>h1\n----\n>h2\nACDF\n',
+        unpaired_msa='>q\nACDE\n>u1\n----\n>u2\nACDG\n',
+        templates=(),
+    )
+    rows = model_features._boltz_chain_seqs(chain, max_seqs=100)
+    self.assertEqual([seq for _, seq in rows], ['ACDE', 'ACDF', 'ACDG'])
+
+  def test_esmfold2_drops_all_leaving_atoms_on_bonded_ligand_chain(self):
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    from alphafold3.model import model_registry
+
+    ccd = decoded_ccd.get_ccd()
+    spec = model_registry.get('esmfold2')
+    # CAC has two heavy CCD leaving atoms (O1, O2). When bonded on one atom, stock
+    # ESMFold2 drops every heavy leaving atom on that ligand chain (leaving 3 heavy atoms: AS, C1, C2).
+    inp_bonded = fi.Input(
+        name='esm_cac_bonded',
+        rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence='ACDE', ptms=(), unpaired_msa='', paired_msa='', templates=()),
+            fi.Ligand(id='B', ccd_ids=('CAC',)),
+        ],
+        bonded_atom_pairs=((('A', 2, 'SG'), ('B', 1, 'AS')),),
+    )
+    prep_b = model_features.prepare_input(inp_bonded, spec)
+    fb_b = featurisation.featurise_input(
+        prep_b, ccd, buckets=None, **model_registry.featurise_kwargs(spec))[0]
+    lay_b = fb_b['token_atoms_layout'].item()
+    cac_atoms_b = [str(n) for cid, n in zip(lay_b.chain_id.reshape(-1), lay_b.atom_name.reshape(-1))
+                   if str(cid) == 'B' and str(n)]
+    self.assertEqual(sorted(cac_atoms_b), ['AS', 'C1', 'C2'])
+
+    # Unbonded CAC keeps both O1 and O2.
+    inp_free = fi.Input(
+        name='esm_cac_free',
+        rng_seeds=(1,),
+        chains=inp_bonded.chains,
+    )
+    prep_f = model_features.prepare_input(inp_free, spec)
+    fb_f = featurisation.featurise_input(
+        prep_f, ccd, buckets=None, **model_registry.featurise_kwargs(spec))[0]
+    lay_f = fb_f['token_atoms_layout'].item()
+    cac_atoms_f = [str(n) for cid, n in zip(lay_f.chain_id.reshape(-1), lay_f.atom_name.reshape(-1))
+                   if str(cid) == 'B' and str(n)]
+    self.assertEqual(sorted(cac_atoms_f), ['AS', 'C1', 'C2', 'O1', 'O2'])
+
+  def test_oracle_msa_dedup_and_of3_chem_comp(self):
+    import importlib.util
+    import pathlib
+    import tempfile
+    repo_root = pathlib.Path(__file__).resolve().parents[4]
+
+    def _load(name):
+      spec = importlib.util.spec_from_file_location(name, repo_root / 'dev' / 'oracles' / f'{name}.py')
+      mod = importlib.util.module_from_spec(spec)
+      spec.loader.exec_module(mod)
+      return mod
+
+    of3 = _load('openfold3_upstream_runner')
+    minimal_cif = 'data_9SYA\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n1 1 ALA\n1 2 GLY\n'
+    patched = of3._ensure_chem_comp(minimal_cif)
+    self.assertIn('_chem_comp.id', patched)
+    self.assertIn("ALA 'L-peptide linking'", patched)
+
+    # Identical-sequence protein chains with identical MSA content share one MSA file path.
+    case = {
+        'sequences': [
+            {'protein': {'id': 'A', 'sequence': 'ACDE', 'unpairedMsa': '>q\nACDE\n>h1\nACDF\n'}},
+            {'protein': {'id': 'B', 'sequence': 'ACDE', 'unpairedMsa': '>q\nACDE\n>h1\nACDF\n',
+                         'modifications': [{'ptmType': 'SEP', 'ptmPosition': 2}]}},
+        ],
+    }
+    import yaml
+    for runner_name in ('boltz2_upstream_runner', 'intellifold2_upstream_runner'):
+      runner = _load(runner_name)
+      with tempfile.TemporaryDirectory() as td:
+        doc = yaml.safe_load(runner._yaml_from_af3(case, td))
+        msas = [s['protein']['msa'] for s in doc['sequences']]
+        self.assertEqual(msas[0], msas[1])
+
+  def test_intellifold2_declared_polymer_bonds(self):
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    from alphafold3.model import model_registry
+
+    spec = model_registry.get('intellifold2')
+    inp = fi.Input(
+        name='if2_cyc', rng_seeds=(1,),
+        chains=[fi.ProteinChain(id='A', sequence='ACDEFGHK', ptms=(),
+                                unpaired_msa='', paired_msa='', templates=())],
+        bonded_atom_pairs=((('A', 1, 'N'), ('A', 8, 'C')),),
+    )
+    prep = model_features.prepare_input(inp, spec)
+    fb = featurisation.featurise_input(
+        prep, decoded_ccd.get_ccd(), buckets=None, **model_registry.featurise_kwargs(spec))[0]
+    fb = model_features.apply(fb, spec, fold_input=prep, has_msa=False, seed=1)
+    idxs = np.asarray(fb['tokens_to_ligand_ligand_bonds:gather_idxs'])
+    mask = np.asarray(fb['tokens_to_ligand_ligand_bonds:gather_mask']).all(axis=1)
+    pairs = {tuple(sorted(int(x) for x in p)) for p, m in zip(idxs, mask) if m}
+    self.assertIn((0, 7), pairs)
 
 
 if __name__ == '__main__':

@@ -50,11 +50,12 @@ def _covalent_bond_pairs(j):
 
 
 def _ensure_chem_comp(cif):
-  """Inject a minimal _chem_comp loop when a synthetic template mmCIF omits it.
-  Protenix/Mol-1/OpenDDE/IntelliFold TemplateParser._get_protein_chains requires
-  'peptide' in _chem_comp.type for every protein chain."""
+  """Inject or case-normalize a _chem_comp loop for synthetic template mmCIFs.
+  Protenix/Mol-1/OpenDDE/IntelliFold TemplateParser._get_protein_chains checks
+  lowercase 'peptide' in _chem_comp.type for every protein chain."""
   if '_chem_comp.id' in cif:
-    return cif
+    import re
+    return re.sub(r'PEPTIDE', 'peptide', cif)
   lines = cif.splitlines()
   mons = []
   i = 0

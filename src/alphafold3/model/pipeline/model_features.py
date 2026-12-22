@@ -2226,8 +2226,23 @@ def _native_rng(batch, seed, pair_channel, fold_input, mc_apply_rate=None, num_m
   # native builds each entity once, and copies of a chain are one entity
   entities = list(dict.fromkeys((type(c), tuple(c.to_ccd_sequence())) for c in fold_input.chains
                                 if isinstance(c, polymers)))
+  numbering = getattr(fold_input, 'residue_numbering', None) or {}
+  code_of = {}
+  for c in fold_input.chains:
+    nums = numbering.get(c.id)
+    if isinstance(c, polymers):
+      codes = c.to_ccd_sequence()
+    elif isinstance(c, folding_input.Ligand) and c.ccd_ids:
+      codes = c.ccd_ids
+    else:
+      continue
+    for i, code in enumerate(codes):
+      rid = int(nums[i]) if nums is not None and i < len(nums) else i + 1
+      code_of[(str(c.id), rid)] = code
   draws = protenix_rng.leaving_group_draws([codes for _, codes in entities],
-                                           chemical_components.Ccd(user_ccd=fold_input.user_ccd))
+                                           chemical_components.Ccd(user_ccd=fold_input.user_ccd),
+                                           extra_bonds=fold_input.covalent_bond_pairs,
+                                           code_of=code_of)
   n_tok = int(np.asarray(batch['seq_mask']).sum())
   n_msa = _msa_depth(batch)
   sms, tps = _device_grid_params()
@@ -2319,7 +2334,7 @@ def _entity_keys(fold_input, rule):
   for c in fold_input.chains:
     if isinstance(c, (fi.ProteinChain, fi.RnaChain, fi.DnaChain)):
       letters = getattr(c, '_sequence', None) or c.sequence
-      out[str(c.id)] = f'{type(c).__name__}:{letters}'
+      out[str(c.id)] = f'{type(c).__name__}:{letters}' if rule == 'kind' else f'polymer:{letters}'
   return out
 
 
@@ -2507,6 +2522,9 @@ def _hf3_chain_order(fold_input):
 _AF3_PIPELINE_MAX_SEQUENCES = 50000    # AF3's data/pipeline.py: its UniProt search's max_sequences
 
 
+_AF3_PIPELINE_MAX_SEQUENCES = 50000    # AF3's data/pipeline.py: its UniProt search's max_sequences
+
+
 def _pair_raw_hits_by_species(fold_input):
   """An AlphaFold 3 pipeline job's raw pairedMsa hits, paired by species and written back row-aligned.
 
@@ -2537,7 +2555,7 @@ def _pair_raw_hits_by_species(fold_input):
       if species[r] and species_at.setdefault(r, species[r]) != species[r]:
         mixed = True
   depths = {len(seqs) for seqs, _, _ in parsed if len(seqs) > 1}
-  if not mixed or not depths:
+  if not mixed or not depths or (len(depths) == 1 and min(depths) < _AF3_PIPELINE_MAX_SEQUENCES):
     return fold_input
   # the row indices AF3's pairing picks, through its own function: msa_all_seq carries each row's index (+ an offset
   # that keeps it clear of the gap index a missing hit is padded with)
@@ -2895,7 +2913,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   named = np.vectorize(lambda x: bool(str(x)))(lay.atom_name)
   drop = list(zip(*np.nonzero(named & (af3_index < 0))))
   if drop:
-    _remove_dropped_atoms_from_layouts(batch, [(int(t), int(a)) for t, a in drop])
+    _mask_atoms(batch, [(int(t), int(a)) for t, a in drop])
   tok_of_atom = f['token_idx_at_atom']
   first = np.where(af3_index >= 0, af3_index, np.iinfo(np.int32).max).min(1)
   af3_token = np.where(first < np.iinfo(np.int32).max,
@@ -3312,7 +3330,7 @@ def _boltz_chain_seqs(chain, max_seqs):
                     + [(None, r) for r in unpaired]):
     line = line.strip()
     flat = line.replace('-', '').upper()
-    if not line or flat in seen:
+    if not flat or flat in seen:
       continue
     seen.add(flat)
     rows.append((key, line))

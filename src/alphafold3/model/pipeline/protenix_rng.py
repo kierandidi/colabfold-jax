@@ -114,14 +114,18 @@ def _leaving_groups(comp):
   return groups
 
 
-def leaving_group_draws(entities, ccd):
-  """(leaving groups, bonds) of each random.sample native's polymer builder makes, in its order
+def leaving_group_draws(entities, ccd, extra_bonds=(), code_of=None):
+  """(leaving groups, bonds) of each random.sample native's builder makes, in its order
 
   entities are the CCD code lists of the polymer entities (one per distinct chain, not per copy); ccd maps a code to its
-  mmCIF dict. Native bonds C-N between protein and O3'-P between nucleic residues and samples at both ends.
+  mmCIF dict. Native bonds C-N between protein and O3'-P between nucleic residues and samples at both ends in
+  build_full_atom_array, then samples again for covalent_bonds in add_bonds_between_entities (extra_bonds + code_of).
   """
+  all_codes = {c for codes in entities for c in codes}
+  if code_of:
+    all_codes.update(code_of.values())
   info = {}
-  for code in {c for codes in entities for c in codes}:
+  for code in all_codes:
     comp = ccd.get(code)
     heavy = set() if comp is None else {n for n, e in zip(comp['_chem_comp_atom.atom_id'], comp['_chem_comp_atom.type_symbol'])
                                         if e.upper() not in ('H', 'D')}
@@ -141,6 +145,16 @@ def leaving_group_draws(entities, ccd):
         bonds[k, x] = bonds.get((k, x), 0) + 1
         bonds[k + 1, y] = bonds.get((k + 1, y), 0) + 1
     draws += [(info[codes[k]][1][a], b) for (k, a), b in bonds.items() if info[codes[k]][1].get(a)]
+  if extra_bonds and code_of:
+    extra = {}
+    for a, b in extra_bonds:
+      for end in (a, b):
+        key = (str(end[0]), int(end[1]), str(end[2]))
+        extra[key] = extra.get(key, 0) + 1
+    for (cid, rid, atom), count in extra.items():
+      code = code_of.get((cid, rid))
+      if code is not None and info[code][1].get(atom):
+        draws.append((info[code][1][atom], count))
   return draws
 
 

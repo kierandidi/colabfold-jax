@@ -168,6 +168,42 @@ def _covalent_bond_pairs(j):
   return [pair for pair, kind in zip(pairs, types) if kind != 'metalc']
 
 
+def _ensure_chem_comp(cif):
+  """Inject a _chem_comp loop when a synthetic template mmCIF omits it.
+  Stock OF3 template parsing reads cif_file.block['chem_comp'] and raises
+  KeyError('chem_comp') when absent."""
+  if '_chem_comp.id' in cif:
+    return cif
+  mons = []
+  lines = cif.splitlines()
+  i = 0
+  while i < len(lines):
+    if lines[i].strip() == 'loop_':
+      cols = []
+      j = i + 1
+      while j < len(lines) and lines[j].strip().startswith('_'):
+        cols.append(lines[j].strip())
+        j += 1
+      if '_entity_poly_seq.mon_id' in cols:
+        idx = cols.index('_entity_poly_seq.mon_id')
+        while j < len(lines):
+          s = lines[j].strip()
+          if not s or s.startswith('#') or s.startswith('_') or s == 'loop_':
+            break
+          parts = s.split()
+          if len(parts) > idx:
+            mons.append(parts[idx].strip("'\""))
+          j += 1
+      i = j
+    else:
+      i += 1
+  if not mons:
+    return cif
+  block = ['loop_', '_chem_comp.id', '_chem_comp.type']
+  block += [f"{m} 'L-peptide linking'" for m in sorted(set(mons))]
+  return cif.rstrip() + '\n#\n' + '\n'.join(block) + '\n#\n'
+
+
 def _ensure_poly_seq_scheme(cif):
   """Inject _pdbx_poly_seq_scheme when a synthetic template mmCIF omits it.
   Stock OF3 metadata.py:310-311 reads cif_file.block['pdbx_poly_seq_scheme']
@@ -261,7 +297,7 @@ def _of3_query(j, msa_root):
         for k, t in enumerate(e['templates']):
           p = os.path.join(d, 't%s%d.cif' % (ids[0].lower(), k))
           with open(p, 'w') as f:
-            f.write(_ensure_poly_seq_scheme(t['mmcif']))
+            f.write(_ensure_chem_comp(_ensure_poly_seq_scheme(t['mmcif'])))
           import gemmi
           paths.append(p)
           tchains.append(gemmi.cif.read(p).sole_block().find_value('_entity_poly.pdbx_strand_id').split(',')[0].strip())

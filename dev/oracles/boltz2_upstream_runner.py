@@ -57,6 +57,17 @@ def _yaml_from_af3(j, msa_dir):
   """AF3 fold-input JSON -> boltz YAML text (the schema boltz documents)."""
   import yaml
   seqs, templates = [], []
+  msa_paths = {}
+
+  def _write_msa(ext, content, cid):
+    key = (ext, content)
+    if key not in msa_paths:
+      p = os.path.join(msa_dir, '%s.%s' % (cid, ext))
+      with open(p, 'w') as f:
+        f.write(content)
+      msa_paths[key] = p
+    return msa_paths[key]
+
   for entry in j['sequences']:
     (kind, e), = entry.items()
     ids = e['id'] if isinstance(e['id'], list) else [e['id']]
@@ -67,17 +78,11 @@ def _yaml_from_af3(j, msa_dir):
       msa = e.get('unpairedMsa')
       seq_only = (not msa) or msa.strip() == '>q\n%s' % e['sequence']
       if len((e.get('pairedMsa') or '').splitlines()) > 2:
-        p = os.path.join(msa_dir, '%s.csv' % ids[0])
-        with open(p, 'w') as f:
-          f.write(_boltz_csv(e['pairedMsa'], msa or ''))
-        d['msa'] = p
+        d['msa'] = _write_msa('csv', _boltz_csv(e['pairedMsa'], msa or ''), ids[0])
       elif seq_only:
         d['msa'] = 'empty'
       else:
-        p = os.path.join(msa_dir, '%s.a3m' % ids[0])
-        with open(p, 'w') as f:
-          f.write(msa)
-        d['msa'] = p
+        d['msa'] = _write_msa('a3m', msa, ids[0])
       mods = [{'position': m['ptmPosition'], 'ccd': m['ptmType']}
               for m in e.get('modifications', [])]
       if mods:

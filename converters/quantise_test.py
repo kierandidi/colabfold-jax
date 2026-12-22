@@ -98,3 +98,33 @@ def test_prime_inner_rows_does_not_collapse_to_unit_block():
   assert g >= quantise.FINEST_ROWS
   rec = params.dequantise_int8(q, scale)
   assert _rel_rms(w, rec) <= quantise.TARGET_RMS
+
+
+def test_bioemu2_layers_stack_aligns_blocks_and_keeps_stacked_biases_fp16():
+  # BioEmu2 stores its 4/48/16 stacked transformer layers under one scope
+  # (`diffuser/~/bioemu2`) with `/layers/` in the parameter name.
+  rng = np.random.default_rng(5)
+  scope = 'diffuser/~/bioemu2'
+  w = rng.standard_normal((8, 320, 320)).astype(np.float32) * 0.05
+  w[2] *= 0.01
+  # Stacked 1-D bias across 48 layers: 2-D shape (48, 2048) exceeds MIN_ELEMENTS
+  # (98,304 >= 65,536) yet has only 1 non-layer axis so it must stay float16.
+  b = rng.standard_normal((48, 2048)).astype(np.float32) * 0.1
+  records = [
+      (scope, 'structure_module/layers/pair_proj/weight', w),
+      (scope, 'sequence_embedder/pairmixer_module/layers/ffn/bias', b),
+  ]
+  q_recs = quantise.quantise_records(records, 'int8')
+  q_map = {(s, n): a for s, n, a in q_recs}
+
+  q = q_map[(scope, 'structure_module/layers/pair_proj/weight')]
+  scale = q_map[(scope, 'structure_module/layers/pair_proj/weight' + quantise.SCALE_SUFFIX)]
+  rows = int(np.prod(w.shape[:-1]))
+  g = -(-rows // scale.shape[0])
+  assert 320 % g == 0, f'block height {g} straddles BioEmu2 320-row layer boundary'
+  rec = params.dequantise_int8(q, scale)
+  assert _rel_rms(w[2], rec[2]) <= quantise.TARGET_RMS
+
+  bias_key = (scope, 'sequence_embedder/pairmixer_module/layers/ffn/bias')
+  assert bias_key[1] + quantise.SCALE_SUFFIX not in {n for _, n in q_map}
+  assert q_map[bias_key].dtype == np.float16
