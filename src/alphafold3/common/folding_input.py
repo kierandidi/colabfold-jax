@@ -1136,6 +1136,52 @@ def _validate_user_ccd_keys(keys: Sequence[str], component_name: str) -> None:
     )
 
 
+def _parse_residue_numbering(
+    raw_json: Mapping[str, Any],
+    field: str,
+    chains: Sequence[ProteinChain | RnaChain | DnaChain | Ligand],
+) -> dict[str, tuple[int, ...]] | None:
+  """Parses and validates residueNumbering or modelResidueNumbering from JSON."""
+  numbering = raw_json.get(field)
+  if numbering is None:
+    return None
+  if not isinstance(numbering, Mapping):
+    raise ValueError(f'{field} must map chain IDs to residue numbers')
+  polymer_lengths = {
+      c.id: len(c.sequence)
+      for c in chains
+      if isinstance(c, (ProteinChain, RnaChain, DnaChain))
+  }
+  model_field = field == 'modelResidueNumbering'
+  parsed: dict[str, tuple[int, ...]] = {}
+  for chain_id, values in numbering.items():
+    if chain_id not in polymer_lengths:
+      raise ValueError(
+          f'{field} references unknown or non-polymer chain {chain_id!r}'
+      )
+    if not isinstance(values, list) or len(values) != polymer_lengths[chain_id]:
+      raise ValueError(f'{field} length differs from sequence for {chain_id}')
+    numbers: list[int] = []
+    seen: set[int] = set()
+    for value in values:
+      if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f'{field} must contain integers')
+      if model_field:
+        if value < 1 or value > 99999 or (numbers and value <= numbers[-1]):
+          raise ValueError(
+              f'{field} must contain increasing integers in 1..99999'
+          )
+      else:
+        if value < -9999 or value > 99999 or value in seen:
+          raise ValueError(
+              f'{field} must contain distinct integers in -9999..99999'
+          )
+        seen.add(value)
+      numbers.append(value)
+    parsed[chain_id] = tuple(numbers)
+  return parsed or None
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Input:
   """AlphaFold input.
@@ -1309,16 +1355,12 @@ class Input:
     raw, dropped = crosslinks_lib.expand_json(
         raw, ccd or chemical_components.Ccd(user_ccd=self.user_ccd), remove_overlapping)
     expanded = Input.from_json(json.dumps(raw))
-    # JSON addresses polymers by sequence position. Restore authored atom
-    # addresses and all structural provenance after adding the linker chains.
-    def authored(atom):
-      chain, residue, name = atom
-      numbers = (self.residue_numbering or {}).get(chain)
-      return (chain, numbers[residue - 1] if numbers is not None else residue, name)
+    # to_json/from_json preserve residueNumbering and translate JSON sequence
+    # positions (including newly added linker bonds) back to authored IDs.
     original = {c.id: c for c in self.chains}
     return dataclasses.replace(
         self, chains=[original.get(c.id, c) for c in expanded.chains],
-        bonded_atom_pairs=tuple(tuple(authored(a) for a in pair) for pair in expanded.bonded_atom_pairs or ()),
+        bonded_atom_pairs=expanded.bonded_atom_pairs,
         bonded_atom_types=expanded.bonded_atom_types, bonded_atom_orders=expanded.bonded_atom_orders,
         user_ccd=expanded.user_ccd, crosslinks=(),
     ), dropped
@@ -1440,6 +1482,8 @@ class Input:
             'userCCDPath',
             'constraints',
             'crosslinks',
+            'residueNumbering',
+            'modelResidueNumbering',
         },
     )
 
@@ -1505,6 +1549,13 @@ class Input:
         else:
           raise ValueError(f'Unknown sequence type: {sequence}')
 
+    residue_numbering = _parse_residue_numbering(
+        raw_json, 'residueNumbering', chains
+    )
+    model_residue_numbering = _parse_residue_numbering(
+        raw_json, 'modelResidueNumbering', chains
+    )
+
     smiles_ligand_ids = set(
         c.id for c in chains if isinstance(c, Ligand) and c.smiles is not None
     )
@@ -1551,6 +1602,19 @@ class Input:
           raise ValueError(
               f'Bond {bond} involves an unsupported SMILES ligand {bond_end[0]}'
           )
+        if residue_numbering is not None:
+          if bond_beg[0] in residue_numbering:
+            bond_beg = (
+                bond_beg[0],
+                residue_numbering[bond_beg[0]][bond_beg[1] - 1],
+                bond_beg[2],
+            )
+          if bond_end[0] in residue_numbering:
+            bond_end = (
+                bond_end[0],
+                residue_numbering[bond_end[0]][bond_end[1] - 1],
+                bond_end[2],
+            )
         bonded_atom_pairs.append((tuple(bond_beg), tuple(bond_end)))
 
       if len(bonded_atom_pairs) != len(set(bonded_atom_pairs)):
@@ -1573,6 +1637,8 @@ class Input:
         user_ccd=user_ccd,
         bonded_atom_types=raw_json.get('bondedAtomTypes'),
         bonded_atom_orders=raw_json.get('bondedAtomOrders'),
+        residue_numbering=residue_numbering,
+        model_residue_numbering=model_residue_numbering,
         constraints=tuple(_parse_constraint(c, i) for i, c in enumerate(raw_json.get('constraints') or [])),
         crosslinks=tuple(crosslinks_lib.flat(raw_json.get('crosslinks') or [])),
     )
@@ -1891,6 +1957,10 @@ class Input:
             # written only when present, so an input without them serialises as before
             **({'constraints': [c.to_dict() for c in self.constraints]} if self.constraints else {}),
             **({'crosslinks': crosslinks_lib.regroup(self.crosslinks)} if self.crosslinks else {}),
+            **({'residueNumbering': {k: list(v) for k, v in self.residue_numbering.items()}}
+               if self.residue_numbering else {}),
+            **({'modelResidueNumbering': {k: list(v) for k, v in self.model_residue_numbering.items()}}
+               if self.model_residue_numbering else {}),
         },
         indent=2,
     )

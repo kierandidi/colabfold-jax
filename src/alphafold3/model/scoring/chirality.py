@@ -124,9 +124,13 @@ def _mol_from_ligand_struc(
   return mol
 
 
-def _maybe_mol_from_ccd(res_name: str) -> rd_chem.Mol | None:
+def _maybe_mol_from_ccd(
+    res_name: str,
+    ccd: chemical_components.Ccd | None = None,
+) -> rd_chem.Mol | None:
   """Creates a Mol object from CCD information if res_name is in the CCD."""
-  ccd = chemical_components.Ccd()
+  if ccd is None:
+    ccd = chemical_components.Ccd()
   ccd_cif = ccd.get(res_name)
   if not ccd_cif:
     logging.warning('No ccd information for residue %s.', res_name)
@@ -150,6 +154,7 @@ def _maybe_mol_from_ccd(res_name: str) -> rd_chem.Mol | None:
 def compare_chirality(
     test_struc: structure.Structure,
     ref_mol_by_chain: Mapping[str, rd_chem.Mol] | None = None,
+    ccd: chemical_components.Ccd | None = None,
 ) -> dict[str, bool]:
   """Compares chirality of ligands in a structure with reference molecules.
 
@@ -162,6 +167,9 @@ def compare_chirality(
       conformers to compare against. If this is not provided, the comparison is
       to the corresponding ligands in the CCD if the ligand residue name is in
       the CCD.
+    ccd: Optional chemical components dictionary (e.g. initialized with
+      ``user_ccd``) used for CCD lookups when a chain is absent from
+      ``ref_mol_by_chain``. Defaults to the standard CCD when None.
 
   Returns:
     Dictionary mapping chain id to whether chirality mismatches the ref mol.
@@ -179,7 +187,9 @@ def compare_chirality(
       logging.warning('%s: Chain %s has >1 residues. Skipping.', name, chain_id)
       continue
     if chain_id not in ref_mol_by_chain:
-      ref_mol = _maybe_mol_from_ccd(chain_struc.res_name[0])
+      if ccd is None:
+        ccd = chemical_components.Ccd()
+      ref_mol = _maybe_mol_from_ccd(chain_struc.res_name[0], ccd=ccd)
     else:
       ref_mol = ref_mol_by_chain[chain_id]
     if ref_mol is None:

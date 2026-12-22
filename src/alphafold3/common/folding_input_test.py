@@ -1264,6 +1264,157 @@ class InputTest(parameterized.TestCase):
         [10, 11, 15, 16],
     )
 
+  def test_residue_numbering_json_round_trip(self):
+    raw = {
+        'dialect': folding_input.JSON_DIALECT,
+        'version': folding_input.JSON_VERSION,
+        'name': 'gapped_numbering',
+        'modelSeeds': [1],
+        'sequences': [
+            {
+                'protein': {
+                    'id': 'A',
+                    'sequence': 'ACDEFGHK',
+                    'unpairedMsa': '',
+                    'pairedMsa': '',
+                    'templates': [],
+                }
+            },
+            {'rna': {'id': 'R', 'sequence': 'ACG', 'unpairedMsa': ''}},
+            {'dna': {'id': 'D', 'sequence': 'ATG'}},
+            {'ligand': {'id': 'L', 'ccdCodes': ['ATP']}},
+        ],
+        'bondedAtomPairs': [[['A', 2, 'SG'], ['L', 1, 'PG']]],
+        'residueNumbering': {
+            'A': [10, 11, 12, 50, 51, 52, 100, 101],
+            'R': [-1, 0, 5],
+            'D': [100, 50, 10001],
+        },
+        'modelResidueNumbering': {
+            'A': [1, 2, 3, 20, 21, 22, 40, 41],
+            'R': [1, 2, 3],
+            'D': [1, 10, 99999],
+        },
+    }
+    parsed = folding_input.Input.from_json(json.dumps(raw))
+    self.assertEqual(
+        parsed.residue_numbering,
+        {
+            'A': (10, 11, 12, 50, 51, 52, 100, 101),
+            'R': (-1, 0, 5),
+            'D': (100, 50, 10001),
+        },
+    )
+    self.assertEqual(
+        parsed.model_residue_numbering,
+        {
+            'A': (1, 2, 3, 20, 21, 22, 40, 41),
+            'R': (1, 2, 3),
+            'D': (1, 10, 99999),
+        },
+    )
+    # JSON bond sequence position 2 maps to authored residue ID 11 on chain A.
+    self.assertEqual(
+        parsed.bonded_atom_pairs, ((('A', 11, 'SG'), ('L', 1, 'PG')),)
+    )
+    self.assertEqual(parsed.model_residue_id('A', 11), 2)
+    self.assertEqual(parsed.model_residue_id('A', 50), 20)
+    self.assertEqual(parsed.model_residue_id('D', 50), 10)
+
+    serialized = json.loads(parsed.to_json())
+    self.assertEqual(serialized['residueNumbering'], raw['residueNumbering'])
+    self.assertEqual(
+        serialized['modelResidueNumbering'], raw['modelResidueNumbering']
+    )
+    # Serialized JSON restores 1-based sequence positions in bondedAtomPairs.
+    self.assertEqual(
+        serialized['bondedAtomPairs'], [[['A', 2, 'SG'], ['L', 1, 'PG']]]
+    )
+    round_trip = folding_input.Input.from_json(parsed.to_json())
+    self.assertEqual(round_trip, parsed)
+
+    # Verify to_structure applies authored residue IDs and resolves bonds.
+    struc = parsed.to_structure(chemical_components.Ccd())
+    chain_a_key = struc.chains_table.key[struc.chains_table.id == 'A'][0]
+    np.testing.assert_array_equal(
+        struc.residues_table.id[struc.residues_table.chain_key == chain_a_key],
+        [10, 11, 12, 50, 51, 52, 100, 101],
+    )
+
+  def test_residue_numbering_json_optional_and_empty(self):
+    base = {
+        'dialect': folding_input.JSON_DIALECT,
+        'version': folding_input.JSON_VERSION,
+        'name': 'numbering_optional',
+        'modelSeeds': [1],
+        'sequences': [{'protein': {'id': 'A', 'sequence': 'ACDE'}}],
+    }
+    # modelResidueNumbering alone round-trips cleanly without residueNumbering.
+    only_model = folding_input.Input.from_json(
+        json.dumps({**base, 'modelResidueNumbering': {'A': [5, 6, 10, 11]}})
+    )
+    self.assertIsNone(only_model.residue_numbering)
+    self.assertEqual(only_model.model_residue_numbering, {'A': (5, 6, 10, 11)})
+    self.assertEqual(only_model.model_residue_id('A', 3), 10)
+    out = json.loads(only_model.to_json())
+    self.assertNotIn('residueNumbering', out)
+    self.assertEqual(out['modelResidueNumbering'], {'A': [5, 6, 10, 11]})
+    self.assertEqual(folding_input.Input.from_json(only_model.to_json()), only_model)
+
+    # Empty dicts and nulls normalize to None and are omitted on serialization.
+    for val in ({}, None):
+      empty = folding_input.Input.from_json(
+          json.dumps({
+              **base,
+              'residueNumbering': val,
+              'modelResidueNumbering': val,
+          })
+      )
+      self.assertIsNone(empty.residue_numbering)
+      self.assertIsNone(empty.model_residue_numbering)
+      empty_out = json.loads(empty.to_json())
+      self.assertNotIn('residueNumbering', empty_out)
+      self.assertNotIn('modelResidueNumbering', empty_out)
+
+  @parameterized.named_parameters(
+      ('res_not_mapping', 'residueNumbering', [1, 2, 3], 'must map chain IDs'),
+      ('model_not_mapping', 'modelResidueNumbering', 'A', 'must map chain IDs'),
+      ('res_unknown_chain', 'residueNumbering', {'Z': [1, 2, 3]}, 'unknown or non-polymer chain'),
+      ('model_unknown_chain', 'modelResidueNumbering', {'Z': [1, 2, 3]}, 'unknown or non-polymer chain'),
+      ('res_ligand_chain', 'residueNumbering', {'L': [1]}, 'unknown or non-polymer chain'),
+      ('model_ligand_chain', 'modelResidueNumbering', {'L': [1]}, 'unknown or non-polymer chain'),
+      ('res_not_list', 'residueNumbering', {'A': '123'}, 'length differs from sequence'),
+      ('res_wrong_length', 'residueNumbering', {'A': [1, 2]}, 'length differs from sequence'),
+      ('model_wrong_length', 'modelResidueNumbering', {'A': [1, 2, 3, 4]}, 'length differs from sequence'),
+      ('res_float', 'residueNumbering', {'A': [1.0, 2, 3]}, 'must contain integers'),
+      ('model_float', 'modelResidueNumbering', {'A': [1, 2.5, 3]}, 'must contain integers'),
+      ('res_bool', 'residueNumbering', {'A': [True, 2, 3]}, 'must contain integers'),
+      ('model_bool', 'modelResidueNumbering', {'A': [1, False, 3]}, 'must contain integers'),
+      ('model_str', 'modelResidueNumbering', {'A': ['1', 2, 3]}, 'must contain integers'),
+      ('res_duplicate', 'residueNumbering', {'A': [5, 5, 6]}, 'distinct integers in -9999..99999'),
+      ('res_below_min', 'residueNumbering', {'A': [-10000, 1, 2]}, 'distinct integers in -9999..99999'),
+      ('res_above_max', 'residueNumbering', {'A': [1, 2, 100000]}, 'distinct integers in -9999..99999'),
+      ('model_zero', 'modelResidueNumbering', {'A': [0, 1, 2]}, 'increasing integers in 1..99999'),
+      ('model_negative', 'modelResidueNumbering', {'A': [-1, 1, 2]}, 'increasing integers in 1..99999'),
+      ('model_above_max', 'modelResidueNumbering', {'A': [1, 2, 100000]}, 'increasing integers in 1..99999'),
+      ('model_duplicate', 'modelResidueNumbering', {'A': [1, 5, 5]}, 'increasing integers in 1..99999'),
+      ('model_decreasing', 'modelResidueNumbering', {'A': [1, 5, 3]}, 'increasing integers in 1..99999'),
+  )
+  def test_residue_numbering_json_validation_errors(self, field, value, error):
+    raw = {
+        'dialect': folding_input.JSON_DIALECT,
+        'version': folding_input.JSON_VERSION,
+        'name': 'bad_numbering',
+        'modelSeeds': [1],
+        'sequences': [
+            {'protein': {'id': 'A', 'sequence': 'ACD'}},
+            {'ligand': {'id': 'L', 'ccdCodes': ['ATP']}},
+        ],
+        field: value,
+    }
+    with self.assertRaisesRegex(ValueError, error):
+      folding_input.Input.from_json(json.dumps(raw))
+
   @parameterized.named_parameters(
       dict(
           testcase_name='with_dialect_and_version',
