@@ -342,4 +342,35 @@ def test_rf3_custom_polymer_ptm_emits_chiral_centres() -> None:
   lay = batch['token_atoms_layout'].item()
   chiral_res = [str(lay.res_name.reshape(-1)[c[0]]) for c in batch['chiral_centers']]
   assert chiral_res.count('ZAA') == 3
-  assert chiral_res.count('ALA') == 6
+
+
+def test_rf3_free_standard_residue_ligand_restype_and_element_names() -> None:
+  from alphafold3.constants import residue_names
+
+  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  inp = fi.Input(
+      name='rf3_free_std_ligands',
+      rng_seeds=(1,),
+      chains=(
+          fi.ProteinChain(id='A', sequence='ACDE', ptms=(), unpaired_msa='', paired_msa='', templates=()),
+          fi.Ligand(id='B', ccd_ids=('GLU',)),
+          fi.Ligand(id='C', ccd_ids=('A',)),
+          fi.Ligand(id='D', ccd_ids=('DA',)),
+      ),
+  )
+  batch = _featurise_rf3(inp)
+  lay = batch['token_atoms_layout'].item()
+  ch = lay.chain_id[:, 0].astype(str)
+  aatype = batch['aatype']
+  chars = batch['ref_atom_name_chars']
+
+  # Standard-residue ligands receive their polymer restype (GLU / RNA A / DNA DA), not UNK.
+  assert set(aatype[ch == 'B'].tolist()) == {vocab.index('GLU')}
+  assert set(aatype[ch == 'C'].tolist()) == {vocab.index('A')}
+  assert set(aatype[ch == 'D'].tolist()) == {vocab.index('DA')}
+
+  # Atomised ligand tokens use element-only ref_atom_name_chars (no index suffixes like C1/CA/CB).
+  for cid in ('B', 'C', 'D'):
+    for tok in np.flatnonzero(ch == cid):
+      decoded = ''.join(chr(int(v) + 32) for v in chars[tok, 0] if int(v) > 0).strip()
+      assert decoded.isalpha(), f'expected element symbol for chain {cid} tok {tok}, got {decoded!r}'

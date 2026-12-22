@@ -367,6 +367,7 @@ def apply_atomized_element_names(batch):
   standard = _standard_residues()
   atomized = af3_features.ATOMIZED_RESIDUES
   mask = np.asarray(batch['ref_mask']).astype(bool)
+  is_ligand = np.asarray(batch['is_ligand']).astype(bool) if 'is_ligand' in batch else None
   element = np.asarray(batch['ref_element'])
   chars = np.array(batch['ref_atom_name_chars'], copy=True)
   symbol = _element_symbols(periodic_table)
@@ -374,8 +375,11 @@ def apply_atomized_element_names(batch):
   num_token, num_dense = mask.shape[-2], mask.shape[-1]
   for t in range(num_token):
     for s in range(num_dense):
-      if not mask[t, s] or (str(layout.res_name[t, s]) in standard
-                            and (str(layout.chain_id[t, s]), int(layout.res_id[t, s])) not in atomized):
+      if not mask[t, s]:
+        continue
+      if (str(layout.res_name[t, s]) in standard
+          and (is_ligand is None or not is_ligand[t])
+          and (str(layout.chain_id[t, s]), int(layout.res_id[t, s])) not in atomized):
         continue
       name = symbol.get(int(element[t, s]), '')
       if not name:
