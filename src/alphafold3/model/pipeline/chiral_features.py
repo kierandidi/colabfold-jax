@@ -76,13 +76,19 @@ def _cif_centres(ccd_cif):
 
   if not ccd_cif:
     return ()
+  # A component written without hydrogens (a userCCD entry can be heavy atoms only) would parse as radicals with no
+  # stereocentre at all. atomworks gives it implicit hydrogens and marks its stereocentres off a conformer it embeds
+  # itself (get_stereochemistry: generate_conformers when the mol has none usable), so every potential tetrahedral
+  # centre is one -- the hand comes from the batch's ref_pos either way. Stock RF3 on k56's heavy-only XG1: C2's
+  # three rows.
+  heavy_only = 'H' not in [str(t).upper() for t in ccd_cif.get('_chem_comp_atom.type_symbol', ())]
   mol = None
   for cif in (ccd_cif, _model_conformer_cif(ccd_cif)):
     if cif is None:
       continue
     try:
       mol = rdkit_utils.mol_from_ccd_cif(
-          cif, force_parse=False, use_coordination_flags=False)
+          cif, force_parse=False, use_coordination_flags=False, implicit_hydrogens=heavy_only)
       mol = rdkit_utils.sanitize_mol(mol, sort_alphabetically=False,
                                      remove_hydrogens=True)
       break
@@ -90,7 +96,7 @@ def _cif_centres(ccd_cif):
       mol = None
   if mol is None:
     return ()                              # unparseable component: no chiral term
-  return _mol_centres(mol)
+  return _mol_centres(mol, include_unassigned=heavy_only)
 
 
 @functools.lru_cache(maxsize=64)
@@ -109,11 +115,11 @@ def _smiles_centres(smiles: str):
   return _mol_centres(rd_chem.RemoveHs(mol))
 
 
-def _mol_centres(mol):
+def _mol_centres(mol, include_unassigned=False):
   from rdkit import Chem as rd_chem
-  # includeUnassigned=False: only centres RDKit is confident are stereocentres.
-  # force=True re-perceives rather than trusting cached properties on the mol.
-  centres = rd_chem.FindMolChiralCenters(mol, force=True, includeUnassigned=False,
+  # includeUnassigned=False: only centres RDKit is confident are stereocentres (True for a mol with no usable 3D,
+  # _cif_centres). force=True re-perceives rather than trusting cached properties on the mol.
+  centres = rd_chem.FindMolChiralCenters(mol, force=True, includeUnassigned=include_unassigned,
                                          useLegacyImplementation=True)
   out = []
   for idx, _chirality in centres:
@@ -243,7 +249,8 @@ def _residue_slot_map(batch, mask, num_dense):
 
 def _ligand_centres(fold_input):
   '''res_name -> centres for the components the built-in CCD does not hold: a SMILES ligand (LIG_<chain id>) and a
-  userCCD component.'''
+  userCCD component -- a ligand's, or a modified residue's inside a polymer chain (atomworks marks the stereocentres of
+  every residue, polymer or not, from its component; stock RF3 gives a custom chiral amino acid its CA's three rows).'''
   if fold_input is None:
     return {}
   from alphafold3.common import folding_input as fi
@@ -256,7 +263,8 @@ def _ligand_centres(fold_input):
     from alphafold3.constants import chemical_components
     ccd = chemical_components.Ccd(user_ccd=user_ccd)
     for c in fold_input.chains:
-      for code in (getattr(c, 'ccd_ids', None) or ()):
+      mods = getattr(c, 'ptms', None) or getattr(c, 'modifications', None) or ()
+      for code in tuple(getattr(c, 'ccd_ids', None) or ()) + tuple(m[0] for m in mods):
         out.setdefault(code, lambda code=code: _cif_centres(ccd.get(code)))
   return out
 

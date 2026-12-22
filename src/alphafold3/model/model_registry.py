@@ -996,6 +996,8 @@ _FEATURISE = {
                          # atomworks types every token by its residue name (encoding.py: restype = encode(res_name)),
                          # so a free GLU, TRP, A or DA ligand reads its own residue type, not UNK
                          ligand_residue_restype=True,
+                         # and bonds its atoms from the CCD, as any ligand's (model_features._free_standard_residue_bonds)
+                         free_residue_bonds=True,
                          # rf3_msa: rows, caps and dense stacking as atomworks builds them (model_features._rf3_msa)
                          rf3_msa=not os.environ.get('AF3_NO_RF3_MSA'),
                          # native gives a modified nucleotide's atomised tokens the protein UNK too (5CM: 20)
@@ -1006,7 +1008,8 @@ _FEATURISE = {
                          # atomworks atomises a residue covalently bound to a ligand (covalent_modifications.py); its
                          # pn_unit ids, entities and copies follow atomworks too (model_features._ligand_bonded_units)
                          atomize_ligand_bonded=not os.environ.get('AF3_NO_RF3_ATOMIZE_BONDED'),
-                         # atomworks recharges a declared bond's atoms from their bond degree (Asn ND2 +1)
+                         # atomworks' link chemistry sets the charges at a declared bond (model_features
+                         # _declared_bond_charge, rf3_link_chemistry.py)
                          declared_bond_charge=not os.environ.get('AF3_NO_RF3_BOND_CHARGE'),
                          # atomworks atomises an unknown amino acid (X -> UNK) like any non-standard residue
                          atomize_unknown=not os.environ.get('AF3_NO_RF3_ATOMIZE_UNK'),

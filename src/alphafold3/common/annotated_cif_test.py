@@ -616,7 +616,7 @@ def test_rf3_retinal_atomization_preserves_peptide_edges():
       (('A', 206, 'C'), ('A', 207, 'N')),
       (('A', 207, 'C'), ('A', 208, 'N')),
       (('A', 207, 'NZ'), ('P', 1, 'C15')),
-  ))
+  ), bonded_atom_orders=('sing', 'sing', 'doub'))  # the Schiff base is C=N: atomworks refuses it single
   spec = model_registry.get('rosettafold3')
   inp = model_features.prepare_input(inp, spec)
   ccd = decoded_ccd.get_ccd(user_ccd=inp.user_ccd)
