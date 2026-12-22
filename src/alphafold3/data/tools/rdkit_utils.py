@@ -630,12 +630,19 @@ def prefetch_conformers(jobs, max_workers: int) -> None:
   """Embeds (mol, seed, max_iterations, name) jobs on threads; RDKit drops the GIL."""
   import concurrent.futures
 
-  def embed(job):
-    mol, seed, max_iterations, name = job
-    return (mol.ToBinary(), seed, max_iterations), _embed(mol, seed, max_iterations, name)
+  # RDKit Mol.ToBinary() (MolPickler) is not thread-safe under concurrent calls;
+  # precompute binary keys on the calling thread before fanning out EmbedMolecule.
+  prepared = [
+      ((mol.ToBinary(), seed, max_iterations), (mol, seed, max_iterations, name))
+      for mol, seed, max_iterations, name in jobs
+  ]
+
+  def embed(item):
+    key, (mol, seed, max_iterations, name) = item
+    return key, _embed(mol, seed, max_iterations, name)
 
   with concurrent.futures.ThreadPoolExecutor(max_workers) as pool:
-    for key, conformer in pool.map(embed, jobs):
+    for key, conformer in pool.map(embed, prepared):
       _PREFETCHED[key] = conformer
       _PREFETCHED.move_to_end(key)
       while len(_PREFETCHED) > _PREFETCHED_MAX:
