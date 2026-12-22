@@ -147,21 +147,73 @@ def blank_features(L: int, N: int = 1, T: int = 1, eN: int = 1) -> dict:
   }
 
 
+def _non_implicit_bonds(fold_input, protein_chain_map):
+  """Count bonds AF2 cannot represent (accepting implicit linear C-N peptides in topology mode)."""
+  from ..common import folding_input
+
+  bonds = getattr(fold_input, 'bonded_atom_pairs', None) or ()
+  if not bonds:
+    return 0
+  if not getattr(fold_input, 'bonds_are_topology', False):
+    return len(bonds)
+  orders = getattr(fold_input, 'bonded_atom_orders', None)
+  types = getattr(fold_input, 'bonded_atom_types', None)
+  numbering = getattr(fold_input, 'residue_numbering', None) or {}
+  model_num = getattr(fold_input, 'model_residue_numbering', None) or {}
+  index_by_chain = {
+      cid: {int(res): i for i, res in enumerate(nums)}
+      for cid, nums in numbering.items()
+  }
+  bad = 0
+  for i, (left, right) in enumerate(bonds):
+    if orders is not None and str(orders[i]).lower() != 'sing':
+      bad += 1
+      continue
+    if types is not None and str(types[i]).lower() != 'covale':
+      bad += 1
+      continue
+    if left[0] != right[0] or left[0] not in protein_chain_map:
+      bad += 1
+      continue
+    cid = left[0]
+    chain = protein_chain_map[cid]
+    if cid in index_by_chain:
+      li = index_by_chain[cid].get(int(left[1]), -1)
+      ri = index_by_chain[cid].get(int(right[1]), -1)
+    else:
+      li, ri = int(left[1]) - 1, int(right[1]) - 1
+    if not (0 <= li < len(chain.sequence) and 0 <= ri < len(chain.sequence)):
+      bad += 1
+      continue
+    if not folding_input.is_implicit_peptide_bond(
+        (cid, li, left[2]), (cid, ri, right[2]), single=True, standard=True):
+      bad += 1
+      continue
+    if cid in model_num:
+      lo, hi = (li, ri) if li < ri else (ri, li)
+      if int(model_num[cid][hi]) != int(model_num[cid][lo]) + 1:
+        bad += 1
+  return bad
+
+
 def protein_chains(fold_input):
   '''the fold input's protein chains, or a refusal naming what AF2 cannot take.'''
   from ..common import folding_input
 
   rejected = []
   chains = []
+  protein_chain_map = {}
   for chain in fold_input.chains:
     if isinstance(chain, folding_input.ProteinChain):
       chains.append(chain)
+      protein_chain_map[chain.id] = chain
       if getattr(chain, 'ptms', None):
         rejected.append(f'modified residues on chain {chain.id!r}')
     else:
       rejected.append(f'{type(chain).__name__} {chain.id!r}')
-  if getattr(fold_input, 'bonded_atom_pairs', None):
-    rejected.append(f'{len(fold_input.bonded_atom_pairs)} bonded atom pair(s)')
+  bad_bonds = _non_implicit_bonds(fold_input, protein_chain_map)
+  if bad_bonds:
+    rejected.append(f'{bad_bonds} bonded atom pair(s)')
   if rejected:
     raise ValueError(
         'AlphaFold 2 is protein-only and this input carries '

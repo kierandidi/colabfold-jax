@@ -42,7 +42,10 @@ def build_batch(model_name, seq, model_dir=None, templates=None):
 
 
 def _fold_setup(model_name, seq, model_dir=None, templates=None, seed=0,
-                chains=None, bonded_atom_pairs=None, buckets=None, cyclic=None, constraints=()):
+                chains=None, bonded_atom_pairs=None, buckets=None, cyclic=None, constraints=(),
+                user_ccd=None, bonded_atom_types=None, bonded_atom_orders=None,
+                bonds_are_topology=False, crosslinks=(), residue_numbering=None,
+                model_residue_numbering=None):
   """-> (batch, cfg, model_dir). Everything the harnesses need, done once.
 
   `chains` replaces the single protein chain built from `seq`, so the same
@@ -68,10 +71,18 @@ def _fold_setup(model_name, seq, model_dir=None, templates=None, seed=0,
           id='A', sequence=seq, ptms=[], unpaired_msa='', paired_msa='',
           templates=templates or [])],
       rng_seeds=[seed],
-      bonded_atom_pairs=bonded_atom_pairs, constraints=constraints)
+      bonded_atom_pairs=bonded_atom_pairs,
+      user_ccd=user_ccd,
+      bonded_atom_types=bonded_atom_types,
+      bonded_atom_orders=bonded_atom_orders,
+      bonds_are_topology=bonds_are_topology,
+      constraints=constraints,
+      crosslinks=crosslinks,
+      residue_numbering=residue_numbering,
+      model_residue_numbering=model_residue_numbering)
   # the input-time conventions (UNK atoms, MSA caps, atomised residues, leaving-atom modes), as run_alphafold.py
   fold_input = model_features.prepare_input(fold_input, spec)
-  ccd = decoded_ccd.get_ccd()
+  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   # `buckets` is normally None here -- every gate runs the exact token count.
   # Passing one is how a PADDED batch is built, which is what `--buckets` does
   # in every real run and what no L0-L4 cell exercises.

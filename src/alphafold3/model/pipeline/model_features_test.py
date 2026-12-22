@@ -282,14 +282,16 @@ class EmptyTemplateGapTest(absltest.TestCase):
     np.testing.assert_array_equal(batch['template_aatype'], want)
     np.testing.assert_array_equal(batch['template_atom_mask'], mask)
 
-  def test_all_slot_dummy_remains_a_batch_level_fallback(self):
+  def test_all_slot_mode_gaps_uncovered_chains_on_slot_zero(self):
     aatype = np.zeros((4, 2), np.int32)
     mask = np.zeros((4, 2, 24), np.float32)
     mask[0, 0, :4] = 1
     batch = {'template_aatype': aatype.copy(), 'template_atom_mask': mask,
              'asym_id': np.array([1, 2])}
     model_features._empty_template_gap(batch, slots='all')
-    np.testing.assert_array_equal(batch['template_aatype'], aatype)
+    want = aatype.copy()
+    want[0, 1] = 21
+    np.testing.assert_array_equal(batch['template_aatype'], want)
 
   def test_atoms_mode_gaps_every_slot_and_token_without_atoms(self):
     # openfold3 starts every (slot, token) as GAP: a real template keeps what it covers, the rest reads 21
@@ -530,7 +532,6 @@ class ContinuousPolymerBondTest(absltest.TestCase):
         batch['tokens_to_ligand_ligand_bonds:gather_mask'], expected)
 
 
-
 class DnaUnknownRestypeTest(absltest.TestCase):
 
   def test_ccd_restype_unknown_dna_uses_nucleic_unknown_not_protein_unk(self):
@@ -561,6 +562,273 @@ class DnaUnknownRestypeTest(absltest.TestCase):
         out['aatype'],
         [vocab.index('DA'), vocab.index(residue_names.UNK_RNA), vocab.index(residue_names.UNK_RNA)],
     )
+
+
+class CrossModelParityRound2Test(absltest.TestCase):
+
+  def _featurise_apply(self, fold_input, model_name):
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    spec = model_registry.get(model_name)
+    prep = model_features.prepare_input(fold_input, spec)
+    ccd = decoded_ccd.get_ccd(user_ccd=prep.user_ccd)
+    def raw():
+      return featurisation.featurise_input(
+          fold_input=prep, buckets=None, ccd=ccd,
+          **model_registry.featurise_kwargs(spec))
+    batch = raw()[0]
+    return model_features.apply(
+        batch, spec, fold_input=prep, refeaturise=raw,
+        has_msa=model_features.input_has_msa(prep), seed=1)
+
+  def test_chai1_create_msa_feat_over_16_chains_and_excludes_ligands(self):
+    import jax.numpy as jnp
+    from alphafold3.model import features as feat
+    from alphafold3.model.network import featurization
+    # 17 polymer chains (2 tokens each) + 1 ligand chain (asym 18, 2 tokens).
+    # Chains 1..15 have paired hits on rows 1..2; chain 16 has hit on row 1 and
+    # all-GAP on row 2; chain 17 is single-sequence (no homolog rows).
+    n_rows = 3
+    asym = np.repeat(np.arange(1, 19, dtype=np.int32), 2)
+    is_ligand = (asym == 18)
+    rows = np.full((n_rows, asym.size), 31, np.int32)
+    mask = np.zeros((n_rows, asym.size), np.float32)
+    rows[0] = 0
+    rows[0, is_ligand] = 20
+    mask[0] = 1.0
+    for cid in range(1, 16):
+      sel = asym == cid
+      rows[1:, sel] = 3
+      mask[1:, sel] = 1.0
+    rows[1, asym == 16] = 3
+    mask[1, asym == 16] = 1.0
+    rows[2, asym == 16] = 21  # GAP on paired row 2
+    mask[2, asym == 16] = 1.0
+    # Ligand has mask=1 on all rows (default non-AF3_CHAI_LIG_MASK layout)
+    mask[1:, is_ligand] = 1.0
+    msa = feat.MSA(
+        rows=jnp.asarray(rows),
+        mask=jnp.asarray(mask),
+        deletion_matrix=jnp.zeros_like(rows, dtype=jnp.float32),
+        profile=jnp.zeros((asym.size, 31), dtype=jnp.float32),
+        deletion_mean=jnp.zeros((asym.size,), dtype=jnp.float32),
+        num_alignments=jnp.asarray(n_rows),
+        num_paired=jnp.asarray(n_rows),
+    )
+    out = np.asarray(featurization.create_msa_feat(
+        msa, chai1=True, is_ligand=jnp.asarray(is_ligand), asym_id=jnp.asarray(asym)))
+    is_paired = out[:, :, 0]
+    self.assertEqual(float(is_paired[:, asym == 17].sum()), 0.0)
+    self.assertEqual(float(is_paired[2, asym == 16].sum()), 0.0)
+    self.assertEqual(float(is_paired[1, asym == 16].sum()), 2.0)
+    self.assertEqual(float(is_paired[:, is_ligand].sum()), 0.0)
+    self.assertEqual(float(is_paired[0, asym == 15].sum()), 2.0)
+
+  def test_chai1_homomer_preserves_paired_msa_and_pads_with_31(self):
+    from alphafold3.common import folding_input as fi
+    seq = 'ACDEFGH'
+    paired = '>q\nACDEFGH\n>p1\nACDEYGH\n>p2\nGCDEFGR\n'
+    unpaired_a = '>q\nACDEFGH\n>u1\nACDEWGH\n>u2\nMCDEFGH\n'
+    unpaired_b = '>q\nACDEFGH\n'
+    inp = fi.Input(
+        name='chai_homomer', rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence=seq, ptms=(),
+                            paired_msa=paired, unpaired_msa=unpaired_a, templates=()),
+            fi.ProteinChain(id='B', sequence=seq, ptms=(),
+                            paired_msa=paired, unpaired_msa=unpaired_b, templates=()),
+        ],
+    )
+    batch = self._featurise_apply(inp, 'chai1')
+    n_paired = int(batch['num_paired_alignments'])
+    n_rows = int(batch['num_alignments'])
+    self.assertEqual(n_paired, 3)
+    self.assertEqual(n_rows, 5)
+    asym = np.asarray(batch['asym_id'])
+    b_cols = asym == 2
+    np.testing.assert_array_equal(batch['msa'][n_paired:n_rows, b_cols], 31)
+    self.assertFalse(np.asarray(batch['msa_mask'][n_paired:n_rows, b_cols]).any())
+
+  def test_chai1_protein_nucleic_has_no_duplicate_query_row(self):
+    from alphafold3.common import folding_input as fi
+    inp = fi.Input(
+        name='chai_prot_nuc', rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence='ACDEFGH', ptms=(),
+                            paired_msa='',
+                            unpaired_msa='>q\nACDEFGH\n>h1\nACDEYGH\n>h2\nGCDEFGR\n',
+                            templates=()),
+            fi.DnaChain(id='B', sequence='ACGT', modifications=()),
+            fi.RnaChain(id='C', sequence='ACGU', modifications=(), unpaired_msa=''),
+        ],
+    )
+    batch = self._featurise_apply(inp, 'chai1')
+    live = np.flatnonzero(np.asarray(batch['msa_mask']).any(-1))
+    self.assertEqual(len(live), 3)
+    asym = np.asarray(batch['asym_id'])
+    nuc = (asym == 2) | (asym == 3)
+    np.testing.assert_array_equal(batch['msa'][1:3, nuc], 31)
+    self.assertFalse(np.asarray(batch['msa_mask'][1:3, nuc]).any())
+
+  def test_input_has_msa_requires_non_query_protein_homolog(self):
+    from alphafold3.common import folding_input as fi
+    rna_only = fi.Input(name='t', rng_seeds=(1,), chains=[
+        fi.ProteinChain(id='A', sequence='ACDEF', ptms=(), unpaired_msa='', paired_msa='', templates=()),
+        fi.RnaChain(id='R', sequence='ACGUA', modifications=(),
+                    unpaired_msa='>q\nACGUA\n>h\nACGAA\n'),
+    ])
+    dup_query = fi.Input(name='t', rng_seeds=(1,), chains=[
+        fi.ProteinChain(id='A', sequence='ACDEF', ptms=(),
+                        unpaired_msa='>q\nACDEF\n>q2\nACaDEF\n>gap\n-----\n',
+                        paired_msa='', templates=()),
+    ])
+    real_hit = fi.Input(name='t', rng_seeds=(1,), chains=[
+        fi.ProteinChain(id='A', sequence='ACDEF', ptms=(),
+                        unpaired_msa='>q\nACDEF\n>h\nACDEY\n',
+                        paired_msa='', templates=()),
+    ])
+    self.assertFalse(model_features.input_has_msa(rna_only))
+    self.assertFalse(model_features.input_has_msa(dup_query))
+    self.assertTrue(model_features.input_has_msa(real_hit))
+
+  def test_intellifold2_modified_restype_preserves_nucleic_profiles(self):
+    from alphafold3.common import folding_input as fi
+    inp = fi.Input(
+        name='if2_mod_nuc', rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence='MACDEF', ptms=(('MSE', 1),),
+                            paired_msa='',
+                            unpaired_msa='>q\nMACDEF\n>h1\nLACDEF\n>h2\nIACDEF\n',
+                            templates=()),
+            fi.DnaChain(id='B', sequence='ACGT', modifications=(('5CM', 2),)),
+            fi.RnaChain(id='C', sequence='ACGU', modifications=(('PSU', 4),), unpaired_msa=''),
+        ],
+    )
+    batch = self._featurise_apply(inp, 'intellifold2')
+    asym = np.asarray(batch['asym_id'])
+    prof = np.asarray(batch['profile'])
+    # Unmodified DNA/RNA tokens must remain 100% query one-hot (0% GAP=21),
+    # not diluted by the 3-row protein MSA.
+    dna_unmod = np.flatnonzero((asym == 2) & (np.asarray(batch['residue_index']) == 1))
+    rna_unmod = np.flatnonzero((asym == 3) & (np.asarray(batch['residue_index']) == 1))
+    self.assertEqual(float(prof[dna_unmod, 21].max()), 0.0)
+    self.assertEqual(float(prof[rna_unmod, 21].max()), 0.0)
+    self.assertAlmostEqual(float(prof[dna_unmod].max()), 1.0)
+    self.assertAlmostEqual(float(prof[rna_unmod].max()), 1.0)
+    # Modified 5CM ('C' -> CYS=4) and PSU ('U' -> UNK=20) keep depth-1 one-hot.
+    dna_mod = np.flatnonzero((asym == 2) & (np.asarray(batch['residue_index']) == 2))
+    rna_mod = np.flatnonzero((asym == 3) & (np.asarray(batch['residue_index']) == 4))
+    np.testing.assert_allclose(prof[dna_mod, 4], 1.0)
+    np.testing.assert_allclose(prof[rna_mod, 20], 1.0)
+    # Modified protein MSE (MET=12) retains its 3-row protein MSA profile.
+    prot_mod = np.flatnonzero((asym == 1) & (np.asarray(batch['residue_index']) == 1))
+    np.testing.assert_allclose(prof[prot_mod, 12], 1.0 / 3.0, atol=1e-5)
+
+  def test_of3_entity_keys_separate_dna_and_rna_and_ligand_numbering(self):
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import chemical_components
+    inp = fi.Input(
+        name='of3_dna_rna', rng_seeds=(1,),
+        chains=[
+            fi.DnaChain(id='B', sequence='ACGACG', modifications=()),
+            fi.RnaChain(id='C', sequence='ACGACG', modifications=(), unpaired_msa=''),
+            fi.Ligand(id='L', ccd_ids=('ZN', 'NAG'), smiles=None),
+        ],
+        residue_numbering={'L': (10, 20)},
+    )
+    keys = model_features._entity_keys(inp, 'letters')
+    self.assertNotEqual(keys['B'], keys['C'])
+    ccd = chemical_components.Ccd()
+    self.assertEqual(model_features._ligand_atom_element(inp, ccd, ('L', 10, 'ZN')), 'ZN')
+    self.assertEqual(model_features._ligand_atom_element(inp, ccd, ('L', 20, 'C1')), 'C')
+    self.assertIsNone(model_features._ligand_atom_element(inp, ccd, ('L', 1, 'ZN')))
+
+  def test_cyclic_period_all_skips_ligands(self):
+    batch = {
+        'asym_id': np.array([1, 1, 1, 2, 2, 0]),
+        'residue_index': np.array([1, 2, 3, 1, 1, 0]),
+        'is_protein': np.array([1, 1, 1, 0, 0, 0]),
+        'is_rna': np.zeros(6, np.int32),
+        'is_dna': np.zeros(6, np.int32),
+        'is_ligand': np.array([0, 0, 0, 1, 1, 0]),
+    }
+    model_features.cyclic_period(batch, chains=True)
+    np.testing.assert_array_equal(batch['cyclic_period'], [3, 3, 3, 0, 0, 0])
+
+  def test_pair_raw_hits_by_species_handles_equal_depth_mixed_species(self):
+    from alphafold3.common import folding_input as fi
+    msa_a = '>q\nACDEF\n>tr|A1|SYN_HUMAN\nACDEY\n>tr|A2|SYN_CAEEL\nGCDEF\n'
+    msa_b = '>q\nMKVLA\n>tr|B1|SYN_CAEEL\nMKVLG\n>tr|B2|SYN_HUMAN\nMKVLS\n'
+    inp = fi.Input(
+        name='equal_depth_raw', rng_seeds=(1,),
+        chains=[
+            fi.ProteinChain(id='A', sequence='ACDEF', ptms=(),
+                            paired_msa=msa_a, unpaired_msa='', templates=()),
+            fi.ProteinChain(id='B', sequence='MKVLA', ptms=(),
+                            paired_msa=msa_b, unpaired_msa='', templates=()),
+        ],
+    )
+    out = model_features._pair_raw_hits_by_species(inp)
+    a_lines = out.chains[0].paired_msa.splitlines()
+    b_lines = out.chains[1].paired_msa.splitlines()
+    # Every paired homolog row must now align the same species across A and B.
+    self.assertEqual(len(a_lines), len(b_lines))
+    for ha, hb in zip(a_lines[2::2], b_lines[2::2]):
+      self.assertEqual(ha.split('_')[-1], hb.split('_')[-1])
+
+  def test_fold_check_setup_forwards_user_ccd_and_bond_types(self):
+    import importlib.util
+    import pathlib
+    from alphafold3.common import folding_input as fi
+    repo_root = pathlib.Path(__file__).resolve().parents[4]
+    spec = importlib.util.spec_from_file_location(
+        'fold_check', repo_root / 'dev' / 'oracles' / 'fold_check.py')
+    fold_check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fold_check)
+    user_ccd = (
+        'data_ZMY99\n'
+        '_chem_comp.id ZMY99\n'
+        '_chem_comp.name ZMY99\n'
+        '_chem_comp.type non-polymer\n'
+        '_chem_comp.formula "C O"\n'
+        '_chem_comp.mon_nstd_parent_comp_id ?\n'
+        '_chem_comp.pdbx_synonyms ?\n'
+        '_chem_comp.formula_weight 28.01\n'
+        'loop_\n'
+        '_chem_comp_atom.comp_id\n'
+        '_chem_comp_atom.atom_id\n'
+        '_chem_comp_atom.type_symbol\n'
+        '_chem_comp_atom.charge\n'
+        '_chem_comp_atom.pdbx_leaving_atom_flag\n'
+        '_chem_comp_atom.pdbx_aromatic_flag\n'
+        '_chem_comp_atom.pdbx_stereo_config\n'
+        '_chem_comp_atom.pdbx_model_Cartn_x_ideal\n'
+        '_chem_comp_atom.pdbx_model_Cartn_y_ideal\n'
+        '_chem_comp_atom.pdbx_model_Cartn_z_ideal\n'
+        'ZMY99 C1 C 0 N N N 0.0 0.0 0.0\n'
+        'ZMY99 O1 O 0 N N N 1.2 0.0 0.0\n'
+        'loop_\n'
+        '_chem_comp_bond.comp_id\n'
+        '_chem_comp_bond.atom_id_1\n'
+        '_chem_comp_bond.atom_id_2\n'
+        '_chem_comp_bond.value_order\n'
+        '_chem_comp_bond.pdbx_aromatic_flag\n'
+        'ZMY99 C1 O1 DOUB N\n'
+    )
+    chains = [
+        fi.ProteinChain(id='A', sequence='ACDH', ptms=(),
+                        unpaired_msa='', paired_msa='', templates=()),
+        fi.Ligand(id='L', ccd_ids=('ZMY99',), smiles=None),
+        fi.Ligand(id='Z', ccd_ids=('ZN',), smiles=None),
+    ]
+    bonds = ((('A', 2, 'SG'), ('L', 1, 'C1')), (('A', 4, 'NE2'), ('Z', 1, 'ZN')))
+    batch, _, _ = fold_check._fold_setup(
+        'protenix2', None, chains=chains, bonded_atom_pairs=bonds,
+        bonded_atom_types=('covale', 'metalc'), bonded_atom_orders=('sing', 'sing'),
+        user_ccd=user_ccd, seed=1)
+    mask = batch['tokens_to_polymer_ligand_bonds:gather_mask'].all(axis=1)
+    self.assertEqual(int(mask.sum()), 1)
+
 
 if __name__ == '__main__':
   absltest.main()

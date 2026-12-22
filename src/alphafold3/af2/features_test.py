@@ -115,6 +115,44 @@ class FromAf3BatchScopeTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'modified residue'):
       af2_features.from_af3_batch(batch)
 
+  @parameterized.named_parameters(
+      ('topology_linear_authored', True, ((('A', 3, 'C'), ('A', 6, 'N')),),
+       ('covale',), ('sing',), {'A': (3, 6, 9)}, {'A': (1, 2, 3)}, True),
+      ('topology_reversed_endpoints', True, ((('A', 6, 'N'), ('A', 3, 'C')),),
+       ('covale',), ('sing',), {'A': (3, 6, 9)}, {'A': (1, 2, 3)}, True),
+      ('non_topology_rejects_peptide', False, ((('A', 1, 'C'), ('A', 2, 'N')),),
+       ('covale',), ('sing',), None, None, False),
+      ('topology_model_gap_rejected', True, ((('A', 6, 'C'), ('A', 9, 'N')),),
+       ('covale',), ('sing',), {'A': (3, 6, 9)}, {'A': (1, 2, 5)}, False),
+      ('topology_double_order_rejected', True, ((('A', 1, 'C'), ('A', 2, 'N')),),
+       ('covale',), ('doub',), None, None, False),
+      ('topology_disulfide_rejected', True, ((('A', 1, 'SG'), ('A', 3, 'SG')),),
+       ('covale',), ('sing',), None, None, False),
+      ('topology_cycle_rejected', True, ((('A', 3, 'C'), ('A', 1, 'N')),),
+       ('covale',), ('sing',), None, None, False),
+  )
+  def test_topology_bonds_policy(
+      self, bonds_are_topology, pairs, types, orders, numbering, model_num, accepted):
+    fi = folding_input.Input(
+        name='af2_topology_bonds',
+        rng_seeds=(1,),
+        chains=[folding_input.ProteinChain(
+            id='A', sequence='ACA', ptms=(),
+            unpaired_msa='', paired_msa='', templates=())],
+        bonded_atom_pairs=pairs,
+        bonded_atom_types=types,
+        bonded_atom_orders=orders,
+        bonds_are_topology=bonds_are_topology,
+        residue_numbering=numbering,
+        model_residue_numbering=model_num,
+    )
+    if accepted:
+      chains = af2_features.protein_chains(fi)
+      self.assertLen(chains, 1)
+    else:
+      with self.assertRaisesRegex(ValueError, 'bonded atom pair'):
+        af2_features.protein_chains(fi)
+
 
 if __name__ == '__main__':
   absltest.main()

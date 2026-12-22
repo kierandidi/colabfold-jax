@@ -727,138 +727,264 @@ def _authored_residue_id(fold_input, chain, position):
 
 
 def _chai_msa(batch, fold_input):
-  """chai-1's MSA inputs where AF3's differ, once any chain has an alignment.
+  """chai-1's MSA inputs where AF3's differ, once any protein chain has an alignment.
 
-  A protein chain with an alignment: chai counts the classes of its MSA rows, deduplicated by their tokens, in the
-  MSA's uint8 dtype, so each count wraps at 256 before it is normalised by their sum (MSAProfileGenerator's
-  scatter_add); its deletion mean is over the same rows. AF3's profile is the true frequency over the undeduplicated
-  unpaired rows: on mono825's 10128-row MSA the two correlate 0.44, and native's in place of ours takes s_init from
-  corr 0.952 to 0.970 against native's.
-
-  Every other polymer chain is chai's single-sequence context: its sequence string (a modification written "(CCD)")
-  through the protein a3m tokeniser, so a DNA A/C/G/T reads ALA/CYS/GLY/THR, as the query row and as a one-hot profile,
-  and no other row (masked). AF3 gives it its own classes and real gap rows. Ligands keep create_msa_feat's handling.
-  Token-identical rows are then masked, as chai drops them.
+  Mirrors chai-lab's per-chain table construction (chaiServerTable when any protein chain carries paired rows, else
+  the a3m route), per-source quota + numpy 1.26 introsort (chaiParse), and cross-chain key join + row deduplication
+  (pair_and_merge_msas / chaiJoin). Each chain's profile and deletion mean come from its own deduplicated rows
+  counted in chai's uint8 dtype (wrapping at 256). Unaligned polymer chains get chai's single-sequence context
+  tokenised through the protein a3m table; missing cells in joined rows are padded with class 31 (mask=False,
+  deletion=0).
   """
-  import string
   from alphafold3.common import folding_input as fi
+  from alphafold3.constants import chai1_esm_letters
   from alphafold3.constants import residue_names
   from alphafold3.data import parsers
 
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
+  real = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
+  lig_mask = np.asarray(batch['is_ligand']).astype(bool).reshape(-1) & real
+  n_tok = asym.size
+  pad_cls = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP    # 31
+  unk_cls = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(residue_names.UNK)  # 20
+  n_cls = np.asarray(batch['profile']).shape[-1]
   profile = np.array(batch['profile'], np.float32)
   del_mean = np.array(batch['deletion_mean'], np.float32)
-  msa, mask, dele = np.array(batch['msa']), np.array(batch['msa_mask']), np.array(batch['deletion_matrix'])
-  # chai's colabfold reader: a UniRef* header is UNIREF90 (2), anything else BFD_UNICLUST (0); matched to our rows by
-  # their residues on the chain's columns, first a3m occurrence wins
-  source = np.full(msa.shape[0], 2, np.int32)
-  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
-  to_cls = {c: vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(c, residue_names.UNK)) for c in string.ascii_uppercase}
-  to_cls['-'] = vocab.index(residue_names.GAP)
   asym_of = _chain_asym_ids(batch, fold_input)
+
+  def _parse_recs(a3m):
+    seqs, descs = parsers.parse_fasta(a3m or '')
+    return [(d, r) for r, d in zip(seqs, descs) if r]
+
+  def _is_all_gap(seq):
+    return not any(c.isupper() for c in seq)
+
+  quota = {'uniref90': 10000, 'bfd_uniclust': 1000000, 'query': 1000000}
+  priority = {'query': -1, 'uniref90': 0, 'bfd_uniclust': 2}
+  source_int = {'bfd_uniclust': 0, 'mgnify': 1, 'uniref90': 2, 'uniprot': 3, 'query': 4}
+
+  server_route = any(
+      isinstance(c, fi.ProteinChain) and len(_parse_recs(c.paired_msa)) > 1
+      for c in fold_input.chains
+  )
+
+  key_ids = {}
+  contexts = []   # (sel, tok(D,W), dele(D,W), keys(D,), srcs(D,), is_polymer)
+  any_aligned = False
+
   for chain in fold_input.chains:
     group = asym_of.get(str(chain.id))
-    sel = np.flatnonzero(asym == group) if group is not None else np.array([], int)
+    sel = np.flatnonzero(real & (asym == group)) if group is not None else np.array([], int)
     if isinstance(chain, fi.Ligand) or not sel.size:
       continue
     col = _chain_sequence_indices(fold_input, chain, resi[sel])
-    rows, heads = [], []
+    table = []
     if isinstance(chain, fi.ProteinChain):
-      for a3m in (chain.paired_msa, chain.unpaired_msa):
-        seqs, descs = parsers.parse_fasta(a3m or '')
-        rows += [r for r in seqs if r]
-        heads += [d for r, d in zip(seqs, descs) if r]
-    if len(rows) > 1:
-      # chai's per-source quota (parse_aligned_pqt_to_msa_context): at most 9999 UNIREF90 rows, BFD_UNICLUST unlimited
-      uniref = np.cumsum([h.startswith('UniRef') for h in heads[1:]])
-      kept = [0] + [i + 1 for i, h in enumerate(heads[1:]) if not h.startswith('UniRef') or uniref[i] <= _CHAI_UNIREF_QUOTA]
-      rows, heads = [rows[i] for i in kept], [heads[i] for i in kept]
-      cols = sel[np.sort(np.unique(resi[sel], return_index=True)[1])]   # first token of each residue
-      want = {}
-      for r, h in zip(rows[1:], heads[1:]):
-        key = bytes(to_cls.get(c, vocab.index(residue_names.UNK)) for c in r if not c.islower())
-        want.setdefault(key, 2 if h.startswith('UniRef') else 0)
-      n_paired = int(np.asarray(batch.get('num_paired_alignments', 0)))
-      for k in np.flatnonzero(mask[:, cols].any(-1))[1:]:
-        hit = want.get(bytes(msa[k, cols].astype(np.uint8)))
-        if hit is not None and (msa[k, cols] != to_cls['-']).any():
-          source[k] = hit
-        elif hit is None and k >= n_paired and len(kept) < len(uniref) + 1:
-          mask[k, cols] = False                     # a UniRef row past the quota
-    if len(rows) > 1:
-      tok, dl = _chai_tokenise([chain.sequence] + rows)
-      _, keep = np.unique(tok, axis=0, return_index=True)
-      keep = np.sort(keep)
-      tok, dl = tok[keep], dl[keep]
-      counts = np.stack([(tok == c).sum(0) for c in range(profile.shape[-1])], -1) % 256
-      profile[sel] = (counts / np.maximum(counts.sum(-1, keepdims=True), 1))[col]
-      del_mean[sel] = dl.mean(0)[col]
+      p_recs = _parse_recs(chain.paired_msa)
+      u_recs = _parse_recs(chain.unpaired_msa)
+      if u_recs or len(p_recs) >= 2:
+        if server_route:
+          if not p_recs:
+            p_recs = [('query', chain.sequence)]
+          rows_raw, row_keys, paired_seqs = [], [], set()
+          for idx, (h, r) in enumerate(p_recs):
+            if _is_all_gap(r):
+              continue
+            rows_raw.append((h, r))
+            row_keys.append(str(idx))
+            paired_seqs.add(r)
+          for h, r in u_recs[1:]:
+            if _is_all_gap(r) or r in paired_seqs:
+              continue
+            rows_raw.append((h, r))
+            row_keys.append('')
+          for idx, ((h, r), k) in enumerate(zip(rows_raw, row_keys)):
+            src = 'query' if idx == 0 else ('uniref90' if h.startswith('UniRef') else 'bfd_uniclust')
+            table.append((r, src, k))
+        else:
+          for idx, (h, r) in enumerate(u_recs):
+            if idx > 0 and _is_all_gap(r):
+              continue
+            src = 'query' if idx == 0 else ('uniref90' if h.startswith('UniRef') else 'bfd_uniclust')
+            table.append((r, src, ''))
+
+    aligned = False
+    if table:
+      grouped = []
+      for name in sorted({r[1] for r in table}):
+        grouped += [r for r in table if r[1] == name][:quota.get(name, 1000000) - 1]
+      order = _np126_argsort([priority.get(r[1], 5) for r in grouped])
+      parsed = [grouped[k] for k in order]
+      all_tok, all_del = _chai_tokenise([chain.sequence] + [r[0] for r in parsed])
+      q_tok, c_tok, c_del = all_tok[0], all_tok[1:], all_del[1:]
+      if (c_tok != q_tok).any():
+        aligned = True
+        any_aligned = True
+        col_c = np.minimum(col, c_tok.shape[1] - 1)
+        m_tok = c_tok[:, col_c]
+        m_del = c_del[:, col_c]
+        m_keys = np.array(
+            [-1 if not r[2] else key_ids.setdefault(r[2], len(key_ids)) for r in parsed],
+            dtype=np.int64,
+        )
+        m_srcs = np.array([source_int.get(r[1], 4) for r in parsed], dtype=np.int32)
+        contexts.append((sel, m_tok, m_del, m_keys, m_srcs, True))
+
+    if not aligned:
+      mods = dict((pos, ccd) for ccd, pos in
+                  (chain.ptms if isinstance(chain, fi.ProteinChain) else chain.modifications))
+      # chai-lab tokenises a chain with no alignment from its entity sequence, one letter a residue: a modified one is
+      # gemmi's letter for its code, else X (chai_lab 0.6.1 all_atom_entity_data.py:85-87, sequence.py:55-72)
+      text = ''.join(chai1_esm_letters.esm_letter(mods[i + 1]) if i + 1 in mods else c
+                     for i, c in enumerate(chain.sequence))
+      q = _chai_tokenise([text])[0][0]
+      q_sel = q[np.minimum(col, q.size - 1)]
+      contexts.append((
+          sel,
+          q_sel[None, :],
+          np.zeros((1, sel.size), np.int64),
+          np.array([-1], np.int64),
+          np.array([4], np.int32),
+          True,
+      ))
+
+  if not any_aligned:
+    return batch
+
+  # A ligand chain's own 1-row UNK context (chai_msa.h:167-178)
+  for g in np.unique(asym[lig_mask]):
+    sel = np.flatnonzero(lig_mask & (asym == g))
+    contexts.append((
+        sel,
+        np.full((1, sel.size), unk_cls, np.int64),
+        np.zeros((1, sel.size), np.int64),
+        np.array([-1], np.int64),
+        np.array([4], np.int32),
+        False,
+    ))
+
+  # Profile and deletion mean per chain (own deduplicated rows, uint8-wrapped counts)
+  for sel, m_tok, m_del, _, _, is_poly in contexts:
+    if not is_poly:
+      profile[sel] = np.eye(n_cls, dtype=np.float32)[unk_cls]
+      del_mean[sel] = 0
       continue
-    mods = dict((pos, ccd) for ccd, pos in
-                (chain.ptms if isinstance(chain, fi.ProteinChain) else chain.modifications))
-    # chai-lab tokenises a chain with no alignment from its entity sequence, one letter a residue: a modified one is
-    # gemmi's letter for its code, else X (chai_lab 0.6.1 all_atom_entity_data.py:85-87, sequence.py:55-72)
-    from alphafold3.constants import chai1_esm_letters
-    text = ''.join(chai1_esm_letters.esm_letter(mods[i + 1]) if i + 1 in mods else c
-                   for i, c in enumerate(chain.sequence))
-    query = _chai_tokenise([text])[0][0]
-    q = query[np.minimum(col, query.size - 1)]
-    msa[0, sel], msa[1:, sel], mask[1:, sel], dele[:, sel] = q, 31, False, 0
-    profile[sel] = np.eye(profile.shape[-1], dtype=np.float32)[q]
-    del_mean[sel] = 0
+    if m_tok.shape[0] == 1:
+      profile[sel] = np.eye(n_cls, dtype=np.float32)[m_tok[0]]
+      del_mean[sel] = 0
+      continue
+    _, keep = np.unique(m_tok, axis=0, return_index=True)
+    keep = np.sort(keep)
+    tok_u, del_u = m_tok[keep], m_del[keep]
+    counts = np.stack([(tok_u == c).sum(0) for c in range(n_cls)], -1) % 256
+    profile[sel] = counts / np.maximum(counts.sum(-1, keepdims=True), 1)
+    del_mean[sel] = del_u.mean(0)
+
+  # chaiJoin: pair_and_merge_msas + drop_duplicates (chai_pool.h:232-322)
+  full_depth, max_paired = 16384, 8192
+  query_ukey = (-999, -999)
+  ukeys_all, orders_all = [], []
+  for _, m_tok, _, m_keys, _, _ in contexts:
+    depth = m_tok.shape[0]
+    by_key = {}
+    if depth > 1:
+      edits = (m_tok[1:] != m_tok[0]).sum(axis=1)
+      for r in range(1, depth):
+        k = int(m_keys[r])
+        if k >= 0:
+          by_key.setdefault(k, []).append((int(edits[r - 1]), r))
+    rank_of = {}
+    for k, items in by_key.items():
+      idx = sorted(range(len(items)), key=lambda i: items[i][0])
+      for i, r_idx in enumerate(idx):
+        rank_of[items[i][1]] = (k, r_idx)
+    ukey_map = {query_ukey: 0}
+    ord_list = [query_ukey]
+    for r in range(1, depth):
+      if int(m_keys[r]) < 0:
+        continue
+      u = rank_of[r]
+      if u not in ukey_map:
+        ord_list.append(u)
+      ukey_map[u] = r
+    ukeys_all.append(ukey_map)
+    orders_all.append(ord_list)
+
+  n_msas = sum(1 for _, m_tok, _, _, _, _ in contexts if m_tok.shape[0] > 1)
+  counts_u, seen_u = {}, []
+  for ord_list in orders_all:
+    for u in ord_list:
+      if u not in counts_u:
+        seen_u.append(u)
+        counts_u[u] = 0
+      counts_u[u] += 1
+  selected = [u for u in seen_u if counts_u[u] >= n_msas][:max_paired]
+
+  row_lists = []
+  joined_depth = 0
+  for (_, m_tok, _, _, _, _), ukey_map in zip(contexts, ukeys_all):
+    rows_c = [ukey_map.get(u, -1) for u in selected]
+    used = set(rows_c)
+    rows_c.extend(r for r in range(m_tok.shape[0]) if r not in used)
+    rows_c = rows_c[:full_depth]
+    row_lists.append(rows_c)
+    joined_depth = max(joined_depth, len(rows_c))
+
+  tok_j = np.full((joined_depth, n_tok), pad_cls, np.int32)
+  del_j = np.zeros((joined_depth, n_tok), np.int32)
+  mask_j = np.zeros((joined_depth, n_tok), bool)
+  src_j = np.full((joined_depth, n_tok), 4, np.int32)
+  for (sel, m_tok, m_del, _, m_srcs, _), rows_c in zip(contexts, row_lists):
+    if not rows_c:
+      continue
+    r_arr = np.asarray(rows_c, np.int64)
+    valid = r_arr >= 0
+    if not valid.any():
+      continue
+    dst = np.flatnonzero(valid)
+    src_r = r_arr[valid]
+    tok_j[np.ix_(dst, sel)] = m_tok[src_r]
+    del_j[np.ix_(dst, sel)] = m_del[src_r]
+    mask_j[np.ix_(dst, sel)] = True
+    src_j[np.ix_(dst, sel)] = m_srcs[src_r][:, None]
+
+  # chai drops token-identical rows of the joined MSA, keeping the first occurrence in order
+  _, first = np.unique(tok_j, axis=0, return_index=True)
+  keep = np.sort(first)
+  tok_j = tok_j[keep]
+  del_j = del_j[keep]
+  mask_j = mask_j[keep]
+  src_j = src_j[keep]
+  n_live = tok_j.shape[0]
+  n_paired = int(np.sum(keep < len(selected)))
+
+  # native also masks ligand rows 1.., but our MSA module then moved minisog's riboflavin 1.4 -> 4.5 A: opt-in
+  lig = np.flatnonzero(lig_mask)
+  if lig.size and not os.environ.get('AF3_CHAI_LIG_MASK'):
+    mask_j[1:, lig] = True
+
+  source = np.full(n_live, 4, np.int32)
+  poly_live = mask_j & (~lig_mask[None, :])
+  for r in range(1, n_live):
+    cols_r = np.flatnonzero(poly_live[r])
+    if cols_r.size:
+      source[r] = src_j[r, cols_r[0]]
+
+  rows = max(n_live, np.asarray(batch['msa']).shape[0])
+  pad_fn = lambda x, v: np.concatenate([x, np.full((rows - n_live,) + x.shape[1:], v, x.dtype)]) if rows > n_live else x
+  dt = np.asarray(batch['deletion_matrix']).dtype
+  lim = np.iinfo(dt).max if np.issubdtype(dt, np.integer) else np.inf
+  batch['msa'] = pad_fn(tok_j, pad_cls).astype(np.asarray(batch['msa']).dtype)
+  batch['msa_mask'] = pad_fn(mask_j, False).astype(np.asarray(batch['msa_mask']).dtype)
+  batch['deletion_matrix'] = pad_fn(np.minimum(del_j, lim), 0).astype(dt)
+  batch['msa_source'] = pad_fn(source, 4).astype(np.int32)
   batch['profile'] = profile.astype(np.asarray(batch['profile']).dtype)
   batch['deletion_mean'] = del_mean.astype(np.asarray(batch['deletion_mean']).dtype)
-  # a ligand token is UNK in chai's query row and masked padding in every other row, so the a3m's own query copy
-  # differs from row 0 there and survives the dedupe below whenever the input has a ligand
-  lig = np.flatnonzero(np.asarray(batch['is_ligand']).astype(bool).reshape(-1) & np.asarray(batch['seq_mask']).astype(bool).reshape(-1))
-  if lig.size:
-    msa[0, lig] = vocab.index(residue_names.UNK)
-    msa[1:, lig] = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
-    # native also masks these cells, but our MSA module then moved minisog's riboflavin 1.4 -> 4.5 A from native: opt-in
-    if os.environ.get('AF3_CHAI_LIG_MASK'):
-      mask[1:, lig] = False
-    profile[lig] = np.eye(profile.shape[-1], dtype=np.float32)[vocab.index(residue_names.UNK)]   # its 1-row context
-    batch['profile'] = profile.astype(np.asarray(batch['profile']).dtype)
-  # each chain's unpaired rows in chai's order (_chai_unpaired_order), when two or more chains have them: the rows
-  # past the paired block are the chains' unpaired rows side by side, in a3m order
-  n_paired = int(np.asarray(batch.get('num_paired_alignments', 1)))
-  n_rows = int(np.asarray(batch.get('num_alignments', msa.shape[0])))
-  per_chain = []
-  for chain in fold_input.chains:
-    group = asym_of.get(str(chain.id))
-    sel = np.flatnonzero(asym == group) if group is not None else np.array([], int)
-    if isinstance(chain, fi.ProteinChain) and sel.size and mask[n_paired:n_rows][:, sel].any():
-      per_chain.append((sel, chain))
-  if len(per_chain) > 1:
-    for sel, chain in per_chain:
-      order = _chai_unpaired_order(chain)
-      live = len(order)
-      # past its own rows a chain's block is gap padding (AF3 pads the shorter chains); our rows must be chai's
-      pad = (msa[n_paired + live:n_rows][:, sel] == residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(
-          residue_names.GAP)).all()
-      if n_paired + live > n_rows or not pad:
-        continue                      # not chai's rows (a quota or dedupe edge): leave the a3m order
-      # a chain whose every unpaired row repeats a paired one has none left (order empty): chai pads its whole
-      # unpaired block, as it does any chain shorter than the deepest (pair_and_merge_msas -> merge_main_msas_by_chain)
-      src_rows = n_paired + np.asarray(order, dtype=np.int64)
-      dst_rows = n_paired + np.arange(live)
-      for arr in (msa, mask, dele):
-        block = arr[src_rows][:, sel].copy()
-        arr[np.ix_(dst_rows, sel)] = block
-      # a chain with fewer unpaired rows than the deepest: chai pads its cells (MSAContext.pad) -- the pad
-      # class, masked, no deletion -- where AF3 writes live gap cells
-      pad_rows = np.arange(n_paired + live, n_rows)
-      msa[np.ix_(pad_rows, sel)] = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
-      mask[np.ix_(pad_rows, sel)] = False
-      dele[np.ix_(pad_rows, sel)] = 0
-  source[0] = 4                       # MSADataSource.QUERY, as create_msa_feat reads row 0 anyway
-  # chai drops token-identical rows of the joined MSA (AF3 keeps the paired and the unpaired query, and duplicates)
-  live = np.flatnonzero(mask.any(-1))
-  _, first = np.unique(msa[live], axis=0, return_index=True)
-  mask[np.setdiff1d(live, live[first])] = False
-  batch['msa'], batch['msa_mask'], batch['deletion_matrix'] = msa, mask, dele
-  batch['msa_source'] = source
+  if 'num_alignments' in batch:
+    batch['num_alignments'] = np.asarray(n_live, np.asarray(batch['num_alignments']).dtype)
+  batch['num_paired_alignments'] = np.asarray(
+      n_paired, np.asarray(batch.get('num_paired_alignments', np.int32(0))).dtype)
   return batch
 
 
@@ -899,7 +1025,14 @@ def _empty_template_gap(batch, gap_index=21, slots='first'):
     if aatype.shape[0]:
       batch['template_aatype'] = np.where(mask.any(-1), aatype, gap_index).astype(aatype.dtype)
     return
-  if slots == 'first' and aatype.shape[0] and 'asym_id' in batch:
+  if not aatype.shape[0]:
+    return
+  if slots == 'all' and not mask.any():
+    aatype = aatype.copy()
+    aatype[:] = gap_index
+    batch['template_aatype'] = aatype
+    return
+  if slots in ('first', 'all') and 'asym_id' in batch:
     asym = np.asarray(batch['asym_id'])
     aatype = aatype.copy()
     for chain in np.unique(asym):
@@ -907,13 +1040,10 @@ def _empty_template_gap(batch, gap_index=21, slots='first'):
         aatype[0, asym == chain] = gap_index
     batch['template_aatype'] = aatype
     return
-  if not aatype.shape[0] or mask.any():
+  if mask.any():
     return                                  # no slots, or a real template
   aatype = aatype.copy()
-  if slots == 'all':
-    aatype[:] = gap_index
-  else:
-    aatype[0] = gap_index
+  aatype[0] = gap_index
   batch['template_aatype'] = aatype
 
 
@@ -1201,30 +1331,9 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
   chains = [i for i, group in groups.items() if (real & (asym == group)).any()]
   seqs = {}
   for i in chains:
-    c = fold_input.chains[i]
-    if not isinstance(c, fi.ProteinChain):
-      continue
-    paired = parsers.parse_fasta(c.paired_msa or '')[0][1:]
-    unpaired = parsers.parse_fasta(c.unpaired_msa or '')[0][1:]
-    if not paired and not unpaired:
-      continue
-    seen, rows = set(), []
-    # the CSV's query row is the chain sequence as typed (a modified position keeps its letter)
-    typed = getattr(c, '_sequence', c.sequence)
-    # with a pair a3m, boltz's compute_msa keys the CSV's query 0 too (`keys = [idx for idx, s in enumerate(paired)]`),
-    # so the query pairs across chains as a row of its own after row 0 (vendor_native_parity boltz2 paired_msa: 26
-    # paired rows, ours 25 without it)
-    for key, line in ([(0 if paired else None, typed)] + [(k + 1, r) for k, r in enumerate(paired)]
-                      + [(None, r) for r in unpaired]):
-      line = line.strip()
-      flat = line.replace('-', '').upper()
-      if not line or flat in seen:
-        continue
-      seen.add(flat)
-      rows.append((key, line))
-      if len(rows) >= max_seqs:
-        break
-    seqs[i] = rows
+    rows = _boltz_chain_seqs(fold_input.chains[i], max_seqs)
+    if rows:
+      seqs[i] = rows
   # construct_paired_msa
   taxonomy = {}
   for i in chains:
@@ -2107,9 +2216,14 @@ def _ligand_atom_element(fold_input, ccd, end):
   if not isinstance(chain, fi.Ligand):
     return None
   if chain.ccd_ids:
-    if not 0 < int(end[1]) <= len(chain.ccd_ids):
+    nums = (getattr(fold_input, 'residue_numbering', None) or {}).get(chain.id)
+    if nums is not None:
+      pos = next((i for i, n in enumerate(nums) if int(n) == int(end[1])), -1)
+    else:
+      pos = int(end[1]) - 1
+    if not 0 <= pos < len(chain.ccd_ids):
       return None
-    entry = ccd.get(chain.ccd_ids[int(end[1]) - 1]) or {}
+    entry = ccd.get(chain.ccd_ids[pos]) or {}
     for name, sym in zip(entry.get('_chem_comp_atom.atom_id', ()), entry.get('_chem_comp_atom.type_symbol', ())):
       if name == end[2]:
         return str(sym).upper()
@@ -2162,7 +2276,7 @@ def _entity_keys(fold_input, rule):
   for c in fold_input.chains:
     if isinstance(c, (fi.ProteinChain, fi.RnaChain, fi.DnaChain)):
       letters = getattr(c, '_sequence', None) or c.sequence
-      out[str(c.id)] = (f'{type(c).__name__}:' if rule == 'kind' else 'polymer:') + letters
+      out[str(c.id)] = f'{type(c).__name__}:{letters}'
   return out
 
 
@@ -2294,7 +2408,7 @@ def _pair_raw_hits_by_species(fold_input):
       if species[r] and species_at.setdefault(r, species[r]) != species[r]:
         mixed = True
   depths = {len(seqs) for seqs, _, _ in parsed if len(seqs) > 1}
-  if not mixed or not depths or (len(depths) == 1 and min(depths) < _AF3_PIPELINE_MAX_SEQUENCES):
+  if not mixed or not depths:
     return fold_input
   # the row indices AF3's pairing picks, through its own function: msa_all_seq carries each row's index (+ an offset
   # that keeps it clear of the gap index a missing hit is padded with)
@@ -2510,21 +2624,31 @@ def prepare_input(fold_input, spec, *, ccd=None):
 
 
 def input_has_msa(fold_input):
-  """Whether any chain of the input carries an alignment -- what `has_msa` means.
+  """Whether any protein chain of the input carries a real alignment -- what `has_msa` means.
 
   One definition for every caller of `apply`: the CLI computed it inline and
   dev/oracles/fold_check.py passed a constant False, so a gate on an input WITH
   an MSA featurised it as if it had none.
   """
-  # An a3m holding only the query ('>q\nSEQ', AF3's single-sequence form) is
-  # not an alignment: chai, the one model that reads this, then takes its empty
-  # single-sequence MSA (every row padding, profile zero), as stock chai does for
-  # the same input (stock-chai comparison, protein case).
-  def aligned(a3m):
-    return bool(a3m) and sum(line.startswith('>') for line in a3m.splitlines()) > 1
-  return any(aligned(getattr(chain, 'unpaired_msa', None))
-             or aligned(getattr(chain, 'paired_msa', None))
-             for chain in fold_input.chains)
+  # An a3m holding only the query (or copies identical to the query / all gaps)
+  # is not an alignment, and Chai-1 only reads protein alignments (chai_msa.h:
+  # 131,139): otherwise it takes its empty single-sequence MSA (every row
+  # padding, profile zero), as stock chai does.
+  from alphafold3.common import folding_input as fi
+  from alphafold3.data import parsers
+  for chain in fold_input.chains:
+    if not isinstance(chain, fi.ProteinChain):
+      continue
+    query = _chai_tokenise([chain.sequence])[0][0]
+    for a3m in (chain.paired_msa, chain.unpaired_msa):
+      if not a3m:
+        continue
+      seqs = [r for r in parsers.parse_fasta(a3m)[0] if r and any(c.isupper() for c in r)]
+      if len(seqs) > 1:
+        toks = _chai_tokenise([chain.sequence] + seqs)[0][1:]
+        if (toks != query).any():
+          return True
+  return False
 
 
 def _mask_padded_atoms(batch, prefix=''):
@@ -3027,6 +3151,31 @@ def _of3_paired_query_row(batch, fold_input):
     batch[k] = np.concatenate([v[:1], row, v[1:-1]], 0)
 
 
+def _boltz_chain_seqs(chain, max_seqs):
+  """Deduplicated (key, row) sequences for a ProteinChain under boltz2 / intellifold2 rules."""
+  from alphafold3.common import folding_input as fi
+  from alphafold3.data import parsers
+  if not isinstance(chain, fi.ProteinChain):
+    return []
+  paired = parsers.parse_fasta(getattr(chain, 'paired_msa', None) or '')[0][1:]
+  unpaired = parsers.parse_fasta(getattr(chain, 'unpaired_msa', None) or '')[0][1:]
+  if not paired and not unpaired:
+    return []
+  seen, rows = set(), []
+  typed = getattr(chain, '_sequence', chain.sequence)
+  for key, line in ([(0 if paired else None, typed)] + [(k + 1, r) for k, r in enumerate(paired)]
+                    + [(None, r) for r in unpaired]):
+    line = line.strip()
+    flat = line.replace('-', '').upper()
+    if not line or flat in seen:
+      continue
+    seen.add(flat)
+    rows.append((key, line))
+    if len(rows) >= max_seqs:
+      break
+  return rows
+
+
 def _modified_restype_protein_letter(batch, fold_input):
   """IntelliFold's type for a modified residue: its CCD one-letter code read
   through the PROTEIN letter table, else protein UNK -- for a nucleotide too.
@@ -3034,7 +3183,8 @@ def _modified_restype_protein_letter(batch, fold_input):
   parse_ccd_residue (schema.py:619-626) maps `_chem_comp.one_letter_code`
   through the protein table whatever the chain, so 5CM ('C') is CYS and PSU
   ('U', not a protein letter) is protein UNK, where we gave DC and N. The query
-  row and profile follow, as the restype writes them in its featuriser.
+  row and profile follow, updating only modified positions over each chain's
+  own MSA depth so per-chain DNA/RNA profiles from _boltz_msa are preserved.
   Measured against stock IntelliFold v2.0.4 (vendor_native_parity rna_mod,
   dna_mod).
   """
@@ -3045,28 +3195,46 @@ def _modified_restype_protein_letter(batch, fold_input):
   resi = np.asarray(batch['residue_index']).reshape(-1)
   aatype = np.array(batch['aatype'])
   msa = np.array(batch['msa']) if 'msa' in batch else None
+  profile = np.array(batch['profile'], np.float32) if 'profile' in batch else None
+  mask = np.asarray(batch['msa_mask']) > 0 if 'msa_mask' in batch else None
   changed = False
   asym_of = _chain_asym_ids(batch, fold_input)
   for chain in fold_input.chains:
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
     grp = asym_of.get(str(chain.id))
-    if grp is None:
-      continue                  # the cleaning dropped this chain
+    if grp is None or not mods:
+      continue                  # the cleaning dropped this chain or no modifications
+    chain_depth = None
     for code, residue in mods:
       entry = ccd.get(code) or {}
       one = (entry.get('_chem_comp.one_letter_code') or ['X'])[0].upper()
       restype = letters.index(one) if len(one) == 1 and one in letters else 20   # protein UNK
       toks = np.flatnonzero((asym == grp) & (resi == _authored_residue_id(fold_input, chain, residue)))
+      if not toks.size:
+        continue
       aatype[toks] = restype
       if msa is not None:
         msa[0, toks] = restype
-      changed = changed or toks.size > 0
+        if profile is not None:
+          if chain_depth is None:
+            seqs = _boltz_chain_seqs(chain, _IF2_MAX_MSA_SEQS)
+            chain_depth = min(max(len(seqs), 1), msa.shape[0])
+          n_cls = profile.shape[-1]
+          sub = np.minimum(msa[:chain_depth, toks], n_cls - 1)
+          if mask is not None:
+            m = mask[:chain_depth, toks]
+            live = np.maximum(m.sum(0, keepdims=True).T, 1)
+            profile[toks] = ((np.arange(n_cls) == sub[..., None]) * m[..., None]).sum(0) / live
+          else:
+            profile[toks] = (np.arange(n_cls) == sub[..., None]).mean(0)
+      changed = True
   if changed:
     batch['aatype'] = aatype
     if msa is not None:
       batch['msa'] = msa
-      _rebuild_profile(batch)
+      if profile is not None:
+        batch['profile'] = profile.astype(np.asarray(batch['profile']).dtype)
   return batch
 
 
@@ -3360,7 +3528,15 @@ def cyclic_period(batch, chains=True, fold_input=None):
     period[selected] = len(np.unique(residue_index[selected]))
 
   if chains is True:
-    for a in np.unique(asym_id[asym_id > 0]):
+    if 'is_protein' in batch:
+      poly = (np.asarray(batch['is_protein']).astype(bool)
+              | np.asarray(batch.get('is_rna', False)).astype(bool)
+              | np.asarray(batch.get('is_dna', False)).astype(bool))
+    elif 'is_ligand' in batch:
+      poly = ~np.asarray(batch['is_ligand']).astype(bool)
+    else:
+      poly = np.ones(asym_id.shape, bool)
+    for a in np.unique(asym_id[(asym_id > 0) & poly]):
       wrap_at_own_length(a)
   elif isinstance(chains, dict):
     for key, value in chains.items():

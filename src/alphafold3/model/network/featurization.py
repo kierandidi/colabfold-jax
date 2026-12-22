@@ -400,21 +400,33 @@ def create_msa_feat(msa: features.MSA, soft_seq=None,
     n_row = msa_1hot.shape[0]
     is_paired = jnp.zeros(msa_1hot.shape[:2], msa_1hot.dtype)
     if asym_id is not None and msa.num_paired is not None:
-      n_ch = 16          # bound: more chains than any complex this runs on
-      oh = jax.nn.one_hot(jnp.clip(asym_id, 0, n_ch - 1), n_ch)
-      hit = (msa.rows != residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(residue_names.GAP)) & msa.mask.astype(bool)
-      chain_hit = jnp.einsum('rt,tc->rc', hit.astype(jnp.float32), oh) > 0
-      tok_hit = jnp.einsum('rc,tc->rt', chain_hit.astype(jnp.float32), oh) > 0
+      n_tok = asym_id.shape[0]
+      chain_idx = jnp.argmax(asym_id[:, None] == asym_id[None, :], axis=1)
+      valid_tok = asym_id > 0
+      if is_ligand is not None:
+        valid_tok = valid_tok & ~is_ligand.astype(bool)
+      gap_cls = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(residue_names.GAP)
+      pad_cls = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
+      live = msa.mask.astype(bool) & valid_tok[None, :]
+      hit = (msa.rows != gap_cls) & (msa.rows != pad_cls) & live
+      chain_hit = jax.vmap(
+          lambda row: jax.ops.segment_sum(row, chain_idx, num_segments=n_tok)
+      )(hit.astype(jnp.int32)) > 0
+      tok_hit = chain_hit[:, chain_idx]
       r = jnp.arange(n_row)[:, None]
-      paired = (r > 0) & (r < msa.num_paired) & tok_hit & tok_hit[:, :1] & msa.mask.astype(bool)
+      paired = (r > 0) & (r < msa.num_paired) & tok_hit & tok_hit[:, :1] & live
       # The QUERY row too, as chai's ColabFold path writes it (the reference chosen 2026-10-19): the query is
       # row 0 of each protein chain's pair a3m, pairing key '0', so IsPairedMSA (key == key at the row's first
       # token, key set) marks it wherever both that token's chain and the first token's chain have a ColabFold MSA
       # -- i.e. live homolog rows; a chain in chai's single-sequence context has none and stays unpaired.
       # Stock chai (vendor_native_parity msa): query row paired, our IsPairedMSA column was the whole MSA-stream gap.
-      chain_msa = jnp.einsum('rt,tc->c', (hit & (r > 0)).astype(jnp.float32), oh) > 0
-      tok_msa = jnp.einsum('c,tc->t', chain_msa.astype(jnp.float32), oh) > 0
-      query = (r == 0) & tok_msa[None, :] & tok_msa[None, :1] & msa.mask.astype(bool)
+      chain_msa = jax.ops.segment_sum(
+          (hit & (r > 0)).any(axis=0).astype(jnp.int32),
+          chain_idx,
+          num_segments=n_tok,
+      ) > 0
+      tok_msa = chain_msa[chain_idx]
+      query = (r == 0) & tok_msa[None, :] & tok_msa[None, :1] & live
       is_paired = (paired | query).astype(msa_1hot.dtype)
     is_paired = is_paired[..., None]
     src = jnp.where(jnp.arange(n_row) == 0, 4, 2 if msa.source is None else msa.source)

@@ -119,11 +119,13 @@ def test_json_rna_msa_preserves_model_context(model):
                                has_msa=model_features.input_has_msa(prepared), seed=1)
   layout = batch['token_atoms_layout'].item()
   rna = layout.chain_id[:, 0] == 'R'
-  assert np.all(batch['msa_mask'][0, rna])
-  np.testing.assert_allclose(batch['profile'][rna].sum(axis=1), 1)
   if model == 'chai1':
-    assert 'msa_source' in batch
+    assert not model_features.input_has_msa(prepared)
+    assert not np.any(batch['msa_mask'])
+    assert np.all(batch['profile'] == 0)
   else:
+    assert np.all(batch['msa_mask'][0, rna])
+    np.testing.assert_allclose(batch['profile'][rna].sum(axis=1), 1)
     assert spec.msa_chain_types == ('protein', 'rna')
     assert np.all(batch['msa_mask'][1, rna])
     assert np.count_nonzero(batch['profile'][rna][3]) == 2
