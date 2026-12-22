@@ -101,6 +101,10 @@ class _DecodedCcd:
   def values(self):
     return (self[key] for key in self._ccd)
 
+  @property
+  def user_ccd_keys(self):
+    return self._ccd.user_ccd_keys
+
 
 @functools.lru_cache(maxsize=16)
 def get_ccd(user_ccd=None):

@@ -96,8 +96,8 @@ def write_ccd_files(codes, ccd_msgpack_path, sets_msgpack_path, log=print,
   """
   import os
 
+  from alphafold3.constants import chemical_components
   from alphafold3.constants.converters import chemical_component_sets_gen
-  from alphafold3.cpp import cif_dict
   import msgpack
 
   cifs = fetch_cifs(codes, log=log)
@@ -106,8 +106,7 @@ def write_ccd_files(codes, ccd_msgpack_path, sets_msgpack_path, log=print,
   # the dict shape is whatever that produces rather than something rebuilt here.
   merged = '\n'.join(cifs.values())
   ccd = {k: v.to_dict()
-         for k, v in cif_dict.parse_multi_data_cif(merged).items()}
-  from alphafold3.constants import chemical_components
+         for k, v in chemical_components.parse_multi_data_cif(merged).items()}
   # as ccd_msgpack_gen writes it: components and each one's fields sorted
   ccd = {k: dict(sorted(ccd[k].items())) for k in sorted(ccd)}
   chemical_components.write_atomic(ccd_msgpack_path, lambda f: msgpack.pack(ccd, f))

@@ -93,7 +93,7 @@ def declared_bond_leaving_atoms(
       continue
     names = list(entry['_chem_comp_atom.atom_id'])
     leaving = {nm for nm, flag, el in zip(names, entry['_chem_comp_atom.pdbx_leaving_atom_flag'],
-                                          entry['_chem_comp_atom.type_symbol']) if flag == 'Y' and el != 'H'}
+                                          entry['_chem_comp_atom.type_symbol']) if flag == 'Y' and el.upper() not in ('H', 'D')}
     nbrs = {}
     for x, y in zip(entry.get('_chem_comp_bond.atom_id_1', []), entry.get('_chem_comp_bond.atom_id_2', [])):
       nbrs.setdefault(x, []).append(y)

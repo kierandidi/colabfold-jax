@@ -685,5 +685,42 @@ def test_newer_invalid_ccd_keeps_conversion_error(code, force_parse):
     assert 'unknown formal charge' in str(error.value)
 
 
+@pytest.mark.parametrize('value_order,arom_flag', [
+    ('AROM', 'N'),
+    ('arom', 'n'),
+    ('sing', 'y'),
+])
+def test_parse_bond_data_handles_arom_and_case_folded_orders(
+    value_order, arom_flag
+):
+  mol_cif = {
+      '_chem_comp.id': ['XAR'],
+      '_chem_comp_atom.atom_id': ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'],
+      '_chem_comp_atom.type_symbol': ['C'] * 6,
+      '_chem_comp_atom.charge': ['0'] * 6,
+      '_chem_comp_atom.pdbx_model_Cartn_x_ideal': [
+          '1.4', '0.7', '-0.7', '-1.4', '-0.7', '0.7'
+      ],
+      '_chem_comp_atom.pdbx_model_Cartn_y_ideal': [
+          '0.0', '1.21', '1.21', '0.0', '-1.21', '-1.21'
+      ],
+      '_chem_comp_atom.pdbx_model_Cartn_z_ideal': ['0.0'] * 6,
+      '_chem_comp_bond.atom_id_1': ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'],
+      '_chem_comp_bond.atom_id_2': ['C2', 'C3', 'C4', 'C5', 'C6', 'C1'],
+      '_chem_comp_bond.value_order': [value_order] * 6,
+      '_chem_comp_bond.pdbx_aromatic_flag': [arom_flag] * 6,
+  }
+  _, _, bond_types, is_aromatic = rdkit_utils.parse_bond_data(
+      mol_cif, force_parse=False, use_coordination_flags=False
+  )
+  assert all(is_aromatic)
+  if value_order.upper() == 'AROM':
+    assert all(bt == Chem.BondType.AROMATIC for bt in bond_types)
+    mol = rdkit_utils.mol_from_ccd_cif(mol_cif, use_coordination_flags=False)
+    assert all(
+        b.GetBondType() == Chem.BondType.AROMATIC for b in mol.GetBonds()
+    )
+
+
 if __name__ == '__main__':
   absltest.main()

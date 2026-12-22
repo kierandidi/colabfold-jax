@@ -133,7 +133,7 @@ def parse_multi_data_cif(cif_string: str) -> dict[str, Mmcif]:
   Returns:
     A dictionary mapping record names to Mmcif objects with data.
   """
-  return cif_dict.parse_multi_data_cif(cif_string)
+  return chemical_components.parse_multi_data_cif(cif_string)
 
 
 class BondParsingError(Exception):

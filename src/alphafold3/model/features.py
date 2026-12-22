@@ -1465,6 +1465,7 @@ _MMCIF_VALUE_ORDER_TO_BOND_ORDER = {
     'SING': BOND_ORDER_SINGLE,
     'DOUB': BOND_ORDER_DOUBLE,
     'TRIP': BOND_ORDER_TRIPLE,
+    'AROM': BOND_ORDER_AROMATIC,
 }
 
 
@@ -1492,10 +1493,12 @@ def _ccd_bond_orders(
   for a, b, order, arom in zip(
       atom_1, atom_2, value_order, aromatic, strict=False
   ):
-    if arom == 'Y':
+    if arom.upper() == 'Y':
       code = BOND_ORDER_AROMATIC
     else:
-      code = _MMCIF_VALUE_ORDER_TO_BOND_ORDER.get(order, BOND_ORDER_OTHER)
+      code = _MMCIF_VALUE_ORDER_TO_BOND_ORDER.get(
+          order.upper(), BOND_ORDER_OTHER
+      )
     orders[tuple(sorted((a, b)))] = code
   return orders
 
@@ -1531,6 +1534,7 @@ def rdkit_ccd_bond_orders(
     return None
   mol = Chem.RWMol()
   index = {}
+  has_explicit_h = any(e.upper() in ('H', 'D') for e in elements)
   for name, element, charge in zip(names, elements, charges, strict=False):
     symbol = 'H' if element.upper() == 'D' else element.capitalize()
     atom = Chem.Atom(symbol)
@@ -1538,16 +1542,20 @@ def rdkit_ccd_bond_orders(
       atom.SetFormalCharge(int(charge))
     except ValueError:
       pass
-    atom.SetNoImplicit(True)
+    if has_explicit_h:
+      atom.SetNoImplicit(True)
     index[name] = mol.AddAtom(atom)
   rdkit_order = {'SING': Chem.BondType.SINGLE, 'DOUB': Chem.BondType.DOUBLE,
-                 'TRIP': Chem.BondType.TRIPLE}
+                 'TRIP': Chem.BondType.TRIPLE, 'AROM': Chem.BondType.AROMATIC}
   atom_1 = ccd_cif.get('_chem_comp_bond.atom_id_1', ())
   atom_2 = ccd_cif.get('_chem_comp_bond.atom_id_2', ())
   value_order = ccd_cif.get('_chem_comp_bond.value_order', ())
   for a, b, order in zip(atom_1, atom_2, value_order, strict=False):
     if a in index and b in index:
-      mol.AddBond(index[a], index[b], rdkit_order.get(order, Chem.BondType.SINGLE))
+      bond_type = rdkit_order.get(order.upper(), Chem.BondType.SINGLE)
+      bond_idx = mol.AddBond(index[a], index[b], bond_type)
+      if bond_type == Chem.BondType.AROMATIC:
+        mol.GetBondWithIdx(bond_idx - 1).SetIsAromatic(True)
   try:
     Chem.SanitizeMol(mol)
   except Exception:  # pylint: disable=broad-except
@@ -1895,42 +1903,76 @@ def random_augmentation(
   return positions_target
 
 
+_IDEAL_COORD_KEYS = (
+    '_chem_comp_atom.pdbx_model_Cartn_x_ideal',
+    '_chem_comp_atom.pdbx_model_Cartn_y_ideal',
+    '_chem_comp_atom.pdbx_model_Cartn_z_ideal',
+)
+_MODEL_COORD_KEYS = (
+    '_chem_comp_atom.model_Cartn_x',
+    '_chem_comp_atom.model_Cartn_y',
+    '_chem_comp_atom.model_Cartn_z',
+)
+_CIF_MISSING_VALUES = ('?', '.', '')
+
+
+def _has_any_ccd_coords(ccd_cif: Mapping[str, Sequence[str]]) -> bool:
+  """Returns whether either ideal or model coordinate columns hold any value."""
+  for keys in (_IDEAL_COORD_KEYS, _MODEL_COORD_KEYS):
+    if all(k in ccd_cif for k in keys):
+      cols = [ccd_cif[k] for k in keys]
+      if cols[0] and any(
+          v not in _CIF_MISSING_VALUES for col in cols for v in col
+      ):
+        return True
+  return False
+
+
 def _get_reference_positions_from_ccd_cif(
     ccd_cif: cif_dict.CifDict,
     ref_max_modified_date: datetime.date,
     logging_name: str,
+    *,
+    is_user_ccd: bool = False,
 ) -> np.ndarray:
   """Creates reference positions from a CCD mmcif data block."""
   num_atoms = len(ccd_cif['_chem_comp_atom.atom_id'])
-  if '_chem_comp_atom.pdbx_model_Cartn_x_ideal' in ccd_cif:
-    atom_x = ccd_cif['_chem_comp_atom.pdbx_model_Cartn_x_ideal']
-    atom_y = ccd_cif['_chem_comp_atom.pdbx_model_Cartn_y_ideal']
-    atom_z = ccd_cif['_chem_comp_atom.pdbx_model_Cartn_z_ideal']
+  if all(k in ccd_cif for k in _IDEAL_COORD_KEYS):
+    atom_x, atom_y, atom_z = (ccd_cif[k] for k in _IDEAL_COORD_KEYS)
   else:
     atom_x = np.array(['?'] * num_atoms)
     atom_y = np.array(['?'] * num_atoms)
     atom_z = np.array(['?'] * num_atoms)
   pos = np.array([[x, y, z] for x, y, z in zip(atom_x, atom_y, atom_z)])
-  # Unknown reference coordinates are specified by '?' in chem comp dict.
-  # Replace unknown reference coords with 0.
-  if '?' in pos and '_chem_comp.pdbx_modified_date' in ccd_cif:
-    # Use reference coordinates if modifed date is before cutoff.
-    modified_dates = [
-        datetime.date.fromisoformat(date)
-        for date in ccd_cif['_chem_comp.pdbx_modified_date']
+  # Unknown reference coordinates are specified by '?' or '.' in chem comp dict.
+  unknown = np.isin(pos, _CIF_MISSING_VALUES)
+  if unknown.any() and all(k in ccd_cif for k in _MODEL_COORD_KEYS):
+    valid_dates = [
+        date
+        for date in ccd_cif.get('_chem_comp.pdbx_modified_date', ())
+        if date not in _CIF_MISSING_VALUES
     ]
-    max_modified_date = max(modified_dates)
-    if max_modified_date < ref_max_modified_date:
-      atom_x = ccd_cif['_chem_comp_atom.model_Cartn_x']
-      atom_y = ccd_cif['_chem_comp_atom.model_Cartn_y']
-      atom_z = ccd_cif['_chem_comp_atom.model_Cartn_z']
-      pos = np.array([[x, y, z] for x, y, z in zip(atom_x, atom_y, atom_z)])
-  if '?' in pos:
-    if np.all(pos == '?'):
+    if is_user_ccd or not valid_dates:
+      use_model_coords = True
+    else:
+      modified_dates = [
+          datetime.date.fromisoformat(date) for date in valid_dates
+      ]
+      use_model_coords = max(modified_dates) < ref_max_modified_date
+    if use_model_coords:
+      atom_x, atom_y, atom_z = (ccd_cif[k] for k in _MODEL_COORD_KEYS)
+      model_pos = np.array(
+          [[x, y, z] for x, y, z in zip(atom_x, atom_y, atom_z)]
+      )
+      if not np.all(np.isin(model_pos, _CIF_MISSING_VALUES)):
+        pos = model_pos
+        unknown = np.isin(pos, _CIF_MISSING_VALUES)
+  if unknown.any():
+    if np.all(unknown):
       logging.warning('All ref positions unknown for: %s', logging_name)
     else:
       logging.warning('Some ref positions unknown for: %s', logging_name)
-    pos[pos == '?'] = 0
+    pos[unknown] = 0
   return np.array(pos, dtype=np.float32)
 
 
@@ -1947,7 +1989,18 @@ def _reference_mol(res_name, chemical_components_data, ccd, quiet=False):
       mol = rdkit_utils.mol_from_ccd_cif(
           ccd_cif, remove_hydrogens=False, use_coordination_flags=False)
     except rdkit_utils.MolFromMmcifError:
-      warn('Failed to construct mol from ccd_cif for: %s', res_name)
+      if not _has_any_ccd_coords(ccd_cif):
+        try:
+          mol = rdkit_utils.mol_from_ccd_cif(
+              ccd_cif,
+              force_parse=True,
+              remove_hydrogens=False,
+              use_coordination_flags=False,
+          )
+        except rdkit_utils.MolFromMmcifError:
+          warn('Failed to construct mol from ccd_cif for: %s', res_name)
+      else:
+        warn('Failed to construct mol from ccd_cif for: %s', res_name)
   else:  # No CCD entry, use SMILES from chemical components data.
     if not (
         chemical_components_data.chem_comp
@@ -2048,6 +2101,7 @@ def get_reference(
         ccd_cif=ccd_cif,
         ref_max_modified_date=ref_max_modified_date,
         logging_name=res_name,
+        is_user_ccd=res_name in getattr(ccd, 'user_ccd_keys', ()),
     )
 
   # Augment reference positions.
@@ -2193,7 +2247,13 @@ class RefStructure:
       chain_id = all_token_atoms_layout.chain_id[idx]
       res_id = all_token_atoms_layout.res_id[idx]
       res_name = all_token_atoms_layout.res_name[idx]  # pyrefly: ignore[unsupported-operation]
+      chain_type = (
+          all_token_atoms_layout.chain_type[idx]
+          if all_token_atoms_layout.chain_type is not None
+          else None
+      )
       is_non_standard = res_name not in _STANDARD_RESIDUES
+      is_non_polymer = chain_type in mmcif_names.NON_POLYMER_CHAIN_TYPES
       atom_name = all_token_atoms_layout.atom_name[idx]
       if not atom_name:
         ref = _DEFAULT_BLANK_REF
@@ -2211,7 +2271,7 @@ class RefStructure:
           conformations[(chain_id, res_id)] = conf
 
           if (
-              is_non_standard
+              (is_non_standard or is_non_polymer)
               and (from_atom is not None)
               and (dest_atom is not None)
           ):
@@ -2456,7 +2516,12 @@ class AtomCrossAtt:
         overflow = flat_to_key_gathers[row, -1] - (num_atoms - 1)
         flat_to_key_gathers[row, :] -= overflow
     # Create the keys layout.
-    keys_layout = padded_flat_layout[flat_to_key_gathers]
+    keys_flat_layout = (
+        padded_flat_layout
+        if padding_shapes.num_atoms >= keys_subset_size
+        else flat_layout.copy_and_pad_to((keys_subset_size,))
+    )
+    keys_layout = keys_flat_layout[flat_to_key_gathers]
 
     # Create gather indices for conversion between token atoms layout,
     # queries layout and keys layout.

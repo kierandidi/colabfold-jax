@@ -10,6 +10,8 @@ shape, the model runs, and the fold is merely worse. So each is pinned against
 what the source model actually does rather than against a previous run.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from absl.testing import absltest
@@ -530,7 +532,6 @@ class ContinuousPolymerBondTest(absltest.TestCase):
         batch['tokens_to_ligand_ligand_bonds:gather_mask'], expected)
 
 
-
 class DnaUnknownRestypeTest(absltest.TestCase):
 
   def test_ccd_restype_unknown_dna_uses_nucleic_unknown_not_protein_unk(self):
@@ -561,6 +562,119 @@ class DnaUnknownRestypeTest(absltest.TestCase):
         out['aatype'],
         [vocab.index('DA'), vocab.index(residue_names.UNK_RNA), vocab.index(residue_names.UNK_RNA)],
     )
+
+
+class CustomCcdAndConformerParityTest(absltest.TestCase):
+
+  def test_override_ref_conformers_preserves_user_ccd_and_mismatched_atoms(self):
+    from alphafold3.constants import chai1_conformers, residue_names
+    conformers = chai1_conformers.as_conformers()
+    ala_idx = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index('ALA')
+    gly_idx = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index('GLY')
+
+    def make_batch(ala_atoms):
+      width = 8
+      names = [ala_atoms, ['N', 'CA', 'C', 'O']]
+      pos = np.arange(2 * width * 3, dtype=np.float32).reshape(2, width, 3) + 10.0
+      mask = np.zeros((2, width), bool)
+      chars = np.zeros((2, width, 4), np.int32)
+      for t, row in enumerate(names):
+        mask[t, :len(row)] = True
+        for a, nm in enumerate(row):
+          chars[t, a, :len(nm)] = [ord(c) - 32 for c in nm]
+      layout = SimpleNamespace(
+          res_name=np.array([['ALA'] * width, ['GLY'] * width], dtype=object)
+      )
+      return {
+          'ref_pos': pos,
+          'ref_mask': mask,
+          'ref_atom_name_chars': chars,
+          'aatype': np.array([ala_idx, gly_idx]),
+          'asym_id': np.array([1, 1]),
+          'residue_index': np.array([1, 2]),
+          'token_atoms_layout': layout,
+      }
+
+    # Even with identical atom names, a user_ccd override of ALA must not be clobbered.
+    batch = make_batch(['N', 'CA', 'C', 'O', 'CB'])
+    orig_ala = batch['ref_pos'][0].copy()
+    fold = SimpleNamespace(user_ccd='data_ALA\n_chem_comp.id ALA\n')
+    model_features._override_ref_conformers(batch, conformers, fold_input=fold)
+    np.testing.assert_array_equal(batch['ref_pos'][0], orig_ala)
+    self.assertFalse(np.allclose(batch['ref_pos'][1, :4], orig_ala[:4]))
+
+    # Without fold_input, an unexpected non-terminal atom (F1) still blocks frame stitching.
+    batch_extra = make_batch(['N', 'CA', 'C', 'O', 'CB', 'F1'])
+    orig_extra = batch_extra['ref_pos'][0].copy()
+    model_features._override_ref_conformers(batch_extra, conformers)
+    np.testing.assert_array_equal(batch_extra['ref_pos'][0], orig_extra)
+
+  def test_boltz_rdkit_bond_orders_includes_user_ccd_and_modified_purines(self):
+    user_ccd = (
+        'data_XPY\n'
+        '_chem_comp.id XPY\n'
+        '_chem_comp.type NON-POLYMER\n'
+        'loop_\n'
+        '_chem_comp_atom.comp_id\n'
+        '_chem_comp_atom.atom_id\n'
+        '_chem_comp_atom.type_symbol\n'
+        '_chem_comp_atom.charge\n'
+        'XPY N1 N 0\n'
+        'XPY C2 C 0\n'
+        'XPY O2 O 0\n'
+        'XPY C3 C 0\n'
+        'XPY C4 C 0\n'
+        'XPY C5 C 0\n'
+        'XPY C6 C 0\n'
+        'loop_\n'
+        '_chem_comp_bond.comp_id\n'
+        '_chem_comp_bond.atom_id_1\n'
+        '_chem_comp_bond.atom_id_2\n'
+        '_chem_comp_bond.value_order\n'
+        '_chem_comp_bond.pdbx_aromatic_flag\n'
+        'XPY N1 C2 SING N\n'
+        'XPY C2 O2 DOUB N\n'
+        'XPY C2 C3 SING N\n'
+        'XPY C3 C4 DOUB N\n'
+        'XPY C4 C5 SING N\n'
+        'XPY C5 C6 DOUB N\n'
+        'XPY C6 N1 SING N\n'
+    )
+    atoms = ['N1', 'C2', 'O2', 'C3', 'C4', 'C5', 'C6']
+    n = len(atoms)
+    layout = SimpleNamespace(
+        res_name=np.array([['XPY'] for _ in atoms], dtype=object),
+        atom_name=np.array([[a] for a in atoms], dtype=object),
+    )
+    batch = {
+        'asym_id': np.ones(n, dtype=np.int32),
+        'residue_index': np.ones(n, dtype=np.int32),
+        'ref_mask': np.ones((n, 1), dtype=bool),
+        'token_atoms_layout': layout,
+        'tokens_to_ligand_ligand_bonds:gather_idxs': np.array(
+            [[0, 1], [1, 2], [1, 3]], dtype=np.int32
+        ),
+        'tokens_to_ligand_ligand_bonds:gather_mask': np.ones(
+            (3, 2), dtype=bool
+        ),
+        'ligand_ligand_bond_order': np.array([1, 2, 1], dtype=np.int32),
+    }
+    fold = SimpleNamespace(user_ccd=user_ccd)
+    model_features._rdkit_bond_orders(batch, fold)
+    np.testing.assert_array_equal(batch['ligand_ligand_bond_order'], [4, 2, 4])
+
+    # Modified purine 2MG: RDKit perceives its last heavy bond (N3-C4) as AROMATIC (4 -> self_bond_type 5).
+    fold_2mg = _FoldInput([_Chain('A', [('2MG', 2)])])
+    fold_2mg.user_ccd = None
+    batch_2mg = _token_batch([1, 1, 1], [1, 2, 3])
+    batch_2mg['ref_mask'] = np.ones((3, 2), bool)
+    batch_2mg['ref_atom_name_chars'] = np.tile(
+        [[ord(c) - 32 for c in name.ljust(4)] for name in ('N3', 'C4')],
+        (3, 1, 1),
+    )
+    model_features._modified_self_bonds(batch_2mg, fold_2mg)
+    np.testing.assert_array_equal(batch_2mg['self_bond_type'], [0, 5, 0])
+
 
 if __name__ == '__main__':
   absltest.main()

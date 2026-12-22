@@ -504,5 +504,39 @@ class StructureCleaningTest(test_utils.StructureTestCase):
       self.assertSequenceEqual(clean_struc_fixed.filter(atom_name='O1').chain_id.tolist(), ['B', 'D'])
 
 
+  def test_declared_bond_leaving_atoms_ignores_deuterium(self):
+    # D1 precedes O1 in atom order so treating D as a heavy leaving atom would
+    # consume the single bond's leaving-group slot and fail to drop O1.
+    user_ccd = (
+        'data_XDU\n'
+        '_chem_comp.id XDU\n'
+        '_chem_comp.type NON-POLYMER\n'
+        'loop_\n'
+        '_chem_comp_atom.comp_id\n'
+        '_chem_comp_atom.atom_id\n'
+        '_chem_comp_atom.type_symbol\n'
+        '_chem_comp_atom.charge\n'
+        '_chem_comp_atom.pdbx_leaving_atom_flag\n'
+        'XDU C1 C 0 N\n'
+        'XDU D1 D 0 Y\n'
+        'XDU O1 O 0 Y\n'
+        'loop_\n'
+        '_chem_comp_bond.comp_id\n'
+        '_chem_comp_bond.atom_id_1\n'
+        '_chem_comp_bond.atom_id_2\n'
+        '_chem_comp_bond.value_order\n'
+        '_chem_comp_bond.pdbx_aromatic_flag\n'
+        'XDU C1 D1 SING N\n'
+        'XDU C1 O1 SING N\n'
+    )
+    ccd = chemical_components.Ccd(user_ccd=user_ccd)
+    drop = structure_cleaning.declared_bond_leaving_atoms(
+        [(('A', 1, 'CB'), ('B', 1, 'C1'))],
+        {('A', 1): 'ALA', ('B', 1): 'XDU'},
+        ccd,
+    )
+    self.assertEqual(drop, {('B', 1): {'O1'}})
+
+
 if __name__ == '__main__':
   absltest.main()

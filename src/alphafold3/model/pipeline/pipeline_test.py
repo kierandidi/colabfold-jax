@@ -317,5 +317,106 @@ class WholePdbPipelineTest(parameterized.TestCase):
     np.testing.assert_array_equal(feats['frames_mask'], [True] * bucket)
 
 
+  def test_buckets_none_pads_num_atoms_to_atom_cross_att_keys_subset_size(self):
+    cfg = pipeline.WholePdbPipeline.Config(
+        buckets=None,
+        flatten_non_standard_residues=False,
+    )
+    data_pipeline = pipeline.WholePdbPipeline(config=cfg)
+    fold_input = folding_input.Input(
+        name='tiny_rna_buckets_none',
+        chains=[
+            folding_input.RnaChain(
+                id='A',
+                sequence='AGA',
+                modifications=[('2MG', 2)],
+                unpaired_msa='',
+            ),
+        ],
+        rng_seeds=[0],
+    )
+    feats = data_pipeline.process_item(
+        fold_input=fold_input,
+        random_state=np.random.RandomState(0),
+        ccd=chemical_components.Ccd(),
+    )
+    key_idxs = np.asarray(feats['queries_to_keys:gather_idxs'])
+    key_mask = np.asarray(feats['queries_to_keys:gather_mask']).astype(bool)
+    in_shape = tuple(int(x) for x in feats['queries_to_keys:input_shape'])
+    self.assertEqual(key_idxs.shape[-1], cfg.atom_cross_att_keys_subset_size)
+    self.assertTrue(key_mask.any())
+    self.assertLess(int(key_idxs[key_mask].max()), in_shape[0] * in_shape[1])
+
+  def test_ccd_leaving_atoms_ignores_deuterium(self):
+    user_ccd = (
+        'data_XDU\n'
+        '_chem_comp.id XDU\n'
+        '_chem_comp.name "deuterated ligand"\n'
+        '_chem_comp.type NON-POLYMER\n'
+        '_chem_comp.mon_nstd_parent_comp_id ?\n'
+        '_chem_comp.pdbx_synonyms ?\n'
+        '_chem_comp.formula "C2 H4 D O"\n'
+        '_chem_comp.formula_weight 46.0\n'
+        'loop_\n'
+        '_chem_comp_atom.comp_id\n'
+        '_chem_comp_atom.atom_id\n'
+        '_chem_comp_atom.type_symbol\n'
+        '_chem_comp_atom.charge\n'
+        '_chem_comp_atom.pdbx_leaving_atom_flag\n'
+        '_chem_comp_atom.pdbx_model_Cartn_x_ideal\n'
+        '_chem_comp_atom.pdbx_model_Cartn_y_ideal\n'
+        '_chem_comp_atom.pdbx_model_Cartn_z_ideal\n'
+        'XDU C1 C 0 N 0.0 0.0 0.0\n'
+        'XDU C2 C 0 N 1.5 0.0 0.0\n'
+        'XDU D1 D 0 Y -0.5 0.9 0.0\n'
+        'XDU O1 O 0 Y -0.5 -1.3 0.0\n'
+        'loop_\n'
+        '_chem_comp_bond.comp_id\n'
+        '_chem_comp_bond.atom_id_1\n'
+        '_chem_comp_bond.atom_id_2\n'
+        '_chem_comp_bond.value_order\n'
+        '_chem_comp_bond.pdbx_aromatic_flag\n'
+        'XDU C1 C2 SING N\n'
+        'XDU C1 D1 SING N\n'
+        'XDU C1 O1 SING N\n'
+    )
+    cfg = pipeline.WholePdbPipeline.Config(
+        buckets=None,
+        ccd_leaving_atoms=True,
+    )
+    data_pipeline = pipeline.WholePdbPipeline(config=cfg)
+    fold_input = folding_input.Input(
+        name='deuterium_ligand_bond',
+        chains=[
+            folding_input.ProteinChain(
+                id='A',
+                sequence='AAA',
+                ptms=[],
+                unpaired_msa='',
+                paired_msa='',
+                templates=[],
+            ),
+            folding_input.Ligand(id='B', ccd_ids=['XDU']),
+        ],
+        bonded_atom_pairs=[(('A', 2, 'CB'), ('B', 1, 'C1'))],
+        rng_seeds=[0],
+        user_ccd=user_ccd,
+    )
+    feats = data_pipeline.process_item(
+        fold_input=fold_input,
+        random_state=np.random.RandomState(0),
+        ccd=chemical_components.Ccd(user_ccd=user_ccd),
+    )
+    layout = feats['token_atoms_layout'].item()
+    lig_atoms = {
+        str(a)
+        for c, a in zip(
+            layout.chain_id.ravel(), layout.atom_name.ravel(), strict=True
+        )
+        if c == 'B' and a
+    }
+    self.assertEqual(lig_atoms, {'C1', 'C2'})
+
+
 if __name__ == '__main__':
   absltest.main()

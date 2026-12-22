@@ -1219,6 +1219,51 @@ class InputTest(parameterized.TestCase):
           user_ccd=bad_arg_component.to_string() + gly_component.to_string(),
       )
 
+  def test_user_ccd_allows_model_coords_without_ideal_columns(self):
+    ccd = chemical_components.Ccd()
+    arg_model_only = dict(ccd['ARG'].items())
+    for key in (
+        '_chem_comp_atom.pdbx_model_Cartn_x_ideal',
+        '_chem_comp_atom.pdbx_model_Cartn_y_ideal',
+        '_chem_comp_atom.pdbx_model_Cartn_z_ideal',
+    ):
+      del arg_model_only[key]
+    fold_input = folding_input.Input(
+        name='model_coords_only',
+        chains=[folding_input.ProteinChain(id='A', sequence='P', ptms=[])],
+        rng_seeds=[10],
+        user_ccd=cif_dict.CifDict(arg_model_only).to_string(),
+    )
+    self.assertIsNotNone(fold_input.user_ccd)
+
+  def test_user_ccd_leading_comments_and_blank_lines(self):
+    ccd = chemical_components.Ccd()
+    gly_cif = (
+        '\n# Leading comment before data_ block\n'
+        '# Second comment line\n\n'
+        + cif_dict.CifDict(ccd['GLY']).to_string()
+    )
+    fold_input = folding_input.Input(
+        name='leading_comments',
+        chains=[folding_input.Ligand(id='L', ccd_ids=['GLY'])],
+        rng_seeds=[1],
+        user_ccd=gly_cif,
+    )
+    loaded = chemical_components.Ccd(user_ccd=fold_input.user_ccd)
+    self.assertIn('GLY', loaded.user_ccd_keys)
+
+  def test_model_residue_numbering_without_residue_numbering(self):
+    fold_input = folding_input.Input(
+        name='mrn_only',
+        chains=[folding_input.ProteinChain(id='A', sequence='ACDE', ptms=[])],
+        rng_seeds=[1],
+        model_residue_numbering={'A': [10, 11, 15, 16]},
+    )
+    self.assertEqual(
+        [fold_input.model_residue_id('A', i) for i in (1, 2, 3, 4)],
+        [10, 11, 15, 16],
+    )
+
   @parameterized.named_parameters(
       dict(
           testcase_name='with_dialect_and_version',

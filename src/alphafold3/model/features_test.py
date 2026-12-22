@@ -419,5 +419,188 @@ def test_identical_sequences_keep_distinct_templates(second, length, template_pa
   assert aatype[0, 0] == 21
   np.testing.assert_array_equal(aatype[0, positions], 0)
 
+@pytest.mark.parametrize('mode', ['no_date', 'q_date', 'no_ideal_cols', 'no_coords'])
+def test_custom_ccd_reference_conformer_fallbacks(mode):
+  if mode == 'no_coords':
+    user_ccd = (
+        'data_XNO\n'
+        '_chem_comp.id XNO\n'
+        '_chem_comp.type NON-POLYMER\n'
+        'loop_\n'
+        '_chem_comp_atom.comp_id\n'
+        '_chem_comp_atom.atom_id\n'
+        '_chem_comp_atom.type_symbol\n'
+        '_chem_comp_atom.charge\n'
+        '_chem_comp_atom.pdbx_leaving_atom_flag\n'
+        '_chem_comp_atom.pdbx_model_Cartn_x_ideal\n'
+        '_chem_comp_atom.pdbx_model_Cartn_y_ideal\n'
+        '_chem_comp_atom.pdbx_model_Cartn_z_ideal\n'
+        'XNO C1 C 0 N ? ? ?\n'
+        'XNO C2 C 0 N ? ? ?\n'
+        'XNO O1 O 0 N ? ? ?\n'
+        'loop_\n'
+        '_chem_comp_bond.comp_id\n'
+        '_chem_comp_bond.atom_id_1\n'
+        '_chem_comp_bond.atom_id_2\n'
+        '_chem_comp_bond.value_order\n'
+        '_chem_comp_bond.pdbx_aromatic_flag\n'
+        'XNO C1 C2 SING N\n'
+        'XNO C2 O1 DOUB N\n'
+    )
+    code = 'XNO'
+  else:
+    date_line = {
+        'no_date': '',
+        'q_date': '_chem_comp.pdbx_modified_date ?\n',
+        'no_ideal_cols': '_chem_comp.pdbx_modified_date 2026-01-01\n',
+    }[mode]
+    ideal_hdr = (
+        ''
+        if mode == 'no_ideal_cols'
+        else (
+            '_chem_comp_atom.pdbx_model_Cartn_x_ideal\n'
+            '_chem_comp_atom.pdbx_model_Cartn_y_ideal\n'
+            '_chem_comp_atom.pdbx_model_Cartn_z_ideal\n'
+        )
+    )
+    ideal_vals = '' if mode == 'no_ideal_cols' else ' ? ? ?'
+    user_ccd = (
+        f'data_XMD\n_chem_comp.id XMD\n_chem_comp.type NON-POLYMER\n{date_line}'
+        'loop_\n'
+        '_chem_comp_atom.comp_id\n'
+        '_chem_comp_atom.atom_id\n'
+        '_chem_comp_atom.type_symbol\n'
+        '_chem_comp_atom.charge\n'
+        '_chem_comp_atom.pdbx_leaving_atom_flag\n'
+        '_chem_comp_atom.model_Cartn_x\n'
+        '_chem_comp_atom.model_Cartn_y\n'
+        '_chem_comp_atom.model_Cartn_z\n'
+        f'{ideal_hdr}'
+        f'XMD C1 C 0 N 0.0 0.0 0.0{ideal_vals}\n'
+        f'XMD C2 C 0 N 1.5 0.0 0.0{ideal_vals}\n'
+        f'XMD O1 O 0 N 2.2 1.1 0.0{ideal_vals}\n'
+        'loop_\n'
+        '_chem_comp_bond.comp_id\n'
+        '_chem_comp_bond.atom_id_1\n'
+        '_chem_comp_bond.atom_id_2\n'
+        '_chem_comp_bond.value_order\n'
+        '_chem_comp_bond.pdbx_aromatic_flag\n'
+        'XMD C1 C2 SING N\n'
+        'XMD C2 O1 DOUB N\n'
+    )
+    code = 'XMD'
+  ccd = chemical_components.Ccd(user_ccd=user_ccd)
+  ref, _, _ = features.get_reference(
+      res_name=code,
+      chemical_components_data=None,
+      ccd=ccd,
+      random_state=np.random.RandomState(0),
+      conformer_max_iterations=None,
+      ref_max_modified_date=datetime.date(2021, 9, 30),
+  )
+  coords = np.stack([ref[a]['positions'] for a in ('C1', 'C2', 'O1')])
+  d_c1_c2 = float(np.linalg.norm(coords[0] - coords[1]))
+  d_c2_o1 = float(np.linalg.norm(coords[1] - coords[2]))
+  assert 1.1 < d_c1_c2 < 1.8
+  assert 1.0 < d_c2_o1 < 1.6
+
+
+def test_free_standard_residue_ligand_emits_intra_residue_bonds():
+  ccd = chemical_components.Ccd()
+  inp = folding_input.Input(
+      name='free_ala_ligand',
+      rng_seeds=(1,),
+      chains=(
+          folding_input.ProteinChain(
+              id='A',
+              sequence='ALA',
+              ptms=(),
+              unpaired_msa='',
+              paired_msa='',
+              templates=(),
+          ),
+          folding_input.Ligand(id='B', ccd_ids=('ALA',)),
+      ),
+  )
+  (batch,) = featurise_input(inp, ccd, buckets=None)
+  gmask = np.asarray(batch['tokens_to_ligand_ligand_bonds:gather_mask']).astype(
+      bool
+  ).all(-1)
+  pairs = np.asarray(batch['tokens_to_ligand_ligand_bonds:gather_idxs'])[gmask]
+  asym = np.asarray(batch['asym_id'])
+  assert len(pairs) == 5
+  assert np.all(asym[pairs] == 2)
+
+
+def test_rdkit_ccd_bond_orders_handles_arom_and_heavy_atom_only_pyridone():
+  user_ccd = (
+      'data_XPY\n'
+      '_chem_comp.id XPY\n'
+      '_chem_comp.type NON-POLYMER\n'
+      'loop_\n'
+      '_chem_comp_atom.comp_id\n'
+      '_chem_comp_atom.atom_id\n'
+      '_chem_comp_atom.type_symbol\n'
+      '_chem_comp_atom.charge\n'
+      'XPY N1 N 0\n'
+      'XPY C2 C 0\n'
+      'XPY O2 O 0\n'
+      'XPY C3 C 0\n'
+      'XPY C4 C 0\n'
+      'XPY C5 C 0\n'
+      'XPY C6 C 0\n'
+      'loop_\n'
+      '_chem_comp_bond.comp_id\n'
+      '_chem_comp_bond.atom_id_1\n'
+      '_chem_comp_bond.atom_id_2\n'
+      '_chem_comp_bond.value_order\n'
+      '_chem_comp_bond.pdbx_aromatic_flag\n'
+      'XPY N1 C2 sing n\n'
+      'XPY C2 O2 doub n\n'
+      'XPY C2 C3 sing n\n'
+      'XPY C3 C4 doub n\n'
+      'XPY C4 C5 sing n\n'
+      'XPY C5 C6 doub n\n'
+      'XPY C6 N1 sing n\n'
+      'data_XAR\n'
+      '_chem_comp.id XAR\n'
+      '_chem_comp.type NON-POLYMER\n'
+      'loop_\n'
+      '_chem_comp_atom.comp_id\n'
+      '_chem_comp_atom.atom_id\n'
+      '_chem_comp_atom.type_symbol\n'
+      '_chem_comp_atom.charge\n'
+      'XAR C1 C 0\n'
+      'XAR C2 C 0\n'
+      'XAR C3 C 0\n'
+      'XAR C4 C 0\n'
+      'XAR C5 C 0\n'
+      'XAR C6 C 0\n'
+      'loop_\n'
+      '_chem_comp_bond.comp_id\n'
+      '_chem_comp_bond.atom_id_1\n'
+      '_chem_comp_bond.atom_id_2\n'
+      '_chem_comp_bond.value_order\n'
+      '_chem_comp_bond.pdbx_aromatic_flag\n'
+      'XAR C1 C2 arom n\n'
+      'XAR C2 C3 AROM N\n'
+      'XAR C3 C4 AROM N\n'
+      'XAR C4 C5 AROM N\n'
+      'XAR C5 C6 AROM N\n'
+      'XAR C6 C1 AROM N\n'
+  )
+  ccd = chemical_components.Ccd(user_ccd=user_ccd)
+  assert features._ccd_bond_orders(ccd, 'XAR')[('C1', 'C2')] == (
+      features.BOND_ORDER_AROMATIC
+  )
+  rdk_py = features.rdkit_ccd_bond_orders(ccd, 'XPY')
+  assert rdk_py is not None
+  assert rdk_py[('C2', 'N1')] == features.BOND_ORDER_AROMATIC
+  assert rdk_py[('C2', 'O2')] == features.BOND_ORDER_DOUBLE
+  rdk_ar = features.rdkit_ccd_bond_orders(ccd, 'XAR')
+  assert rdk_ar is not None
+  assert all(v == features.BOND_ORDER_AROMATIC for v in rdk_ar.values())
+
+
 if __name__ == '__main__':
   absltest.main()

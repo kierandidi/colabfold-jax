@@ -424,7 +424,12 @@ class WholePdbPipeline:
     )
 
     # Padding shapes for all features.
-    num_atoms = padded_token_length * self._config.average_num_atoms_per_token
+    actual_num_atoms = int(all_token_atoms_layout.atom_name.astype(bool).sum())
+    num_atoms = max(
+        padded_token_length * self._config.average_num_atoms_per_token,
+        actual_num_atoms,
+        self._config.atom_cross_att_keys_subset_size,
+    )
     # Round up to next multiple of subset size.
     num_atoms = int(
         np.ceil(num_atoms / self._config.atom_cross_att_queries_subset_size)
@@ -648,7 +653,7 @@ class WholePdbPipeline:
           names = entry.get('_chem_comp_atom.atom_id', ())
           flags = entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ())
           elements = entry.get('_chem_comp_atom.type_symbol', ())
-          leaving = {n for n, f, e in zip(names, flags, elements) if f == 'Y' and e not in ('H', 'D')}
+          leaving = {n for n, f, e in zip(names, flags, elements) if f == 'Y' and e.upper() not in ('H', 'D')}
           if leaving:
             authored = fold_input.authored_residue_id(chain.id, int(position))
             ccd_leaving.setdefault((str(chain.id), authored), set()).update(leaving)
@@ -686,7 +691,7 @@ class WholePdbPipeline:
               continue
             drop = {n for n, f, el in zip(entry.get('_chem_comp_atom.atom_id', ()),
                                           entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ()),
-                                          entry.get('_chem_comp_atom.type_symbol', ())) if f == 'Y' and el != 'H'}
+                                          entry.get('_chem_comp_atom.type_symbol', ())) if f == 'Y' and el.upper() not in ('H', 'D')}
             if not drop and INNER_TERMINAL_ATOMS == 'leaving_all':
               drop = {'OXT'} if prot else {'OP3', 'O3P'}  # of3 MOLECULE_TYPE_TO_LEAVING_ATOMS
           ccd_leaving[(chain, r)] = ccd_leaving.get((chain, r), set()) | drop

@@ -178,6 +178,21 @@ def _load_ccd_msgpack_cached(
 _load_ccd_msgpack_cached.cache_clear = _load_ccd_cached_unlocked.cache_clear
 
 
+def parse_multi_data_cif(cif_string: str) -> dict[str, cif_dict.CifDict]:
+  """Parses a multi-data CIF string, ignoring leading comments and blank lines."""
+  lines = cif_string.splitlines(keepends=True)
+  start = 0
+  while start < len(lines):
+    stripped = lines[start].strip()
+    if not stripped or stripped.startswith('#'):
+      start += 1
+    else:
+      break
+  if start:
+    cif_string = ''.join(lines[start:])
+  return cif_dict.parse_multi_data_cif(cif_string)
+
+
 class Ccd(Mapping[str, Mapping[str, Sequence[str]]]):
   """Chemical Components found in PDB (CCD) constants.
 
@@ -187,7 +202,7 @@ class Ccd(Mapping[str, Mapping[str, Sequence[str]]]):
   Wraps the dict to prevent accidental mutation.
   """
 
-  __slots__ = ('_dict', '_ccd_msgpack_path')
+  __slots__ = ('_dict', '_ccd_msgpack_path', '_user_ccd_keys')
 
   def __init__(
       self,
@@ -206,16 +221,22 @@ class Ccd(Mapping[str, Mapping[str, Sequence[str]]]):
     """
     self._ccd_msgpack_path = ccd_msgpack_path or _CCD_MSGPACK_FILE
     self._dict = _load_ccd_msgpack_cached(self._ccd_msgpack_path)
+    self._user_ccd_keys: frozenset[str] = frozenset()
 
     if user_ccd is not None:
       if not user_ccd:
         raise ValueError('User CCD cannot be an empty string.')
       user_ccd_cifs = {
           key: value.to_dict()
-          for key, value in cif_dict.parse_multi_data_cif(user_ccd).items()
+          for key, value in parse_multi_data_cif(user_ccd).items()
       }
+      self._user_ccd_keys = frozenset(user_ccd_cifs)
       # layered over the cached dictionary rather than written into it
       self._dict = collections.ChainMap(user_ccd_cifs, self._dict)
+
+  @property
+  def user_ccd_keys(self) -> frozenset[str]:
+    return self._user_ccd_keys
 
   def __getitem__(self, key: object) -> Mapping[str, Sequence[str]]:
     if not isinstance(key, str):

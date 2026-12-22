@@ -34,6 +34,7 @@ _RDKIT_MMCIF_TO_BOND_TYPE: Mapping[str, rd_chem.BondType] = {
     'SING': rd_chem.BondType.SINGLE,
     'DOUB': rd_chem.BondType.DOUBLE,
     'TRIP': rd_chem.BondType.TRIPLE,
+    'AROM': rd_chem.BondType.AROMATIC,
 }
 
 _RDKIT_BOND_TYPE_TO_MMCIF: Mapping[rd_chem.BondType, str] = {
@@ -501,7 +502,7 @@ def parse_bond_data(
   begin_atoms = mol_cif.get('_chem_comp_bond.atom_id_1', [])
   end_atoms = mol_cif.get('_chem_comp_bond.atom_id_2', [])
   orders = mol_cif.get('_chem_comp_bond.value_order', [])
-  bond_types = [_RDKIT_MMCIF_TO_BOND_TYPE[order] for order in orders]
+  bond_types = [_RDKIT_MMCIF_TO_BOND_TYPE[order.upper()] for order in orders]
 
   declared = (
       declared_coordination if declared_coordination is not None
@@ -515,13 +516,20 @@ def parse_bond_data(
 
   try:
     aromatic_flags = mol_cif.get('_chem_comp_bond.pdbx_aromatic_flag', [])
-    is_aromatic = [{'Y': True, 'N': False}[flag] for flag in aromatic_flags]
+    is_aromatic = [
+        {'Y': True, 'N': False}[flag.upper()] for flag in aromatic_flags
+    ]
   except KeyError:
     if force_parse:
       # Set them all to not aromatic.
       is_aromatic = [False for _ in begin_atoms]
     else:
       raise
+
+  is_aromatic = [
+      flag or (bond_type == rd_chem.BondType.AROMATIC)
+      for flag, bond_type in zip(is_aromatic, bond_types, strict=True)
+  ]
 
   return begin_atoms, end_atoms, bond_types, is_aromatic
 

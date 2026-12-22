@@ -365,7 +365,12 @@ def _remove_dropped_atoms_from_layouts(batch, drop):
 
 
 
-def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=False):
+_TERMINAL_CONFORMER_ATOMS = frozenset({'OXT', 'OP3', 'O3P'})
+
+
+def _override_ref_conformers(
+    batch, conformers, tokens=None, own_residue_only=False, fold_input=None
+):
   """Replace ref_pos with another model's reference conformers, by atom name.
 
   AF3 (and so featurise_spec) takes reference coordinates from the CCD ideal
@@ -384,16 +389,24 @@ def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=Fa
 
   `conformers` maps a residue code to (atom_names, positions). Atoms whose names
   are absent (AF3's terminal OXT, which chai's conformers do not carry) keep the
-  coordinates they already had.
+  coordinates they already had. Residues overridden in `fold_input.user_ccd` or
+  containing non-terminal atom names absent from the stock conformer table keep
+  their existing conformer untouched so two frames are never stitched together.
 
   own_residue_only: a token whose residue is not the restype's own code keeps its conformer -- boltz2's one-token
   modified residue reads UNK but is its own component (boltz 2.2.1 data/parse/schema.py:645-795), and UNK's table
   would rewrite the six atoms it shares by name.
   """
-  from alphafold3.constants import residue_names
-  layout = batch.get('token_atoms_layout') if own_residue_only else None
+  from alphafold3.constants import chemical_components, residue_names
+  layout = batch.get('token_atoms_layout')
   if layout is not None:
     layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  user_text = getattr(fold_input, 'user_ccd', None) if fold_input is not None else None
+  user_ccd_codes = (
+      frozenset(chemical_components.parse_multi_data_cif(user_text))
+      if user_text
+      else frozenset()
+  )
 
   pos = np.array(batch['ref_pos'])
   mask = np.asarray(batch['ref_mask'])
@@ -430,17 +443,28 @@ def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=Fa
     if atomised[t]:
       continue
     code = names_3[int(aatype[t])] if int(aatype[t]) < len(names_3) else None
+    if code in user_ccd_codes:
+      continue
     entry = conformers.get(code)
     if entry is None:
       continue
-    if layout is not None and str(layout.res_name[t, int(np.argmax(mask[t]))]) != code:
+    live = [(a, decode(chars[t, a])) for a in range(pos.shape[1]) if mask[t, a]]
+    if not live:
+      continue
+    res_name = str(layout.res_name[t, live[0][0]]) if layout is not None else None
+    if res_name in user_ccd_codes:
+      continue
+    if own_residue_only and res_name is not None and res_name != code:
       continue
     ref_names, ref_pos = entry
     lookup = {n: i for i, n in enumerate(ref_names)}
-    for a in range(pos.shape[1]):
-      if not mask[t, a]:
-        continue
-      j = lookup.get(decode(chars[t, a]))
+    if any(
+        name not in lookup and name not in _TERMINAL_CONFORMER_ATOMS
+        for _, name in live
+    ):
+      continue
+    for a, name in live:
+      j = lookup.get(name)
       if j is not None:
         pos[t, a] = ref_pos[j]
         n_replaced += 1
@@ -470,7 +494,7 @@ def _zero_unknown_nucleotide_ref_pos(batch):
   return int(np.sum(unk_nuc))
 
 
-def _raw_last_conformer(batch):
+def _raw_last_conformer(batch, fold_input=None):
   """boltz2 never centres or rotates its last conformer group: give it boltz's stored conformer, raw."""
   from alphafold3.constants import boltz2_conformers
   uid = np.asarray(batch['ref_space_uid'])
@@ -479,8 +503,13 @@ def _raw_last_conformer(batch):
     return 0
   last = int(uid[mask].max())
   tokens = np.nonzero(((uid == last) & mask).any(-1))[0].tolist()
-  return _override_ref_conformers(batch, boltz2_conformers.as_conformers(), tokens=tokens,
-                                 own_residue_only=True)
+  return _override_ref_conformers(
+      batch,
+      boltz2_conformers.as_conformers(),
+      tokens=tokens,
+      own_residue_only=True,
+      fold_input=fold_input,
+  )
 
 
 def _zero_msa(batch):
@@ -1994,7 +2023,7 @@ def _translate_conformers(batch, max_translation=1.0, normal=False):
   batch['ref_pos'] = flat.reshape(pos.shape)
 
 
-def _intellifold2_conformers(batch):
+def _intellifold2_conformers(batch, fold_input=None):
   """IntelliFold-2's reference frame: every standard residue on its CCD cache's one conformer, uncentred, and then ONE
   uniform rotation and N(0, 1) shift for the whole ref_pos (featurizer.py: center_random_augmentation(ref_pos[None],
   ..., centering=False)) - where features.py's random_augmentation turns and moves each residue on its own."""
@@ -2005,7 +2034,7 @@ def _intellifold2_conformers(batch):
   # seeded by the positions BEFORE the override - features.py's per-seed draw - since a protein's tabled conformers
   # are the same for every seed and would give every seed the same motion, where native draws one afresh
   seed = np.frombuffer(hashlib.sha256(np.asarray(batch['ref_pos'], np.float32).tobytes()).digest()[:8], np.uint64)[0]
-  _override_ref_conformers(batch, intellifold2_conformers.as_conformers())
+  _override_ref_conformers(batch, intellifold2_conformers.as_conformers(), fold_input=fold_input)
   pos = np.array(batch['ref_pos'], dtype=np.float32)
   mask = np.asarray(batch['ref_mask']) > 0
   rng = np.random.default_rng(seed)
@@ -2700,7 +2729,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('normal_shift_conformers'):
     _translate_conformers(batch, normal=True)
   if knobs.get('intellifold2_conformers'):
-    _intellifold2_conformers(batch)
+    _intellifold2_conformers(batch, fold_input=fold_input)
   if not knobs:
     return batch
 
@@ -2754,12 +2783,17 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
                        implicit_backbone=knobs.get('drop_inner_terminal_atoms') == 'keep_all')
   if knobs.get('std_conformers'):
     from alphafold3.constants import chai1_conformers
-    _override_ref_conformers(batch, chai1_conformers.as_conformers())
+    _override_ref_conformers(batch, chai1_conformers.as_conformers(), fold_input=fold_input)
   if knobs.get('helixfold3_conformers'):
     from alphafold3.constants import helixfold3_conformers
-    _override_ref_conformers(batch, helixfold3_conformers.as_conformers(), own_residue_only=True)
+    _override_ref_conformers(
+        batch,
+        helixfold3_conformers.as_conformers(),
+        own_residue_only=True,
+        fold_input=fold_input,
+    )
   if knobs.get('raw_last_conformer'):
-    _raw_last_conformer(batch)
+    _raw_last_conformer(batch, fold_input=fold_input)
   if knobs.get('esmfold2_ref_pos'):
     # ESMFold2's atom encoder reads its ccd.pkl conformers (see
     # constants/esmfold2_ref_pos.py), not the CCD ideal values AF3 uses.
@@ -2767,7 +2801,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     # so an atom the table does not carry -- AF3's terminal OXT -- keeps the
     # coordinate it already had rather than being zeroed.
     from alphafold3.constants import esmfold2_ref_pos
-    _override_ref_conformers(batch, esmfold2_ref_pos.as_conformers())
+    _override_ref_conformers(batch, esmfold2_ref_pos.as_conformers(), fold_input=fold_input)
     # Stock prepare_input.py zeroes ref_pos for unknown nucleotides (N, DN)
     # because they have no CCD conformer; AF3's pipeline gave them CCD coords.
     _zero_unknown_nucleotide_ref_pos(batch)
@@ -3082,6 +3116,7 @@ def _modified_self_bonds(batch, fold_input):
   that pair until this.
   """
   from alphafold3.constants import decoded_ccd
+  from alphafold3.model import features
   ccd = decoded_ccd.get_ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
   asym_of = _chain_asym_ids(batch, fold_input)
   code_of = {}
@@ -3099,7 +3134,7 @@ def _modified_self_bonds(batch, fold_input):
   rmask = np.asarray(batch['ref_mask']).astype(bool)
   out = np.zeros(residue_index.shape, np.int32)
   # boltz const.bond_type_ids: OTHER 0, SINGLE 1, DOUBLE 2, TRIPLE 3, AROMATIC 4
-  order = {'SING': 1, 'DOUB': 2, 'TRIP': 3}
+  order = {'SING': 1, 'DOUB': 2, 'TRIP': 3, 'AROM': 4}
   for t in range(residue_index.shape[0]):
     code = code_of.get((int(asym_id[t]), int(residue_index[t])))
     c = ccd.get(code) if code else None
@@ -3107,6 +3142,7 @@ def _modified_self_bonds(batch, fold_input):
       continue
     present = {''.join(chr(int(x) + 32) for x in row).strip()
                for row, m in zip(chars[t], rmask[t]) if m}
+    rdk_table = features.rdkit_ccd_bond_orders(ccd, code)
     arom = c.get('_chem_comp_bond.pdbx_aromatic_flag',
                  ['N'] * len(c['_chem_comp_bond.atom_id_1']))
     last = None
@@ -3114,7 +3150,12 @@ def _modified_self_bonds(batch, fold_input):
                            c['_chem_comp_bond.atom_id_2'],
                            c['_chem_comp_bond.value_order'], arom):
       if a in present and b in present:
-        last = 4 if ar == 'Y' else order.get(o, 0)
+        fallback = 4 if ar.upper() == 'Y' else order.get(o.upper(), 0)
+        last = (
+            rdk_table.get(tuple(sorted((a, b))), fallback)
+            if rdk_table is not None
+            else fallback
+        )
     if last is not None:
       out[t] = last + 1
   batch['self_bond_type'] = out
@@ -3176,11 +3217,11 @@ def _rdkit_bond_orders(batch, fold_input):
 
   features._ccd_bond_orders reads the CCD's pdbx_aromatic_flag, which is N on rings RDKit perceives as aromatic
   (uracil, guanine's six-membered ring, a pyridone); boltz reads RDKit's bond types (boltz 2.2.1
-  data/parse/schema.py:766). Only a bond inside one CCD residue is retyped; a link between residues stays COVALENT,
-  and a component from the job's userCCD, a metal complex or one RDKit cannot sanitise keeps the CCD's flags. A SMILES
-  ligand is typed from its own mol afterwards (_boltz_smiles_atom_names)."""
-  from alphafold3.constants import chemical_components
-  from alphafold3.cpp import cif_dict
+  data/parse/schema.py:766). Only a bond inside one CCD residue is retyped (including components from
+  `fold_input.user_ccd`); a link between residues stays COVALENT, and a metal complex or one RDKit cannot
+  sanitise keeps the CCD's flags. A SMILES ligand is typed from its own mol afterwards
+  (_boltz_smiles_atom_names)."""
+  from alphafold3.constants import decoded_ccd
   from alphafold3.model import features
   key = 'tokens_to_ligand_ligand_bonds:gather_idxs'
   layout = batch.get('token_atoms_layout')
@@ -3188,8 +3229,7 @@ def _rdkit_bond_orders(batch, fold_input):
   if key not in batch or 'ligand_ligand_bond_order' not in batch or layout is None:
     return batch
   user_text = getattr(fold_input, 'user_ccd', None) if fold_input is not None else None
-  user = set(cif_dict.parse_multi_data_cif(user_text)) if user_text else set()
-  ccd = chemical_components.Ccd()
+  ccd = decoded_ccd.get_ccd(user_ccd=user_text)
   pairs = np.asarray(batch[key])
   gmask = np.asarray(batch.get('tokens_to_ligand_ligand_bonds:gather_mask',
                                np.ones_like(pairs))).astype(bool).all(-1)
@@ -3207,7 +3247,7 @@ def _rdkit_bond_orders(batch, fold_input):
     if not gmask[k] or (asym[a], resi[a]) != (asym[b], resi[b]):
       continue
     (res, name_a), (res_b, name_b) = atom(a), atom(b)
-    if res is None or res != res_b or res in user:
+    if res is None or res != res_b:
       continue
     table = features.rdkit_ccd_bond_orders(ccd, res)
     if table is not None:

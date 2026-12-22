@@ -1111,10 +1111,25 @@ def _validate_user_ccd_keys(keys: Sequence[str], component_name: str) -> None:
       '_chem_comp_bond.pdbx_aromatic_flag',
   )
   required_keys = set(mandatory_keys)
+  key_set = set(keys)
   # Bondless components (e.g. ions) legitimately omit the whole bond category.
-  if not any(key.startswith('_chem_comp_bond.') for key in keys):
+  if not any(key.startswith('_chem_comp_bond.') for key in key_set):
     required_keys = {key for key in required_keys if not key.startswith('_chem_comp_bond.')}
-  if missing_keys := required_keys - set(keys):
+  # Model-only custom CCDs may omit all three ideal coordinate columns when all
+  # three model_Cartn_* columns are supplied instead.
+  ideal_coord_keys = {
+      '_chem_comp_atom.pdbx_model_Cartn_x_ideal',
+      '_chem_comp_atom.pdbx_model_Cartn_y_ideal',
+      '_chem_comp_atom.pdbx_model_Cartn_z_ideal',
+  }
+  model_coord_keys = {
+      '_chem_comp_atom.model_Cartn_x',
+      '_chem_comp_atom.model_Cartn_y',
+      '_chem_comp_atom.model_Cartn_z',
+  }
+  if not (ideal_coord_keys & key_set) and model_coord_keys <= key_set:
+    required_keys -= ideal_coord_keys
+  if missing_keys := required_keys - key_set:
     raise ValueError(
         f'Component {component_name} in the user-defined CCD is missing these'
         f' keys: {missing_keys}'
@@ -1219,7 +1234,13 @@ class Input:
     object.__setattr__(self, '_model_residue_ids', {
         (chain, authored): model
         for chain, numbers in (self.model_residue_numbering or {}).items()
-        for authored, model in zip(self.residue_numbering[chain], numbers, strict=True)
+        for authored, model in zip(
+            (self.residue_numbering or {}).get(
+                chain, range(1, len(numbers) + 1)
+            ),
+            numbers,
+            strict=True,
+        )
     })
     seq_idx: dict[tuple[str, int], int] = {}
     for chain, numbers in (self.residue_numbering or {}).items():
@@ -1255,9 +1276,9 @@ class Input:
         _check(c.token2, f'constraints[{k}] token2')
 
     if self.user_ccd is not None:
-      for component_name, component_cif in cif_dict.parse_multi_data_cif(
-          self.user_ccd
-      ).items():
+      for component_name, component_cif in (
+          chemical_components.parse_multi_data_cif(self.user_ccd).items()
+      ):
         _validate_user_ccd_keys(component_cif.keys(), component_name)
 
   @property
