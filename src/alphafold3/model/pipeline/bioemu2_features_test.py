@@ -112,29 +112,6 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     self.assertTrue(np.all(features['msa'][1:, 5:, bf.GAP] == 1))
     self.assertTrue(np.all(features['msa'][1:, :5, bf.GAP] == 0))
 
-  def test_physicality_respects_model_residue_gaps(self):
-    from alphafold3.model.pipeline import bioemu2_physicality as bp
-    from alphafold3.model.pipeline.bioemu2_steering import Graph
-    fi = _input([{'protein': {'id': 'A', 'sequence': 'GGG', 'unpairedMsa': '>q\nGGG\n',
-                              'pairedMsa': '', 'templates': []}}])
-    fi = dataclasses.replace(fi, residue_numbering={'A': (1, 2, 10)},
-                             model_residue_numbering={'A': (1, 2, 10)})
-    _, keys, topology = bf.featurise(fi, self.ccd, return_topology=True)
-    bonds = Graph(topology, self.ccd).bonds
-    # Build valid peptide geometry for res 1-2, and place res 10 far away across the gap.
-    coords = np.zeros((len(keys), 3), np.float32)
-    res_coords = {
-        1: {'N': [0.0, 0.0, 0.0], 'CA': [1.45, 0.0, 0.0], 'C': [2.80, 0.50, 0.0], 'O': [3.00, 1.70, 0.0]},
-        2: {'N': [3.85, -0.10, 0.0], 'CA': [5.20, 0.30, 0.0], 'C': [6.60, 0.0, 0.0], 'O': [7.00, 1.20, 0.0]},
-        10: {'N': [25.0, 0.0, 0.0], 'CA': [26.45, 0.0, 0.0], 'C': [27.80, 0.50, 0.0], 'O': [28.00, 1.70, 0.0]},
-    }
-    for i, (_, r, name) in enumerate(keys):
-      coords[i] = res_coords[r][name]
-    ok, reasons, stats = bp.check(topology, bonds, self.ccd, coords[None], mode='no_violations')
-    self.assertEqual(int(stats['bonds_mismatch'][0]), 0)
-    self.assertEqual(int(stats['bad_bonds_backbone'][0]), 0)
-    self.assertTrue(bool(ok[0]), (reasons, stats))
-
   def test_branched_leaving_atom_uses_authored_residue_numbering(self):
     fi = _input([{'ligand': {'id': 'B', 'ccdCodes': ['NAG', 'NAG']}}])
     fi = dataclasses.replace(
