@@ -1602,7 +1602,7 @@ class Model(hk.Module):
     # opendde too: native OpenDDE is built on Protenix and scores as it does (opendde/model/sample_confidence.py:
     # calculate_ptm/calculate_iptm, ranking 0.8 ipTM + 0.2 pTM + 0.5 * disorder(= 0) - 100 has_clash, the chain-pair
     # clash) -- with AF3's +0.5 * fraction_disordered its near-tied samples were ranked by disorder alone
-    px = model_name in model_config.PROTENIX_FAMILY or model_name == 'opendde'
+    px = model_name in model_config.PROTENIX_FAMILY or model_name in ('opendde', 'opendde_v2')
     if px:
       # the Protenix family's own pTM / ipTM (sample_confidence.py): rows averaged over all
       # tokens (pTM) or the other chains' (ipTM), the max over framed rows; a monomer's ipTM is 0

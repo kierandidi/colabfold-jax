@@ -388,10 +388,17 @@ def create_empty_output_struc_and_layout(
     if leaving:
       keep = np.array([
           chain_type not in mmcif_names.POLYMER_CHAIN_TYPES
+          or (
+              keep_modified_nucleotide_op3
+              and chain_type in mmcif_names.NUCLEIC_ACID_CHAIN_TYPES
+              and res_name not in atom_layout._STANDARD_NUCLEOTIDES
+              and name == 'OP3'
+          )
           or name not in leaving.get((str(chain), int(residue)), ())
-          for chain, residue, name, chain_type in zip(
+          for chain, residue, name, res_name, chain_type in zip(
               flat_output_layout.chain_id, flat_output_layout.res_id,
-              flat_output_layout.atom_name, flat_output_layout.chain_type, strict=True,
+              flat_output_layout.atom_name, flat_output_layout.res_name,
+              flat_output_layout.chain_type, strict=True,
           )
       ])
       flat_output_layout = flat_output_layout[keep]

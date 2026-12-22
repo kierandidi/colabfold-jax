@@ -1845,9 +1845,30 @@ def _unknown_masked(batch, unk=20, gap=21, unk_nucleic=30):
     return batch
   aatype = np.asarray(batch['aatype']).reshape(-1)
   real = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
-  protein = np.asarray(batch['is_protein']).astype(bool).reshape(-1) & (aatype == unk)
-  nucleic = ((np.asarray(batch['is_rna']) | np.asarray(batch['is_dna'])).astype(bool).reshape(-1)
-             & (aatype == unk_nucleic))
+  layout = batch.get('token_atoms_layout')
+  if layout is not None:
+    layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+    ref_mask = batch.get('ref_mask')
+    if ref_mask is not None:
+      ref_mask_b = np.asarray(ref_mask).astype(bool)
+      first_atom = np.argmax(ref_mask_b, axis=1)
+      has_atom = ref_mask_b.any(axis=1)
+      res_name = np.where(
+          has_atom,
+          layout.res_name[np.arange(aatype.size), first_atom].astype(str),
+          '',
+      )
+    else:
+      res_name = np.asarray(layout.res_name[:, 0], dtype=str).reshape(-1)
+    protein = np.asarray(batch['is_protein']).astype(bool).reshape(-1) & (res_name == 'UNK')
+    nucleic = (
+        (np.asarray(batch['is_rna']).astype(bool).reshape(-1) & (res_name == 'N'))
+        | (np.asarray(batch['is_dna']).astype(bool).reshape(-1) & (res_name == 'DN'))
+    )
+  else:
+    protein = np.asarray(batch['is_protein']).astype(bool).reshape(-1) & (aatype == unk)
+    nucleic = ((np.asarray(batch['is_rna']) | np.asarray(batch['is_dna'])).astype(bool).reshape(-1)
+               & (aatype == unk_nucleic))
   cols = np.flatnonzero((protein | nucleic) & real)
   if not cols.size:
     return batch
@@ -2298,6 +2319,9 @@ def _mse_residues(fold_input):
                    for name, pos in c.ptms if name == 'MSE')
 
 
+MSE_CONVERTED_RESIDUES: frozenset[tuple[str, int]] = frozenset()
+
+
 def _mse_to_met(fold_input):
   """A copy of `fold_input` with every selenomethionine a plain MET, as the vendor's parser reads it.
 
@@ -2305,9 +2329,8 @@ def _mse_to_met(fold_input):
   and its forks (json_to_feature.py: MSE -> MET, SE -> SD) fold MSE as MET: one MET token, SD a sulphur. Stock
   Protenix v2.0.0 / v1.0.0, Mol-1, OpenDDE v1.1.0 / v2, Boltz-2 and IntelliFold v2.0.4 all give MSE at 6 of a 17-mer
   the token [N CA C O CB CG SD CE] (sulphur). A declared bond to the selenium follows to SD.
-
-  The input is returned changed, nothing is remembered: the job's output then carries MET, as the vendors write it.
   """
+  global MSE_CONVERTED_RESIDUES
   from alphafold3.common import folding_input as fi
   converted, chains = set(), []
   for c in fold_input.chains:
@@ -2321,6 +2344,7 @@ def _mse_to_met(fold_input):
                   description=c.description, paired_msa=c.paired_msa, unpaired_msa=c.unpaired_msa,
                   templates=c.templates)
     chains.append(c)
+  MSE_CONVERTED_RESIDUES = frozenset(converted)
   if not converted:
     return fold_input
 
@@ -2332,6 +2356,33 @@ def _mse_to_met(fold_input):
   if pairs:
     pairs = [(end(a), end(b)) for a, b in pairs]
   return dataclasses.replace(fold_input, chains=chains, bonded_atom_pairs=pairs)
+
+
+def _restore_mse_output_struc(batch):
+  """Keep MSE/SE identity in empty_output_struc after _mse_to_met converted model features to MET/SD."""
+  if not MSE_CONVERTED_RESIDUES or 'empty_output_struc' not in batch:
+    return batch
+  raw_s = batch['empty_output_struc']
+  s = raw_s.item() if getattr(raw_s, 'ndim', None) == 0 else raw_s
+  chain_by_key = dict(zip(s._chains.key, s._chains.id))
+  res_is_mse = np.array([
+      (str(chain_by_key[ck]), int(rid)) in MSE_CONVERTED_RESIDUES and str(rn) == 'MET'
+      for ck, rid, rn in zip(s._residues.chain_key, s._residues.id, s._residues.name, strict=True)
+  ], dtype=bool)
+  if not res_is_mse.any():
+    return batch
+  new_res_name = np.where(res_is_mse, 'MSE', s._residues.name)
+  atom_is_sd = np.array([
+      (str(cid), int(rid)) in MSE_CONVERTED_RESIDUES and str(an) == 'SD'
+      for cid, rid, an in zip(s.chain_id, s.res_id, s.atom_name, strict=True)
+  ], dtype=bool)
+  new_atom_name = np.where(atom_is_sd, 'SE', s.atom_name)
+  new_atom_elem = np.where(atom_is_sd, 'SE', s.atom_element)
+  s = s.copy_and_update_residues(res_name=new_res_name).copy_and_update_atoms(
+      atom_name=new_atom_name, atom_element=new_atom_elem,
+  )
+  batch['empty_output_struc'] = np.array(s, dtype=object) if getattr(raw_s, 'ndim', None) == 0 else s
+  return batch
 
 
 def _largest_modified_residue(fold_input):
@@ -2592,9 +2643,11 @@ def _free_mse_structural_gather(batch, perms):
   return batch
 
 
-def _free_residue_msa(batch, unk=20):
+def _free_residue_msa(batch, unk=20, *, hf3=False):
   """A free residue kept on one token (_free_residues_as_polymers) is still a ligand to the vendors' MSA featuriser:
-  UNK in every row and in the profile, no deletions (genuine Protenix-v2 InferenceMSAFeaturizer.make_msa_feature)."""
+  UNK in every row and in the profile, no deletions (genuine Protenix-v2 InferenceMSAFeaturizer.make_msa_feature).
+  HelixFold3 keeps is_ligand=1, query MSA row = restype, remaining rows and profile = GAP
+  (PaddleHelix pipeline_aa_utils.py:198, 788, 943)."""
   layout = batch.get('token_atoms_layout')
   if not FREE_RESIDUE_CHAINS or layout is None or 'msa' not in batch:
     return batch
@@ -2602,10 +2655,30 @@ def _free_residue_msa(batch, unk=20):
   cols = np.flatnonzero(np.isin(layout.chain_id[:, 0].astype(str), list(FREE_RESIDUE_CHAINS)))
   if not cols.size:
     return batch
+  if hf3:
+    for key, val in (('is_ligand', 1), ('is_protein', 0), ('is_rna', 0), ('is_dna', 0)):
+      if key in batch:
+        v = np.array(batch[key], copy=True)
+        v[..., cols] = val
+        batch[key] = v
+    if 'empty_output_struc' in batch:
+      from alphafold3.constants import mmcif_names
+      raw_s = batch['empty_output_struc']
+      s = raw_s.item() if getattr(raw_s, 'ndim', None) == 0 else raw_s
+      new_types = np.where(
+          np.isin(s._chains.id.astype(str), list(FREE_RESIDUE_CHAINS)),
+          mmcif_names.NON_POLYMER_CHAIN, s._chains.type)
+      s = s.copy_and_update(chains=s._chains.copy_and_update(type=new_types))
+      batch['empty_output_struc'] = np.array(s, dtype=object) if getattr(raw_s, 'ndim', None) == 0 else s
   msa = np.array(batch['msa'], copy=True)
   mask = np.array(batch['msa_mask'], copy=True)
   live = np.flatnonzero(mask.any(-1))
-  msa[np.ix_(live, cols)] = unk
+  if hf3:
+    msa[np.ix_(live, cols)] = 21
+    if live.size:
+      msa[live[0], cols] = np.asarray(batch['aatype']).reshape(-1)[cols]
+  else:
+    msa[np.ix_(live, cols)] = unk
   mask[np.ix_(live, cols)] = True
   batch['msa'], batch['msa_mask'] = msa, mask
   for key in ('deletion_matrix', 'deletion_mean'):
@@ -2616,7 +2689,7 @@ def _free_residue_msa(batch, unk=20):
   if 'profile' in batch:
     profile = np.array(batch['profile'], copy=True)
     profile[cols] = 0.0
-    profile[cols, unk] = 1.0
+    profile[cols, 21 if hf3 else unk] = 1.0
     batch['profile'] = profile
   return batch
 
@@ -2663,6 +2736,8 @@ def prepare_input(fold_input, spec, *, ccd=None):
   )
   _check_input_conditioning(fold_input, spec)
   knobs = spec.featurise
+  global MSE_CONVERTED_RESIDUES
+  MSE_CONVERTED_RESIDUES = frozenset()
   if knobs.get('mse_to_met'):
     fold_input = _mse_to_met(fold_input)
   from alphafold3.model import features as af3_features
@@ -3072,7 +3147,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _native_nonprotein_msa(batch)
   mse_perms = {}
   if knobs.get('free_residue_one_token'):
-    _free_residue_msa(batch)
+    _free_residue_msa(batch, hf3=bool(knobs.get('hf3_features')))
     if fold_input is not None:
       mse_perms = _free_mse_atom_order(batch, fold_input)
   if knobs.get('complex_msa_profile'):
@@ -3138,6 +3213,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
       # the structural-token layout has its own atom windows, and it is the one
       # the diffusion runs on -- both need the convention.
       _padded_key_window(batch, prefix='struct/')
+  if knobs.get('mse_to_met'):
+    _restore_mse_output_struc(batch)
   return batch
 
 
@@ -3982,7 +4059,7 @@ def _restraint_bond_pairs(fold_input, *, implicit_nucleic=False):
     modified = {position for _, position in (chain.ptms if protein else chain.modifications)}
     for position, (number, letter) in enumerate(zip(numbers, chain.sequence, strict=True), 1):
       key = (chain.id, int(number))
-      positions[key] = position
+      positions[key] = fold_input.model_residue_id(chain.id, int(number)) if fold_input.model_residue_numbering else position
       if position not in modified and letter in letters:
         standard[key] = ('C', 'N') if protein else ("O3'", 'P')
   orders = fold_input.bonded_atom_orders or ('?',) * len(pairs)
@@ -4045,6 +4122,11 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
     token_of.setdefault(key, int(t))
     res_name[key[:2]] = str(layout.res_name[t, s])
   pairs = []
+  ccd_kind = None
+  if rule == 'discontinuous':
+    from alphafold3.constants import chemical_components
+    _ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
+    ccd_kind = lambda name: ''.join((_ccd.get(name) or {}).get('_chem_comp.type', ())).upper()
   for a, b in pairs_in:
     a, b = tuple(a), tuple(b)
     extra_retained_edge = rule == 'ligand' and frozenset((a, b)) not in covalent_pairs
@@ -4057,8 +4139,10 @@ def _declared_polymer_bonds(batch, fold_input, rule='all'):
         continue                            # rf3: kept only from an atomised (non-standard) residue
       if (rule == 'discontinuous' and a[0] == b[0]
           and abs(fold_input.model_residue_id(a[0], int(a[1]))
-                  - fold_input.model_residue_id(b[0], int(b[1]))) <= 1):
-        continue                            # adjacent residues: protenix leaves the link to the chain
+                  - fold_input.model_residue_id(b[0], int(b[1]))) <= 1
+          and not (_ccd_is_ligand(res_name.get((str(a[0]), int(a[1])), ''), ccd_kind)
+                   or _ccd_is_ligand(res_name.get((str(b[0]), int(b[1])), ''), ccd_kind))):
+        continue                            # adjacent polymer residues: protenix leaves the link to the chain
     elif poly_a or poly_b:
       poly = a if poly_a else b
       if (res_name.get((str(poly[0]), int(poly[1]))) in standard
