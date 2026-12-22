@@ -295,7 +295,7 @@ def convert_atom_transformer_block(sd, name_prefix):
 # OpenDDE residue vocab (STD_RESIDUES_WITH_GAP, 32) -> ours
 # (POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP, 31). Protein ALA..UNK (0-20) align
 # identically; nucleic acids reorder; OpenDDE's DNA-unknown 'DN'(30) has no ours slot
-# (dropped). RESTYPE_PERM[our_idx] = opendde_idx, so a one-hot weight column reorders
+# (carried separately in opendde_dn). RESTYPE_PERM[our_idx] = opendde_idx, so a one-hot weight column reorders
 # W_ours[:, our] = W_opendde[:, opendde]. (Protein-only design touches just 0-20.)
 RESTYPE_PERM = list(range(21)) + [31, 21, 22, 23, 24, 26, 27, 28, 29, 25]
 
@@ -354,6 +354,20 @@ def _s_inputs_adapter(w):
   return np.concatenate([restype, profile, deletion, a], axis=1).T   # (447, out)
 
 
+def _target_projection(weights):
+  """Keep native clients' 447-row matrix and save the two DNA rows for JAX."""
+  dn = np.array([384, 416]) + _RESTYPE_DROPPED
+  return {'weights': _s_inputs_adapter(weights),
+          'opendde_dn': np.asarray(weights)[:, dn].T}
+
+
+def _target_roles(embeddings):
+  """The expander adds one learned vector in the same 449-channel space."""
+  dn = np.array([384, 416]) + _RESTYPE_DROPPED
+  return {'single_input_role_embedding': _s_inputs_adapter(embeddings).T,
+          'opendde_dn': np.asarray(embeddings)[:, dn]}
+
+
 def convert_residue_features(sd):
   """OpenDDE loose residue-level linears -> our evoformer loose params.
 
@@ -364,7 +378,7 @@ def convert_residue_features(sd):
   """
   g = lambda n: np.asarray(sd[n])
   return {
-      'single_activations': {'weights': _s_inputs_adapter(g('linear_no_bias_sinit.weight'))},
+      'single_activations': _target_projection(g('linear_no_bias_sinit.weight')),
       # pair init from s_init(384) (opendde _seq_pair_embedding branch): plain .T
       'left_single':  {'weights': T(g('linear_no_bias_zinit1.weight'))},
       'right_single': {'weights': T(g('linear_no_bias_zinit2.weight'))},
@@ -484,19 +498,17 @@ def convert_structural_token_expander(ck, scope='structural_token_expander',
   the split-MLP linears/LN sit under `scope/single_split_*`.
 
   remap_s_inputs: OpenDDE's single_input_role_embedding is in the 449-dim s_inputs order
-  [a(384),restype32,profile32,del]; our diffusion consumes our 447-dim target_feat order
-  [restype31,profile31,del,a]. When True, remap the embedding rows to 447 so the expander
-  runs on our target_feat (s_inputs_res = target_feat) and produces target_feat_struct.
+  [a(384),restype32,profile32,del]. When True, store our native 447-dim target_feat
+  order [restype31,profile31,del,a] plus the two extra DNA columns for the JAX loader.
   """
   P = 'structural_token_expander.'
   g = lambda n: np.asarray(ck[P + n])
   proj = np.stack([T(g(f'pair_block_proj.{k}.weight')) for k in range(49)], axis=0)
   sire = g('single_input_role_embedding.weight')      # (7, 449)
-  if remap_s_inputs:
-    sire = np.stack([_remap_s_inputs_vec(row) for row in sire], axis=0)   # (7, 447)
+  roles = _target_roles(sire) if remap_s_inputs else {'single_input_role_embedding': sire}
   return {
       scope: {
-          'single_input_role_embedding': sire,
+          **roles,
           'single_role_embedding': g('single_role_embedding.weight'),
           'same_parent_embedding': g('same_parent_embedding.weight'),
           'same_residue_twin_embedding': g('same_residue_twin_embedding.weight'),
@@ -542,8 +554,8 @@ DEAD_TENSORS = (
 def convert_opendde_confidence(ck, scope='confidence_head', n_blocks=4):
   """OpenDDE confidence head -> our haiku params (flat {scope: {name: arr}}).
 
-  s1/s2 project the 449-dim s_inputs -> c_z; remapped to our 447 order via the same
-  s_inputs adapter as extra_msa_target_feat. The 4-block pairformer reuses
+  s1/s2 project all 449 input channels to c_z. The converter stores the two
+  DNA rows separately as in extra_msa_target_feat. The 4-block pairformer reuses
   convert_pairformer_block. plddt/resolved weight tensors [24,c_s,bins] copy straight
   through (einsum, no transpose). PAE/PDE/d linears transpose."""
   if not all(isinstance(v, np.ndarray) for v in ck.values()):
@@ -556,8 +568,8 @@ def convert_opendde_confidence(ck, scope='confidence_head', n_blocks=4):
           'resolved_weight': g('resolved_weight'),
       },
       f'{scope}/input_strunk_ln': ln(ck, P + 'input_strunk_ln'),
-      f'{scope}/linear_no_bias_s1': {'weights': _s_inputs_adapter(g('linear_no_bias_s1.weight'))},
-      f'{scope}/linear_no_bias_s2': {'weights': _s_inputs_adapter(g('linear_no_bias_s2.weight'))},
+      f'{scope}/linear_no_bias_s1': _target_projection(g('linear_no_bias_s1.weight')),
+      f'{scope}/linear_no_bias_s2': _target_projection(g('linear_no_bias_s2.weight')),
       f'{scope}/linear_no_bias_d': {'weights': T(g('linear_no_bias_d.weight'))},
       f'{scope}/linear_no_bias_d_wo_onehot': {'weights': T(g('linear_no_bias_d_wo_onehot.weight'))},
       f'{scope}/pae_ln': ln(ck, P + 'pae_ln'),
@@ -598,8 +610,7 @@ def convert_structural_token_refiner(ck, n_blocks=4, scope='structural_token_ref
 def convert_msa_init(sd):
   """OpenDDE msa_module input projections -> our evoformer msa-init loose params.
   linear_no_bias_m (c_m, 34) -> msa_activations; linear_no_bias_s (c_m, 449) ->
-  extra_msa_target_feat (447, c_m) via the s_inputs adapter (same 32->31 vocab +
-  order remap as sinit).
+  extra_msa_target_feat (447, c_m) plus opendde_dn (2, c_m), as for sinit.
 
   linear_no_bias_m's input is [restype one-hot(32), has_deletion, deletion_value],
   so its 32-class block is restype-indexed and takes the SAME RESTYPE_PERM as
@@ -618,7 +629,7 @@ def convert_msa_init(sd):
   return {
       'msa_activations': {'weights': T(m)},
       'extra_msa_target_feat':
-          {'weights': _s_inputs_adapter(sd['msa_module.linear_no_bias_s.weight'])},
+          _target_projection(sd['msa_module.linear_no_bias_s.weight']),
   }
 
 
@@ -715,7 +726,7 @@ def convert_opendde(ck):
               3, convert_atom_transformer_block, name_prefix=P)
     out.update(pref(stack_blocks(per), f'{DH}{P}/__layer_stack_no_per_layer/'))
   # OpenDDE structural-token expansion (opendde-only; the Model instantiates these
-  # on the has_structural path). Expander in our target_feat order (remap 449->447);
+  # on the has_structural path). Expander stores 447 columns plus 2 for DN.
   # refiner = 4-block pairformer reusing convert_pairformer_block.
   if any(k.startswith('structural_token_expander.') for k in ck):
     out.update(convert_structural_token_expander(

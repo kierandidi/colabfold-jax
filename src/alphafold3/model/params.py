@@ -302,6 +302,81 @@ def _dequantise_records(records):
   return out
 
 
+def _restore_protenix_dn_rows(params) -> None:
+  """Restore the two DNA-unknown channels for the six input projections.
+
+  Native clients still read 447 rows from each weights record. A fresh
+  Protenix conversion stores the other two rows alongside each projection.
+  The separate input single norm identifies the Protenix confidence head.
+  Mol-1 uses these same projections before its PairMixer adapter. Helico
+  shares this head but has a contact table and keeps the narrower input.
+  """
+  evo = 'diffuser/evoformer'
+  if 'diffuser/confidence_head/input_single_norm' not in params or 'contact_conditioning' in params:
+    return
+  head = 'diffuser/confidence_head/~_embed_features'
+  scopes = [f'{evo}/{k}' for k in (
+      'single_activations', 'left_single', 'right_single', 'extra_msa_target_feat')]
+  scopes += [f'{head}/{side}_target_feat_project' for side in ('left', 'right')]
+  present = ['protenix_dn' in params[k] for k in scopes]
+  if any(present) and not all(present):
+    raise ValueError('Incomplete Protenix DNA-unknown projection rows')
+  if not any(present):
+    # Substituting RNA N's rows would fold every input (the 449-wide target_feat
+    # is built for any chain) with weights the checkpoint never had, behind a log
+    # line. Refuse: a blob converted before these records existed has to be
+    # converted again (converters/protenix2.py, converters/mol1.py).
+    raise ValueError(
+        'Protenix weights lack the DNA-unknown projection rows (protenix_dn): '
+        'this blob predates them. A downloaded copy: delete its directory '
+        '(~/.cache/alphafold3/weights/<model>[-fp16|-int8]/, or under $AF3_WEIGHTS_DIR) and '
+        'run again to fetch the current one; a local conversion: reconvert '
+        'the checkpoint (converters/protenix2.py, converters/mol1.py).')
+  for scope in scopes:
+    projection = params[scope]
+    weights = projection['weights']
+    rows = projection.pop('protenix_dn')
+    if weights.shape[0] != 447 or rows.shape != (2, weights.shape[1]):
+      raise ValueError(f'Unexpected Protenix input projection shape in {scope}')
+    projection['weights'] = jnp.concatenate([weights, rows], axis=0)
+
+
+def _restore_opendde_dn_rows(params) -> None:
+  """Recover the DNA columns of OpenDDE's four projections and structural roles."""
+  expander = 'diffuser/structural_token_expander'
+  if expander not in params:
+    return
+  scopes = ('diffuser/evoformer/single_activations',
+            'diffuser/evoformer/extra_msa_target_feat',
+            'diffuser/confidence_head/linear_no_bias_s1',
+            'diffuser/confidence_head/linear_no_bias_s2')
+  present = ['opendde_dn' in params[name] for name in (*scopes, expander)]
+  if any(present) and not all(present):
+    raise ValueError('Incomplete OpenDDE DNA-unknown projection or role records')
+  if not any(present):
+    # As for Protenix: no stand-in rows (RNA N's, and ZERO role columns) behind
+    # a warning. A blob without them predates them and has to be reconverted.
+    raise ValueError(
+        'OpenDDE weights lack the DNA-unknown projection and role records '
+        '(opendde_dn): this blob predates them. A downloaded copy: delete its '
+        'directory (~/.cache/alphafold3/weights/<model>[-fp16|-int8]/, or under '
+        '$AF3_WEIGHTS_DIR) and run again to fetch the current one; a local '
+        'conversion: reconvert the checkpoint (converters/opendde.py).')
+  for name in scopes:
+    record = params[name]
+    weights = record['weights']
+    dn = record.pop('opendde_dn')
+    if weights.shape[0] != 447 or dn.shape != (2, weights.shape[1]):
+      raise ValueError(f'Unexpected OpenDDE target projection shape in {name}')
+    record['weights'] = jnp.concatenate([weights, dn], axis=0)
+  roles = params[expander]
+  embedding = roles['single_input_role_embedding']
+  extra = roles.pop('opendde_dn')
+  if embedding.shape[1] != 447 or extra.shape != (embedding.shape[0], 2):
+    raise ValueError('Unexpected OpenDDE structural role embedding shape')
+  roles['single_input_role_embedding'] = jnp.concatenate([embedding, extra], axis=1)
+
+
 def get_model_haiku_params(model_dir: epath.PathLike) -> hk.Params:
   """Get the Haiku parameters from a model name."""
   params: dict[str, dict[str, jax.Array]] = {}
@@ -319,6 +394,8 @@ def get_model_haiku_params(model_dir: epath.PathLike) -> hk.Params:
   _check_blob_convention(model_dir, params)
   _check_required_scopes(model_dir, params)
   _upgrade_esmfold2_class_rows(model_dir, params)
+  _restore_protenix_dn_rows(params)
+  _restore_opendde_dn_rows(params)
   # chai1's blobs carry chai-lab's structure token-pair weights from 28141c7 on (model.Chai1StructurePair);
   # one fetched before has the model and not its diffusion's pair input
   if (any(scope.endswith('diffusion_embed_atom_pair_feat') for scope in params)      # (chai's alone)

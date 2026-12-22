@@ -1131,6 +1131,9 @@ BF16_TRI_ATT_PAIR_BIAS = ('helixfold3',)
 # Whose target_feat carries HelixFold3's DNA unknown as two extra trailing
 # columns (model.hf3_dn_columns): 449 wide, not 447.
 HF3_DN_CLASS = ('helixfold3',)
+# Protenix and both OpenDDE releases use these channels for class 30 (DN).
+PROTENIX_DN_CLASS = PROTENIX_FAMILY + ('opendde',)
+TARGET_DN_CLASS = HF3_DN_CLASS + PROTENIX_DN_CLASS
 
 # gamma_0 forced to 0 above this many tokens (HelixFold3 diffusion.py:241).
 SAMPLER_GAMMA_TOKEN_CUTOFF = {'helixfold3': 1400}

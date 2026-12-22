@@ -1476,7 +1476,7 @@ def _rf3_msa(batch, fold_input):
   return batch
 
 
-def _ccd_restype(batch, fold_input):
+def _ccd_restype(batch, fold_input, *, dna_unknown=False):
   """Protenix's restype for a non-standard residue (add_cano_seq_resname): the CCD one_letter_code read for the
   residue's own CCD type (peptide -> the amino acid or UNK, DNA -> D + letter or DN, RNA -> letter or N, else UNK), where
   AF3 takes the CCD parent -- PCA is GLN there (one letter Q), GLU here (parent GLU)."""
@@ -1507,6 +1507,8 @@ def _ccd_restype(batch, fold_input):
         res = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(one, residue_names.UNK)
       elif 'DNA' in kind:
         res = 'D' + one if 'D' + one in vocab else residue_names.UNK_DNA
+        if dna_unknown and res == residue_names.UNK_DNA:
+          res = residue_names.UNK_NUCLEIC_ONE_LETTER
       elif 'RNA' in kind:
         res = one if one in ('A', 'G', 'C', 'U') else residue_names.UNK_RNA
       else:
@@ -2737,7 +2739,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     from alphafold3.model.pipeline import chiral_features
     chiral_features.apply_query_letter_on_atomized(batch, fold_input)
   if knobs.get('ccd_restype'):
-    _ccd_restype(batch, fold_input)
+    from alphafold3.model import model_config
+    _ccd_restype(batch, fold_input, dna_unknown=spec.family in model_config.PROTENIX_DN_CLASS)
   if knobs.get('atomized_element_names'):
     from alphafold3.model.pipeline import chiral_features
     chiral_features.apply_atomized_element_names(batch)

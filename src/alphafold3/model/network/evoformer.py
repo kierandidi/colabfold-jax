@@ -58,6 +58,11 @@ def _stack(num_layer, fn, remat):
   return hk.experimental.layer_stack(num_layer)(fn)
 
 
+def protenix_msa_rows(rows, is_dna):
+  """Route the shared nucleic unknown to the converted MSA matrix's DN row."""
+  return jnp.where((rows == 30) & is_dna.astype(bool)[None, :], 31, rows)
+
+
 def token_bond_matrix(batch, symmetrize: bool = False,
                       link_atomised_residues: bool = False) -> jnp.ndarray:
   """(num_tokens, num_tokens) 0/1 matrix of inter-token bonds.
@@ -763,6 +768,9 @@ class Evoformer(hk.Module):
       num_msa = (min(self.config.num_msa, msa_batch.rows.shape[0]) if chai1
                  else self.config.num_msa)
       msa_batch = featurization.truncate_msa_batch(msa_batch, num_msa)
+    if self.global_config.model in model_config.PROTENIX_DN_CLASS and is_dna is not None:
+      msa_batch = dataclasses.replace(
+          msa_batch, rows=protenix_msa_rows(msa_batch.rows, is_dna))
     msa_feat = featurization.create_msa_feat(
         msa_batch, self.soft_seq, self.design_mask, chai1=chai1,
         is_ligand=is_ligand, asym_id=asym_id,

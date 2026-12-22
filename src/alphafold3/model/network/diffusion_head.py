@@ -381,8 +381,8 @@ class DiffusionHead(hk.Module):
       num_af3_restypes = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
       pad = jnp.zeros_like(features_1d[..., :1])
       pad_profile = pad
-      if self.global_config.model in model_config.HF3_DN_CLASS:
-        # helixfold3's target_feat carries those two columns itself, at its end
+      if self.global_config.model in model_config.TARGET_DN_CLASS:
+        # HelixFold3 and Protenix carry those two columns at the end of target_feat
         # (model.hf3_dn_columns): they fill the pads instead of zeros
         pad, pad_profile = features_1d[..., -2:-1], features_1d[..., -1:]
         features_1d = features_1d[..., :-2]

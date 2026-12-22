@@ -84,7 +84,7 @@ def map_mol1_to_af3(sd):
   """Convert Mol-1's state dict (module.* stripped) to AF3 haiku params."""
   d = pd = derive_dims(sd)
   params = {}
-  P.map_input_embeddings(sd, params)
+  P.map_input_embeddings(sd, params, keep_dn=True)
   P.map_msa_stack(sd, params, n_blocks=pd['n_msa'], pair_H=d['msa_H'])
   # the PairMixer stage, then the trunk with blocks n_mixer.. renumbered from 0
   P._populate_scope(params, _MIXER_SCOPE, P._stack_blocks(
@@ -95,7 +95,7 @@ def map_mol1_to_af3(sd):
   for name, key in (('trunk_pair_in', f'before_block_{d["n_mixer"]}'), ('trunk_pair_out', 'after_blocks')):
     P._set(params, f'diffuser/evoformer/{name}', 'weights',
            P._t(P._get(sd, f'pairformer_stack.adapters.{key}.pair_adapter.weight')))
-  P.map_confidence_head(sd, params, n_layers=pd['n_confidence'], pair_H=d['conf_H'])
+  P.map_confidence_head(sd, params, n_layers=pd['n_confidence'], pair_H=d['conf_H'], keep_dn=True)
   P.map_distogram_head(sd, params)
   P.map_template_embedder(sd, params, n_blocks=pd['n_template'], templ_H=pd['templ_H'])
   P.map_evoformer_conditioning(sd, params, n_atom=pd['n_input_atom_enc'])

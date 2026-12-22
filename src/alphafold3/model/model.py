@@ -372,21 +372,19 @@ def create_target_feat_embedding(
     target_feat = jnp.concatenate([target_feat, enc.token_act], axis=-1).astype(
         dtype
     )
-    if global_config.model in model_config.HF3_DN_CLASS:
+    if global_config.model in model_config.TARGET_DN_CLASS:
       target_feat = hf3_dn_columns(target_feat, batch.token_features.is_dna)
 
   return target_feat
 
 
 def hf3_dn_columns(target_feat, is_dna):
-  """[447 | restype DN, profile DN]: HelixFold3's DNA unknown (DN, its class 26).
+  """[447 | restype DN, profile DN]: DNA unknown (HelixFold3 26, Protenix 30).
 
-  Our nucleic unknown (30) is one class for RNA and DNA; HelixFold3 keeps them
-  apart, and types a DNA N and every token of a modified DNA residue DN. So on a
-  DNA token the class-30 entry of the restype and profile one-hots MOVES into
-  two trailing columns, which the converter maps to HelixFold3's DN rows -- and
-  which fill the two unknown-DNA columns its diffusion and confidence
-  LayerNorms normalise over (model_config.HF3_DN_CLASS).
+  AF3 shares one unknown class (30) between RNA and DNA. On DNA tokens,
+  move that class's restype and profile values into two trailing columns.
+  The converted projections and the padded diffusion LayerNorm both use
+  these channels (model_config.TARGET_DN_CLASS).
   """
   n = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
   dna = is_dna.astype(target_feat.dtype)[:, None]

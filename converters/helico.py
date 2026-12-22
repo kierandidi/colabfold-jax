@@ -309,7 +309,7 @@ def convert_helico_weights(checkpoint, output_dir, *, vendor=None, helico_src=No
     _p2._p_adaln = _adaln_with_bias
     _p2._p_atom_transformer = _atom_transformer_with_bias
     try:
-        params = map_protenix2_to_af3(sd)
+        params = map_protenix2_to_af3(sd, keep_dn=False)
     finally:
         _p2._p_adaln = _orig
         _p2._p_atom_transformer = _orig_at

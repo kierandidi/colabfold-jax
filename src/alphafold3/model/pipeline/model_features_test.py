@@ -530,5 +530,37 @@ class ContinuousPolymerBondTest(absltest.TestCase):
         batch['tokens_to_ligand_ligand_bonds:gather_mask'], expected)
 
 
+
+class DnaUnknownRestypeTest(absltest.TestCase):
+
+  def test_ccd_restype_unknown_dna_uses_nucleic_unknown_not_protein_unk(self):
+    # A DNA-linking component with no one-letter code is the nucleic unknown
+    # (30), which hf3_dn_columns then carries as the DNA unknown (DN).
+    from types import SimpleNamespace
+    from alphafold3.constants import residue_names
+
+    user_ccd = (
+        'data_5HC\n'
+        '_chem_comp.id 5HC\n'
+        '_chem_comp.type "DNA LINKING"\n'
+        '_chem_comp.one_letter_code ?\n'
+    )
+    layout = SimpleNamespace(
+        res_name=np.array([['DA'], ['5HC'], ['5HC']], dtype=object),
+    )
+    vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+    batch = {
+        'token_atoms_layout': layout,
+        'ref_mask': np.array([[True], [True], [True]]),
+        'aatype': np.array([vocab.index('DA'), vocab.index('N'), vocab.index('N')], dtype=np.int32),
+    }
+    fold_input = SimpleNamespace(user_ccd=user_ccd)
+
+    out = model_features._ccd_restype(batch, fold_input, dna_unknown=True)
+    np.testing.assert_array_equal(
+        out['aatype'],
+        [vocab.index('DA'), vocab.index(residue_names.UNK_RNA), vocab.index(residue_names.UNK_RNA)],
+    )
+
 if __name__ == '__main__':
   absltest.main()

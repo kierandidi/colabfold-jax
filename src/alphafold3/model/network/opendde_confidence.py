@@ -32,7 +32,7 @@ def _dist_onehot(dist):
 
 
 class OpenDDEConfidenceHead(hk.Module):
-  """OpenDDE confidence head. c_s/c_z=384, c_s_inputs=447 (our order),
+  """OpenDDE confidence head with 449 input channels including both DN columns,
   24 atoms/token, PAE/PDE=64 bins, pLDDT=50, resolved=2."""
 
   def __init__(self, c_s, c_z, c_s_inputs, global_config, n_blocks=4,

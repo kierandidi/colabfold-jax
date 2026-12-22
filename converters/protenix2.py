@@ -160,7 +160,19 @@ def map_msa_stack(sd, params, n_blocks=4, msa_H=8, msa_D=8, pair_H=8, pair_D=32)
 
 
 # ─── top-level input embeddings ──────────────────────────────────────────────
-def map_input_embeddings(sd, params):
+def _set_target_projection(params, scope, weights, *, keep_dn):
+  """Keep the 447-row matrices readable by native clients of the same blob.
+
+  The JAX loader appends the two DNA-unknown rows to the matrix before use.
+  Independent rows are needed even for the two composed pair projections.
+  """
+  from .openfold3 import _OF3_UNK_DNA_AATYPE, _reorder_target_feat_weights
+  _set(params, scope, 'weights', _reorder_target_feat_weights(weights))
+  if keep_dn:
+    _set(params, scope, 'protenix_dn', weights[np.array([384, 416]) + _OF3_UNK_DNA_AATYPE])
+
+
+def map_input_embeddings(sd, params, *, keep_dn=False):
   """Top-level linears + recycling norms.
 
   s_inputs (target_feat) layout is [atom(384), restype(32), profile(32), del_mean(1)]
@@ -172,7 +184,6 @@ def map_input_embeddings(sd, params):
   its single_activations == protenix's s_init, so left_single = zinit1 @ sinit (composed),
   remapped 449->447. (right_single = zinit2 @ sinit.)
   """
-  from .openfold3 import _reorder_target_feat_weights as _rtf
   scope = 'diffuser/evoformer'
   # recycling: prev pair + prev single embedding (z_cycle / s)
   _set(params, f'{scope}/prev_embedding_layer_norm', 'scale', _get(sd, 'layernorm_z_cycle.weight'))
@@ -183,12 +194,12 @@ def map_input_embeddings(sd, params):
   _set(params, f'{scope}/prev_single_embedding', 'weights', _t(_get(sd, 'linear_no_bias_s.weight')))
   # single init: sinit(target_feat)->s_init, remapped 449->447
   sinit = _get(sd, 'linear_no_bias_sinit.weight')                  # torch (384, 449)
-  _set(params, f'{scope}/single_activations', 'weights', _rtf(_t(sinit)))   # (447, 384)
+  _set_target_projection(params, f'{scope}/single_activations', _t(sinit), keep_dn=keep_dn)
   # pair init: compose zinit @ sinit (target_feat->z), remapped 449->447
   z1 = _get(sd, 'linear_no_bias_zinit1.weight')                    # (256, 384)
   z2 = _get(sd, 'linear_no_bias_zinit2.weight')
-  _set(params, f'{scope}/left_single', 'weights', _rtf((z1 @ sinit).T))     # (447, 256)
-  _set(params, f'{scope}/right_single', 'weights', _rtf((z2 @ sinit).T))
+  _set_target_projection(params, f'{scope}/left_single', (z1 @ sinit).T, keep_dn=keep_dn)
+  _set_target_projection(params, f'{scope}/right_single', (z2 @ sinit).T, keep_dn=keep_dn)
   # relative position encoding + token bond
   _set(params, f'{scope}/~_relative_encoding/position_activations', 'weights',
        _t(_get(sd, 'relative_position_encoding.linear_no_bias.weight')))
@@ -202,8 +213,8 @@ def map_input_embeddings(sd, params):
   from .openfold3 import _reorder_msa_weights as _rmsa
   _set(params, f'{scope}/msa_activations', 'weights',
        _rmsa(_t(_get(sd, 'msa_module.linear_no_bias_m.weight'))))
-  _set(params, f'{scope}/extra_msa_target_feat', 'weights',
-       _rtf(_t(_get(sd, 'msa_module.linear_no_bias_s.weight'))))
+  _set_target_projection(params, f'{scope}/extra_msa_target_feat',
+                         _t(_get(sd, 'msa_module.linear_no_bias_s.weight')), keep_dn=keep_dn)
 
 
 # ─── distogram head ──────────────────────────────────────────────────────────
@@ -228,7 +239,7 @@ def _conf_pairformer_block(sd, i, pair_H, pair_D, single_H, single_D):
 
 
 def map_confidence_head(sd, params, n_layers=4, pair_H=8, pair_D=32,
-                        single_H=16, single_D=24, c_s=384, max_atoms_per_token=24):
+                        single_H=16, single_D=24, c_s=384, max_atoms_per_token=24, *, keep_dn=False):
   scope_base = 'diffuser/confidence_head'
   stack_scope = f'{scope_base}/__layer_stack_no_per_layer/confidence_pairformer'
   _populate_scope(params, stack_scope,
@@ -236,11 +247,10 @@ def map_confidence_head(sd, params, n_layers=4, pair_H=8, pair_D=32,
                                                                  single_H, single_D), n_layers))
   # feature embedders: s_inputs -> left/right, distance one-hot -> pair
   embed_scope = f'{scope_base}/~_embed_features'
-  from .openfold3 import _reorder_target_feat_weights as _rtf
-  _set(params, f'{embed_scope}/left_target_feat_project', 'weights',
-       _rtf(_t(_get(sd, 'confidence_head.linear_no_bias_s1.weight'))))
-  _set(params, f'{embed_scope}/right_target_feat_project', 'weights',
-       _rtf(_t(_get(sd, 'confidence_head.linear_no_bias_s2.weight'))))
+  _set_target_projection(params, f'{embed_scope}/left_target_feat_project',
+                         _t(_get(sd, 'confidence_head.linear_no_bias_s1.weight')), keep_dn=keep_dn)
+  _set_target_projection(params, f'{embed_scope}/right_target_feat_project',
+                         _t(_get(sd, 'confidence_head.linear_no_bias_s2.weight')), keep_dn=keep_dn)
   _set(params, f'{embed_scope}/distogram_feat_project', 'weights',
        _t(_get(sd, 'confidence_head.linear_no_bias_d.weight')))
   # the second, UNBINNED distance term (protenix-gated branch in _embed_features)
@@ -375,7 +385,7 @@ def derive_dims(sd):
   return dims
 
 
-def map_protenix2_to_af3(sd, **overrides):
+def map_protenix2_to_af3(sd, *, keep_dn=True, **overrides):
   """Convert ANY Protenix state dict (module.* stripped) to AF3 haiku params.
 
   Named for protenix2 because that is the first release it served, but the shape
@@ -389,10 +399,10 @@ def map_protenix2_to_af3(sd, **overrides):
   d = derive_dims(sd)
   d.update(overrides)
   params = {}
-  map_input_embeddings(sd, params)
+  map_input_embeddings(sd, params, keep_dn=keep_dn)
   map_msa_stack(sd, params, n_blocks=d['n_msa'], pair_H=d['pair_H'])
   map_pairformer_stack(sd, params, n_blocks=d['n_pairformer'], pair_H=d['pair_H'])
-  map_confidence_head(sd, params, n_layers=d['n_confidence'], pair_H=d['pair_H'])
+  map_confidence_head(sd, params, n_layers=d['n_confidence'], pair_H=d['pair_H'], keep_dn=keep_dn)
   map_distogram_head(sd, params)
   if d['n_template']:
     # Guarded on the CHECKPOINT's own block count, not on the model name, which
