@@ -1908,7 +1908,7 @@ def random_augmentation(
 
 def _get_reference_positions_from_ccd_cif(
     ccd_cif: cif_dict.CifDict,
-    ref_max_modified_date: datetime.date,
+    ref_max_modified_date: datetime.date | None,
     logging_name: str,
 ) -> np.ndarray:
   """Creates reference positions from a CCD mmcif data block."""
@@ -1931,7 +1931,11 @@ def _get_reference_positions_from_ccd_cif(
         for date in ccd_cif['_chem_comp.pdbx_modified_date']
     ]
     max_modified_date = max(modified_dates)
-    if max_modified_date < ref_max_modified_date:
+    # No cutoff (every entry point but run_alphafold.py, which passes
+    # max_template_date) means the model coordinates are always allowed, as
+    # colabfold-cpp's ccd.h takes them; comparing with None raised TypeError.
+    if (ref_max_modified_date is None
+        or max_modified_date < ref_max_modified_date):
       atom_x = ccd_cif['_chem_comp_atom.model_Cartn_x']
       atom_y = ccd_cif['_chem_comp_atom.model_Cartn_y']
       atom_z = ccd_cif['_chem_comp_atom.model_Cartn_z']
@@ -1993,7 +1997,7 @@ def get_reference(
     chemical_components_data: struc_chem_comps.ChemicalComponentsData,
     ccd: chemical_components.Ccd,
     random_state: np.random.RandomState,
-    ref_max_modified_date: datetime.date,
+    ref_max_modified_date: datetime.date | None,
     conformer_max_iterations: int | None,
     augment_ref_pos: bool = True,
 ) -> tuple[dict[str, Any], Any, Any]:
