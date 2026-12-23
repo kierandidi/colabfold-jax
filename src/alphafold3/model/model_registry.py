@@ -898,7 +898,7 @@ _FEATURISE = {
     # ligands -- dropped only at output); clamps its atom key window and masks the
     # out-of-range keys (diffusion.py AttentionIndex, as protenix); and pads its
     # four template slots with empty GAP-typed ones its template embedder reads.
-    'helixfold3': dict(padded_keys=True, ccd_leaving_atoms=True,
+    'helixfold3': dict(padded_keys=True,
                        helixfold3_conformers=True,
                        drop_inner_terminal_atoms='keep_all',
                        keep_ligand_leaving_atoms=True,
@@ -1081,8 +1081,10 @@ for _m in ('boltz2', 'intellifold2', 'rosettafold3', 'chai1'):
 for _m in ('boltz2', 'intellifold2'):
   _FEATURISE.setdefault(_m, {})['entity_key'] = 'kind'
 # the protenix family's parser gives a free standard amino acid or nucleotide its polymer type and one token
-# (model_features._free_residues_as_polymers); protenix1 is the same v2.0.0 parser on the v1.0.0 checkpoint
-for _m in ('protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2'):
+# (model_features._free_residues_as_polymers); protenix1 is the same v2.0.0 parser on the v1.0.0 checkpoint;
+# helixfold3 also keeps any STANDARD_LIST ligand on one token (pipeline_aa_utils.make_sequence_features, with
+# is_ligand=1 restored in _free_residue_msa)
+for _m in ('protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2', 'helixfold3'):
   _FEATURISE.setdefault(_m, {})['free_residue_one_token'] = True
 # SELENOMETHIONINE, each family as its own featuriser reads it (MSE at 6 of a 17-mer, stock featurisers 2026-12-22):
 #   mse_to_met  - one MET token, SD a sulphur (model_features._mse_to_met): boltz2 (schema.py MSE -> MET), intellifold2

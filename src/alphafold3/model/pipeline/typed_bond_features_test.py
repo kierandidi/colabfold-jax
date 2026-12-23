@@ -119,7 +119,7 @@ def test_bond_dependent_atomization_uses_the_vendor_projection(model, kind, reve
     assert batch['asym_id'][tokens['A', 2, 'CA']] != batch['asym_id'][tokens['L', 1, 'C2']]
 
 
-@pytest.mark.parametrize('model', ['protenix2', 'mol1', 'opendde', 'opendde_v2'])
+@pytest.mark.parametrize('model', ['protenix2', 'mol1', 'opendde', 'opendde_v2', 'helixfold3'])
 @pytest.mark.parametrize('kind', ['covale', 'metalc'])
 def test_free_residue_policy_ignores_coordination(model, kind):
   inp = fi.Input(name='free_residue_projection', rng_seeds=(7,), chains=(
@@ -336,3 +336,142 @@ def test_rf3_backbone_declarations_do_not_reassign_ligand_units(kind, reverse):
   for key in ('asym_id', 'sym_id', 'entity_id'):
     np.testing.assert_array_equal(actual[key], baseline[key], err_msg=key)
   np.testing.assert_array_equal(actual_bonds, bonds)
+
+def test_helixfold3_free_standard_residue_features():
+  """Stock PaddleHelix keeps any STANDARD_LIST ligand on one token with is_ligand=1."""
+  from alphafold3.constants import helixfold3_conformers
+  from alphafold3.model import confidences
+  inp = fi.Input(name='hf3_free_std', rng_seeds=(7,), chains=(
+      fi.ProteinChain(
+          id='A', sequence='ACDEF', ptms=(),
+          unpaired_msa='>q\nACDEF\n>h1\nACDEW\n>h2\nGCDEF\n',
+          paired_msa='', templates=()),
+      fi.Ligand(id='L', ccd_ids=('EDO',)),
+      fi.Ligand(id='W', ccd_ids=('TRP',)),
+      fi.Ligand(id='R', ccd_ids=('A',)),
+      fi.Ligand(id='D', ccd_ids=('DA',)),
+  ))
+  spec = model_registry.get('helixfold3')
+  prepared = model_features.prepare_input(inp, spec)
+  ccd = decoded_ccd.get_ccd(user_ccd=prepared.user_ccd)
+  def raw():
+    return featurise_input(prepared, ccd, buckets=(64,), **model_registry.featurise_kwargs(spec))
+  np.random.seed(7)
+  batch = model_features.apply(
+      raw()[0], spec, fold_input=prepared, refeaturise=raw,
+      has_msa=model_features.input_has_msa(prepared), seed=7)
+  layout = batch['token_atoms_layout'].item()
+  n_tok = int(batch['seq_mask'].sum())
+  # 5 protein + 4 EDO atoms + 1 TRP + 1 A + 1 DA = 12 tokens.
+  assert n_tok == 12
+  # Ligand chain order is preserved after protein.
+  assert list(layout.chain_id[:n_tok, 0]) == ['A'] * 5 + ['L'] * 4 + ['W', 'R', 'D']
+  conformers = helixfold3_conformers.as_conformers()
+  live = np.flatnonzero(batch['msa_mask'].any(-1))
+  assert len(live) == 3
+  for tok, code, expected_aatype, expected_atoms, keep_atom in (
+      (9, 'TRP', 17, 15, 'OXT'),
+      (10, 'A', 22, 23, 'OP3'),
+      (11, 'DA', 26, 22, 'OP3'),
+  ):
+    assert int(batch['aatype'][tok]) == expected_aatype
+    assert int(batch['is_ligand'][tok]) == 1
+    assert int(batch['is_protein'][tok]) == 0
+    assert int(batch['is_rna'][tok]) == 0
+    assert int(batch['is_dna'][tok]) == 0
+    mask = batch['ref_mask'][tok].astype(bool)
+    assert int(mask.sum()) == expected_atoms
+    names = list(layout.atom_name[tok, mask])
+    assert keep_atom in names
+    assert np.any(batch['ref_atom_name_chars'][tok, mask])
+    ref_names, ref_coords = conformers[code]
+    ref_map = dict(zip(ref_names, ref_coords, strict=True))
+    expected_pos = np.stack([ref_map[n] for n in names], axis=0)
+    np.testing.assert_allclose(batch['ref_pos'][tok, mask], expected_pos, atol=1e-6)
+    assert int(batch['msa'][live[0], tok]) == expected_aatype
+    np.testing.assert_array_equal(batch['msa'][live[1:], tok], 21)
+    assert float(batch['deletion_mean'][tok]) == 0.0
+    np.testing.assert_array_equal(batch['deletion_matrix'][live, tok], 0)
+    assert float(batch['profile'][tok, 21]) == 1.0
+    assert float(batch['profile'][tok].sum()) == 1.0
+    np.testing.assert_array_equal(batch['template_aatype'][:, tok], 21)
+  # Normal non-standard ligand EDO remains atomized with blank ref_atom_name_chars.
+  assert not np.any(batch['ref_atom_name_chars'][5:9])
+  # Output writer keeps non-polymer chain_type and OXT/OP3 on free standard ligands.
+  written = confidences.helixfold3_written_atoms(batch['empty_output_struc'].item())
+  for cid, atom in (('W', 'OXT'), ('R', 'OP3'), ('D', 'OP3')):
+    assert np.all(written.chain_type[written.chain_id == cid] == 'non-polymer')
+    assert np.any((written.chain_id == cid) & (written.atom_name == atom))
+
+
+@pytest.mark.parametrize('topology', [False, True])
+def test_helixfold3_keeps_all_ccd_heavy_atoms_on_modified_and_glycans(topology):
+  """HelixFold3 keeps OXT/OP3 on modified polymer links and O1 on linked glycans."""
+  prot = fi.ProteinChain(
+      id='A', sequence='GSTDN', ptms=(('SEP', 2), ('TPO', 3)),
+      unpaired_msa='', paired_msa='', templates=())
+  rna = fi.RnaChain(
+      id='R', sequence='AUU', modifications=(('PSU', 2),), unpaired_msa='')
+  gly = fi.Ligand(id='G', ccd_ids=('NAG',))
+  pairs = (
+      (('A', 1, 'C'), ('A', 2, 'N')),
+      (('A', 2, 'C'), ('A', 3, 'N')),
+      (('A', 3, 'C'), ('A', 4, 'N')),
+      (('A', 4, 'C'), ('A', 5, 'N')),
+      (('R', 1, "O3'"), ('R', 2, 'P')),
+      (('R', 2, "O3'"), ('R', 3, 'P')),
+      (('A', 5, 'ND2'), ('G', 1, 'C1')),
+  ) if topology else ((('A', 5, 'ND2'), ('G', 1, 'C1')),)
+  inp = fi.Input(
+      name='hf3_keep_all', rng_seeds=(7,), chains=(prot, rna, gly),
+      bonded_atom_pairs=pairs, bonded_atom_orders=('sing',) * len(pairs),
+      bonds_are_topology=topology)
+  batch, _, tokens, _ = _features(inp, 'helixfold3')
+  for res in range(1, 6):
+    assert ('A', res, 'OXT') in tokens, f'Missing OXT on protein residue A:{res}'
+  for res in range(1, 4):
+    assert ('R', res, 'OP3') in tokens, f'Missing OP3 on RNA residue R:{res}'
+  assert ('G', 1, 'O1') in tokens, 'Missing O1 on linked glycan G:NAG1'
+  assert int(batch['seq_mask'].sum()) == 64
+
+
+@pytest.mark.parametrize('topology', [False, True])
+def test_intellifold2_declared_polymer_bonds(topology):
+  disulfide = (('A', 2, 'SG'), ('A', 7, 'SG'))
+  inp = fi.Input(name='if2_disulfide', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='ACDEFGC', ptms=(),
+                      unpaired_msa='', paired_msa='', templates=()),),
+      bonded_atom_pairs=(disulfide,), bonded_atom_orders=('sing',),
+      bonds_are_topology=topology)
+  _, _, tokens, matrix = _features(inp, 'intellifold2')
+  a, b = tokens[disulfide[0]], tokens[disulfide[1]]
+  assert matrix[a, b] and matrix[b, a]
+  if topology:
+    backbone = (('A', 1, 'C'), ('A', 2, 'N'))
+    canonical = fi.Input(name='if2_canonical', rng_seeds=(7,), chains=(
+        fi.ProteinChain(id='A', sequence='CC', ptms=(),
+                        unpaired_msa='', paired_msa='', templates=()),),
+        bonded_atom_pairs=(backbone,), bonded_atom_orders=('sing',),
+        bonds_are_topology=True,
+        residue_numbering={'A': (1, 2)}, model_residue_numbering={'A': (1, 2)})
+    _, _, tok_c, mat_c = _features(canonical, 'intellifold2')
+    ca, cb = tok_c[backbone[0]], tok_c[backbone[1]]
+    assert not mat_c[ca, cb] and not mat_c[cb, ca]
+    gapped = dataclasses.replace(canonical, model_residue_numbering={'A': (1, 5)})
+    _, _, tok_g, mat_g = _features(gapped, 'intellifold2')
+    ga, gb = tok_g[backbone[0]], tok_g[backbone[1]]
+    assert mat_g[ga, gb] and mat_g[gb, ga]
+
+
+@pytest.mark.parametrize('topology', [False, True])
+def test_intellifold2_annotated_modified_nucleotide_keeps_op3(topology):
+  pairs = ((('A', 1, "O3'"), ('A', 2, 'P')), (('A', 2, "O3'"), ('A', 3, 'P')))
+  inp = fi.Input(name='if2_5hc_op3', rng_seeds=(7,), chains=(
+      fi.DnaChain(id='A', sequence='TCT', modifications=(('5HC', 2),)),),
+      bonded_atom_pairs=pairs, bonded_atom_orders=('sing', 'sing'),
+      bonds_are_topology=topology)
+  _, _, tokens_if2, _ = _features(inp, 'intellifold2')
+  assert ('A', 2, 'OP3') in tokens_if2
+  if topology:
+    _, _, tokens_af3, _ = _features(inp, 'alphafold3')
+    assert ('A', 2, 'OP3') not in tokens_af3
