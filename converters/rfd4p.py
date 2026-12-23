@@ -211,7 +211,7 @@ def _check_shape(flat: dict[str, tuple[int, ...]], key: str, expected: tuple[int
 def _pair_feat_dim(name: str, cfg: dict[str, Any]) -> int | None:
   if name in ("time_emb_bb_ca", "time_emb_local_latents"):
     raw = cfg.get("t_emb_dim")
-    return int(raw) if raw is not None else None
+    return 256 if raw is None else int(raw)
   if name == "token_bond_path_length":
     raw = cfg.get("seq_sep_dim")
     return int(raw) if raw is not None else None
@@ -234,7 +234,7 @@ def _pair_feat_dim(name: str, cfg: dict[str, Any]) -> int | None:
   if name == "bond_order":
     return int(cfg.get("num_bond_orders", 5))
   if name == "na_ss_pair":
-    return 3
+    return 2
   return None
 
 
@@ -259,36 +259,39 @@ def _resolve_attn_pair_bias(
   raw = block_cfg.get("use_attn_pair_bias")
   if flat is None:
     return True if raw is None else bool(raw)
-  present_mha = sorted({
+  nlayers = int(block_cfg["nlayers"])
+  all_layers = list(range(nlayers))
+  present_layers = sorted({
       int(m.group(2))
       for k in flat
-      if (m := _LAYER_RE.match(k)) and m.group(1) == prefix and ".mhba.mha." in k
+      if (m := _LAYER_RE.match(k)) and m.group(1) == prefix
   })
-  with_bias = sorted({
-      i for i in present_mha
+  with_bias = [
+      i for i in all_layers
       if f"{prefix}.transformer_layers.{i}.mhba.mha.to_bias.weight" in flat
-  })
-  if with_bias and with_bias != present_mha:
-    missing = sorted(set(present_mha) - set(with_bias))
-    raise ValueError(
-        f"rfd4p inconsistent attn_pair_bias in {prefix}: missing to_bias.weight on layers {missing}"
-    )
+  ]
   if raw is not None:
     enabled = bool(raw)
-    if enabled and present_mha and with_bias != present_mha:
-      missing = sorted(set(present_mha) - set(with_bias))
-      raise ValueError(
-          f"rfd4p {prefix} has use_attn_pair_bias=True but missing to_bias.weight on layers {missing}"
-      )
     if not enabled and with_bias:
       raise ValueError(
           f"rfd4p {prefix} has use_attn_pair_bias=False but found to_bias.weight on layers {with_bias}"
       )
-    return enabled
-  if present_mha:
-    if prefix == "nn" and int(block_cfg.get("pair_repr_dim", 0)) > 0 and not with_bias:
+    if enabled and present_layers and with_bias != all_layers:
+      missing = sorted(set(all_layers) - set(with_bias))
       raise ValueError(
-          f"rfd4p {prefix} requires to_bias.weight on all transformer layers; missing on layers {present_mha}"
+          f"rfd4p {prefix} has use_attn_pair_bias=True but missing to_bias.weight on layers {missing}"
+      )
+    return enabled
+  if with_bias and with_bias != all_layers:
+    missing = sorted(set(all_layers) - set(with_bias))
+    raise ValueError(
+        f"rfd4p inconsistent attn_pair_bias in {prefix}: missing to_bias.weight on layers {missing}"
+    )
+  if present_layers:
+    if prefix == "nn" and int(block_cfg.get("pair_repr_dim", 0)) > 0 and with_bias != all_layers:
+      missing = sorted(set(all_layers) - set(with_bias))
+      raise ValueError(
+          f"rfd4p {prefix} requires to_bias.weight on all transformer layers; missing on layers {missing}"
       )
     return bool(with_bias)
   return True
@@ -505,6 +508,20 @@ def _recycle_conditioning_dim(nn_cfg: dict[str, Any]) -> int:
   recycle_cfg = nn_cfg.get("recycle")
   if not isinstance(recycle_cfg, dict) or not recycle_cfg.get("enabled", False):
     return 0
+  grad = recycle_cfg.get("grad", "last")
+  if grad == "last":
+    grad_depth = 1
+  elif grad == "last2":
+    grad_depth = 2
+  elif grad == "all":
+    max_rec = recycle_cfg.get("training_max_recycles")
+    if isinstance(max_rec, bool) or not isinstance(max_rec, int) or max_rec <= 0:
+      raise ValueError(
+          f"rfd4p invalid recycle.training_max_recycles: {max_rec!r} (must be a positive integer when grad='all')"
+      )
+    grad_depth = max_rec
+  else:
+    raise ValueError(f"rfd4p invalid recycle.grad: {grad!r} (expected 'last', 'last2', or 'all')")
   raw_dim = recycle_cfg.get("conditioning_dim")
   if raw_dim is not None:
     if isinstance(raw_dim, bool) or not isinstance(raw_dim, int) or raw_dim <= 0:
@@ -512,21 +529,7 @@ def _recycle_conditioning_dim(nn_cfg: dict[str, Any]) -> int:
   feats_cond = nn_cfg.get("feats_cond_seq") or []
   if "recycle_remaining" not in feats_cond:
     return 0
-  if raw_dim is not None:
-    return raw_dim
-  grad = str(recycle_cfg.get("grad", "last"))
-  if grad == "last2":
-    return 2
-  if grad == "all":
-    max_rec = recycle_cfg.get("training_max_recycles", 1)
-    if isinstance(max_rec, bool) or not isinstance(max_rec, int) or max_rec <= 0:
-      raise ValueError(
-          f"rfd4p invalid recycle.training_max_recycles: {max_rec!r} (must be a positive integer)"
-      )
-    return max_rec
-  if grad == "last":
-    return 1
-  raise ValueError(f"rfd4p invalid recycle.grad: {grad!r} (expected 'last', 'last2', or 'all')")
+  return grad_depth if raw_dim is None else raw_dim
 
 
 def _block_manifest(

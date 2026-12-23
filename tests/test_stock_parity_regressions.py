@@ -180,6 +180,7 @@ def test_rfd4p_manifest_modes_and_recycle_dim(recycle_cfg, feats_cond, expected_
   }
   tree = {
       'nn.transformer_layers.0.mhba.mha.to_bias': {'weight': np.zeros((4, 32))},
+      'nn.transformer_layers.1.mhba.mha.to_bias': {'weight': np.zeros((4, 32))},
       'nn.pair_update_layers.0.linear_a_p': {'weight': np.zeros((32, 32)), 'bias': np.zeros((32,))},
   }
   manifest = rfd4p_conv.build_manifest(cfg, tree)
@@ -196,8 +197,18 @@ def test_rfd4p_manifest_modes_and_recycle_dim(recycle_cfg, feats_cond, expected_
   assert meta['abs_coors'] is True
 
 
-@pytest.mark.parametrize('bad_dim', [-1, 0, True])
-def test_rfd4p_rejects_invalid_recycle_conditioning_dim(bad_dim):
+@pytest.mark.parametrize(
+    'bad_recycle,match',
+    [
+        ({'enabled': True, 'conditioning_dim': -1}, 'conditioning_dim'),
+        ({'enabled': True, 'conditioning_dim': 0}, 'conditioning_dim'),
+        ({'enabled': True, 'conditioning_dim': True}, 'conditioning_dim'),
+        ({'enabled': True, 'grad': 'bad', 'conditioning_dim': 3}, 'recycle.grad'),
+        ({'enabled': True, 'grad': 'all', 'training_max_recycles': 0, 'conditioning_dim': 3}, 'training_max_recycles'),
+        ({'enabled': True, 'grad': 'all'}, 'training_max_recycles'),
+    ],
+)
+def test_rfd4p_rejects_invalid_recycle_config(bad_recycle, match):
   cfg = {
       'nn': {
           'token_dim': 16,
@@ -206,12 +217,12 @@ def test_rfd4p_rejects_invalid_recycle_conditioning_dim(bad_dim):
           'pair_repr_dim': 8,
           'dim_cond': 8,
           'feats_cond_seq': ['recycle_remaining'],
-          'recycle': {'enabled': True, 'conditioning_dim': bad_dim},
+          'recycle': bad_recycle,
       }
   }
-  with pytest.raises(ValueError, match='conditioning_dim'):
+  with pytest.raises(ValueError, match=match):
     rfd4p_conv.build_manifest(cfg)
-  with pytest.raises(ValueError, match='conditioning_dim'):
+  with pytest.raises(ValueError, match=match):
     rfd4p_conv.validate_shapes({}, cfg)
 
 
@@ -256,6 +267,7 @@ def test_rfd4p_validate_shapes_checks_pair_cond_and_swiglu_transitions(tpre):
   }
   good_tree = {
       'nn.pair_repr_builder.cond_factory.linear_out': {'weight': np.zeros((256, 512), np.float32)},
+      'nn.transformer_layers.0.mhba.mha.to_bias': {'weight': np.zeros((12, 256), np.float32)},
       f'{tpre}.swish_linear.0': {'weight': np.zeros((6144, 768), np.float32)},
       f'{tpre}.linear_out': {'weight': np.zeros((768, 3072), np.float32)},
   }
@@ -273,6 +285,64 @@ def test_rfd4p_validate_shapes_checks_pair_cond_and_swiglu_transitions(tpre):
   }
   with pytest.raises(ValueError, match='transition'):
     rfd4p_conv.validate_shapes(bad_swiglu_inner, cfg)
+
+
+@pytest.mark.parametrize(
+    'feats_pair_cond,good_in_dim,bad_in_dim',
+    [
+        (['na_ss_pair'], 2, 3),
+        (['time_emb_bb_ca'], 256, 999),
+    ],
+)
+def test_rfd4p_pair_cond_default_t_emb_and_na_ss_pair_width(feats_pair_cond, good_in_dim, bad_in_dim):
+  # Omitted t_emb_dim defaults to 256 and na_ss_pair encodes [value, mask] in 2 channels.
+  cfg = {
+      'nn': {
+          'token_dim': 16,
+          'nheads': 4,
+          'nlayers': 1,
+          'pair_repr_dim': 8,
+          'dim_cond': 8,
+          'feats_pair_cond': feats_pair_cond,
+      }
+  }
+  good_tree = {'nn.pair_repr_builder.cond_factory.linear_out': {'weight': np.zeros((8, good_in_dim), np.float32)}}
+  rfd4p_conv.validate_shapes(good_tree, cfg)
+  bad_tree = {'nn.pair_repr_builder.cond_factory.linear_out': {'weight': np.zeros((8, bad_in_dim), np.float32)}}
+  with pytest.raises(ValueError, match='cond_factory'):
+    rfd4p_conv.validate_shapes(bad_tree, cfg)
+
+
+@pytest.mark.parametrize(
+    'use_attn_pair_bias,tree',
+    [
+        (True, {'nn.transformer_layers.0.mhba.adaln.to_beta': {'weight': np.zeros((16, 8), np.float32)}}),
+        (
+            None,
+            {
+                'nn.transformer_layers.0.mhba.adaln.to_beta': {'weight': np.zeros((16, 8), np.float32)},
+                'nn.transformer_layers.1.mhba.mha.to_bias': {'weight': np.zeros((4, 8), np.float32)},
+            },
+        ),
+        (None, {'nn.transformer_layers.1.mhba.mha.to_bias': {'weight': np.zeros((4, 8), np.float32)}}),
+    ],
+)
+def test_rfd4p_attn_pair_bias_checks_all_configured_layers(use_attn_pair_bias, tree):
+  # Every configured layer index must agree on to_bias.weight presence regardless of which other keys exist.
+  nn_cfg = {
+      'token_dim': 16,
+      'nheads': 4,
+      'nlayers': 2,
+      'pair_repr_dim': 8,
+      'dim_cond': 8,
+  }
+  if use_attn_pair_bias is not None:
+    nn_cfg['use_attn_pair_bias'] = use_attn_pair_bias
+  cfg = {'nn': nn_cfg}
+  with pytest.raises(ValueError, match='to_bias'):
+    rfd4p_conv.validate_shapes(tree, cfg)
+  with pytest.raises(ValueError, match='to_bias'):
+    rfd4p_conv.build_manifest(cfg, tree)
 
 
 @pytest.mark.parametrize('explicit_tri_bias', [None, False])
