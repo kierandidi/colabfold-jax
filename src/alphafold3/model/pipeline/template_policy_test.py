@@ -53,6 +53,28 @@ class TemplatePolicyTest(absltest.TestCase):
     # a query that is the middle of the template chain aligns to it, not to its start
     self.assertEqual(template_policy.global_align('CDE', 'ACDEF'), {0: 1, 1: 2, 2: 3})
 
+  def test_boltz2_overlap_and_ties(self):
+    # Stock get_local_alignments maps the middle five residues. Both
+    # unmatched endpoints still supply template features at offset zero.
+    offset = template_policy.boltz_offset_map
+    self.assertEqual(offset('AACDEFW', 'VACDEFL'), {i: i for i in range(7)})
+    self.assertEqual(offset('ACDEF', 'CDE'), {1: 0, 2: 1, 3: 2})
+    self.assertEqual(offset('CDE', 'ACDEF'), {0: 1, 1: 2, 2: 3})
+    self.assertEqual(offset('AC', 'ACAC'), {0: 2, 1: 3})
+    self.assertEmpty(offset('A', 'W'))
+
+  def test_boltz2_preserves_explicit_coordinate_targets(self):
+    from alphafold3.common import folding_input as fi
+    sparse = {0: 0, 3: 1}
+    target = fi.Template(mmcif=_ATOM_SITE, query_to_template_map=sparse, coordinate_target=True)
+    chain = fi.ProteinChain(id='A', sequence='ACDE', ptms=[], unpaired_msa='',
+                            paired_msa='', templates=[target])
+    job = fi.Input(name='template', chains=[chain], rng_seeds=[1])
+    output = template_policy.apply(job, model_registry.TEMPLATE_POLICIES['boltz2'])
+    [kept] = output.chains[0].templates
+    self.assertIs(kept, target)
+    self.assertEqual(kept.query_to_template_map, sparse)
+
   def test_of3_policy(self):
     p = template_policy.resolve(model_registry.TEMPLATE_POLICIES['openfold3'])
     self.assertEqual((p['modified'], p['realign'], p['hit_letter'], p['rank']),
