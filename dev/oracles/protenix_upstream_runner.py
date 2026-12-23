@@ -22,6 +22,7 @@ import sys
 # this variable; like the triangle kernels below, an implementation choice, so
 # the stock torch LayerNorm is the reference.
 os.environ.setdefault('LAYERNORM_TYPE', 'torch')
+os.environ.setdefault('PROTENIX_ROOT_DIR', dev_path('~'))
 
 import numpy as np
 

@@ -141,6 +141,10 @@ def featurise(model, case_json, out_dir):
   os.makedirs(out_dir, exist_ok=True)
   with open(case_json) as fh:
     j = json.load(fh)
+  if j.get('userCCD') or j.get('userCCDPath'):
+    print('VENDOR_NA: stock BioEmu2 validates CCD codes against its static CCD table and has no userCCD input',
+          file=sys.stderr)
+    sys.exit(3)
   system, msa = system_and_msa(j, os.path.dirname(os.path.abspath(case_json)))
   with open(os.path.join(out_dir, 'case.json'), 'w') as fh:
     json.dump(j, fh)

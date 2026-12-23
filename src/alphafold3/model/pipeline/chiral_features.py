@@ -572,43 +572,73 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
   return batch
 
 
-def apply_query_letter_on_atomized(batch, fold_input):
-  """An atomised protein residue's MSA query row and profile take the INPUT sequence letter, as of3 builds its query row
-  from the sequence: PXZ written as G reads G there, where AF3's query row reads the CCD parent (none: UNK)."""
+def apply_query_letter_on_atomized(batch, fold_input, *, nucleic=False):
+  """An atomised residue's MSA query row and profile take the INPUT sequence letter, as of3 / protenix build their
+  query row from the typed sequence: PXZ written as G reads G there (AF3 reads the CCD parent: UNK), and when
+  nucleic=True a modified base like OMC written as G reads G (AF3 reads its CCD parent C)."""
   from alphafold3.constants import residue_names
 
   layout = batch.get('token_atoms_layout')
   if layout is None or fold_input is None or batch.get('msa') is None:
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
-  # the sequence as typed: ProteinChain.sequence already swaps a modified position for its CCD parent (X for PXZ)
+  # the sequence as typed: Chain.sequence already swaps a modified position for its CCD parent (X for PXZ, C for OMC)
   numbering = fold_input.residue_numbering or {}
+  chains = list(fold_input.protein_chains)
+  if nucleic:
+    chains += list(fold_input.rna_chains) + list(fold_input.dna_chains)
   letters = {
       (c.id, int(residue)): letter
-      for c in fold_input.protein_chains
-      for residue, letter in zip(numbering.get(c.id, range(1, len(c.sequence) + 1)), c._sequence, strict=True)
+      for c in chains
+      for residue, letter in zip(numbering.get(c.id, range(1, len(c._sequence) + 1)), c._sequence, strict=True)
   }
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  gap = vocab.index(residue_names.GAP)
   standard = _standard_residues()
   mask = np.asarray(batch['ref_mask']).astype(bool)
   msa = np.array(batch['msa'], copy=True)
   profile = np.array(batch['profile'], copy=True)
   rows = np.asarray(batch['msa_mask']).astype(bool) if batch.get('msa_mask') is not None else np.ones(msa.shape, bool)
-  for t in np.flatnonzero(np.asarray(batch['is_protein']).astype(bool).reshape(-1)):
+  asym = np.asarray(batch['asym_id']).reshape(-1) if batch.get('asym_id') is not None else None
+  is_prot = np.asarray(batch['is_protein']).astype(bool).reshape(-1)
+  is_rna = np.asarray(batch['is_rna']).astype(bool).reshape(-1) if nucleic and 'is_rna' in batch else np.zeros_like(is_prot)
+  is_dna = np.asarray(batch['is_dna']).astype(bool).reshape(-1) if nucleic and 'is_dna' in batch else np.zeros_like(is_prot)
+  targets = is_prot | is_rna | is_dna
+  chain_rows = {}
+  for t in np.flatnonzero(targets):
     s = np.flatnonzero(mask[t])
     if not s.size or str(layout.res_name[t, s[0]]) in standard:
       continue
     letter = letters.get((str(layout.chain_id[t, s[0]]), int(layout.res_id[t, s[0]])))
     if letter is None:
       continue
-    three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
-    cls = vocab.index(three) if three in vocab else vocab.index(residue_names.UNK)
+    if is_prot[t]:
+      res = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
+    elif is_rna[t]:
+      res = letter if letter in ('A', 'G', 'C', 'U') else residue_names.UNK_NUCLEIC_ONE_LETTER
+    else:
+      res = 'D' + letter if ('D' + letter) in vocab else residue_names.UNK_NUCLEIC_ONE_LETTER
+    cls = vocab.index(res) if res in vocab else vocab.index(residue_names.UNK)
     old = int(msa[0, t])
     if old == cls:
       continue
-    # the query and its copies (AF3 adds the query again to an empty MSA) carry the old class
-    hit = rows[:, t] & (msa[:, t] == old)
-    n = max(int(rows[:, t].sum()), 1)
+    # the query and its copies (AF3 adds the query again to an empty MSA) carry the old class;
+    # scope both query-row matching and profile denominator to this chain's own non-gap rows so
+    # an unmodified homolog or another chain's deeper unpaired MSA does not distort the update
+    if asym is not None:
+      a = int(asym[t])
+      if a not in chain_rows:
+        cols = np.flatnonzero(asym == a)
+        live = rows[:, cols].any(-1)
+        non_gap = live & ~(msa[:, cols] == gap).all(-1)
+        query_rows = non_gap & (msa[:, cols] == msa[0, cols]).all(-1)
+        chain_rows[a] = (non_gap, query_rows)
+      non_gap, query_rows = chain_rows[a]
+      hit = query_rows & (msa[:, t] == old)
+      n = max(int(non_gap.sum()), 1)
+    else:
+      hit = rows[:, t] & (msa[:, t] == old)
+      n = max(int(rows[:, t].sum()), 1)
     profile[t, old] -= hit.sum() / n
     profile[t, cls] += hit.sum() / n
     msa[hit, t] = cls

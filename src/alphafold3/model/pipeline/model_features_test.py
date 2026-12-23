@@ -562,5 +562,202 @@ class DnaUnknownRestypeTest(absltest.TestCase):
         [vocab.index('DA'), vocab.index(residue_names.UNK_RNA), vocab.index(residue_names.UNK_RNA)],
     )
 
+
+class QueryLetterNucleicMsaTest(absltest.TestCase):
+
+  def _make_batch(self, *, protein_msa_rows=0, rna_homolog=False):
+    from types import SimpleNamespace
+    from alphafold3.common import folding_input
+    from alphafold3.constants import residue_names
+    vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+    gap = vocab.index(residue_names.GAP)
+    # Chain A: protein (1 tok, ALA), Chain C: RNA pos 1='A', pos 2='G' modified to OMC (2 atom tokens, CCD parent 'C'),
+    # Chain D: DNA pos 1='T' modified to 5CM (2 atom tokens, CCD parent 'DC').
+    c_rna = vocab.index('C')
+    g_rna = vocab.index('G')
+    a_rna = vocab.index('A')
+    dc_dna = vocab.index('DC')
+    dt_dna = vocab.index('DT')
+    ala = vocab.index('ALA')
+    n_rows = 2 + protein_msa_rows + (1 if rna_homolog else 0)
+    msa = np.full((n_rows, 5), gap, dtype=np.int32)
+    msa[0] = [ala, a_rna, c_rna, c_rna, dc_dna]
+    if protein_msa_rows == 0 and not rna_homolog:
+      msa[1] = msa[0]
+    else:
+      for r in range(1, 1 + protein_msa_rows):
+        msa[r, 0] = vocab.index('GLY')
+      if rna_homolog:
+        # Distinct homolog (U at pos 1, C at pos 2) should NOT be rewritten when pos 2 query changes C->G.
+        msa[n_rows - 1, 1:4] = [vocab.index('U'), c_rna, c_rna]
+      msa[1, 4] = dc_dna if protein_msa_rows == 0 else gap
+    msa_mask = np.ones((n_rows, 5), dtype=bool)
+    profile = np.zeros((5, len(vocab)), dtype=np.float32)
+    for t in range(5):
+      # Per-chain profile matching AF3 features.py (over chain's own non-gap rows).
+      if t == 0:
+        r_idx = np.arange(1 + max(protein_msa_rows, 1))
+      elif t in (1, 2, 3):
+        r_idx = np.array([0, n_rows - 1]) if rna_homolog else (np.array([0, 1]) if protein_msa_rows == 0 else np.array([0]))
+      else:
+        r_idx = np.array([0, 1]) if protein_msa_rows == 0 else np.array([0])
+      for r in r_idx:
+        profile[t, msa[r, t]] += 1.0 / len(r_idx)
+    layout = SimpleNamespace(
+        chain_id=np.array([['A'], ['C'], ['C'], ['C'], ['D']], dtype=object),
+        res_id=np.array([[1], [1], [2], [2], [1]], dtype=np.int32),
+        res_name=np.array([['ALA'], ['A'], ['OMC'], ['OMC'], ['5CM']], dtype=object),
+    )
+    batch = {
+        'token_atoms_layout': layout,
+        'ref_mask': np.ones((5, 1), dtype=bool),
+        'asym_id': np.array([1, 2, 2, 2, 3], dtype=np.int32),
+        'is_protein': np.array([True, False, False, False, False]),
+        'is_rna': np.array([False, True, True, True, False]),
+        'is_dna': np.array([False, False, False, False, True]),
+        'msa': msa,
+        'msa_mask': msa_mask,
+        'profile': profile,
+    }
+    prot_msa = '>q\nA\n' + ''.join(f'>h{i}\nG\n' for i in range(protein_msa_rows))
+    fi = folding_input.Input(
+        name='qletter',
+        chains=(
+            folding_input.ProteinChain(id='A', sequence='A', ptms=(), unpaired_msa=prot_msa),
+            folding_input.RnaChain(id='C', sequence='AG', modifications=(('OMC', 2),)),
+            folding_input.DnaChain(id='D', sequence='T', modifications=(('5CM', 1),)),
+        ),
+        rng_seeds=(1,),
+    )
+    return batch, fi, (c_rna, g_rna, dc_dna, dt_dna)
+
+  def test_nucleic_disabled_leaves_rna_and_dna_unchanged(self):
+    from alphafold3.model.pipeline import chiral_features
+    batch, fi, (c_rna, _, dc_dna, _) = self._make_batch()
+    out = chiral_features.apply_query_letter_on_atomized(batch, fi, nucleic=False)
+    np.testing.assert_array_equal(out['msa'][:, 2:4], c_rna)
+    np.testing.assert_array_equal(out['msa'][:, 4], dc_dna)
+
+  def test_nucleic_enabled_rewrites_rna_and_dna_query_letter_and_profile(self):
+    from alphafold3.model.pipeline import chiral_features
+    batch, fi, (c_rna, g_rna, dc_dna, dt_dna) = self._make_batch()
+    out = chiral_features.apply_query_letter_on_atomized(batch, fi, nucleic=True)
+    np.testing.assert_array_equal(out['msa'][:, 2:4], g_rna)
+    np.testing.assert_array_equal(out['msa'][:, 4], dt_dna)
+    np.testing.assert_allclose(out['profile'][2:4, g_rna], 1.0)
+    np.testing.assert_allclose(out['profile'][2:4, c_rna], 0.0)
+    np.testing.assert_allclose(out['profile'][4, dt_dna], 1.0)
+    np.testing.assert_allclose(out['profile'][4, dc_dna], 0.0)
+
+  def test_nucleic_profile_uses_chain_non_gap_rows_beside_deep_protein_msa(self):
+    from alphafold3.model.pipeline import chiral_features
+    batch, fi, (c_rna, g_rna, dc_dna, dt_dna) = self._make_batch(protein_msa_rows=10)
+    out = chiral_features.apply_query_letter_on_atomized(batch, fi, nucleic=True)
+    self.assertEqual(int(out['msa'][0, 2]), g_rna)
+    self.assertEqual(int(out['msa'][0, 4]), dt_dna)
+    np.testing.assert_allclose(out['profile'][2:4, g_rna], 1.0)
+    np.testing.assert_allclose(out['profile'][2:4, c_rna], 0.0)
+    np.testing.assert_allclose(out['profile'][4, dt_dna], 1.0)
+    np.testing.assert_allclose(out['profile'][4, dc_dna], 0.0)
+
+  def test_nucleic_homolog_not_overwritten_when_query_letter_changes(self):
+    from alphafold3.model.pipeline import chiral_features
+    batch, fi, (c_rna, g_rna, _, _) = self._make_batch(protein_msa_rows=1, rna_homolog=True)
+    out = chiral_features.apply_query_letter_on_atomized(batch, fi, nucleic=True)
+    self.assertEqual(int(out['msa'][0, 2]), g_rna)
+    self.assertEqual(int(out['msa'][-1, 2]), c_rna)
+    np.testing.assert_allclose(out['profile'][2, g_rna], 0.5)
+    np.testing.assert_allclose(out['profile'][2, c_rna], 0.5)
+
+  def test_fold_input_has_msa_helper(self):
+    _, fi_no, _ = self._make_batch(protein_msa_rows=0)
+    _, fi_yes, _ = self._make_batch(protein_msa_rows=3)
+    self.assertFalse(model_features._fold_input_has_msa(fi_no))
+    self.assertTrue(model_features._fold_input_has_msa(fi_yes))
+
+
+class BoltzMsaAllGapTest(absltest.TestCase):
+
+  def test_all_gap_paired_rows_are_dropped(self):
+    # A heteromer whose pairedMsa has a species row present in A+B and all-gap
+    # in C must drop C's all-gap row rather than keeping flat="" once in seqs[C]
+    # and pairing an all-gap row on key k+1 (stock boltz/intellifold CSV writer
+    # drops all-gap paired rows before parse_csv).
+    import json
+    from alphafold3.common import folding_input
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.constants import residue_names
+    from alphafold3.data import featurisation
+    job = {
+        'name': 'boltz_msa_all_gap',
+        'dialect': 'alphafold3',
+        'version': 3,
+        'modelSeeds': [1],
+        'sequences': [
+            {
+                'protein': {
+                    'id': 'A',
+                    'sequence': 'MKTISVGD',
+                    'modifications': [],
+                    'pairedMsa': '>q\nMKTISVGD\n>h1\nAKTISVGD\n>h2\nMKTISVGE\n',
+                    'unpairedMsa': '>q\nMKTISVGD\n>u1\nLKTISVGD\n',
+                    'templates': [],
+                }
+            },
+            {
+                'protein': {
+                    'id': 'B',
+                    'sequence': 'ADGKLNPQ',
+                    'modifications': [],
+                    'pairedMsa': '>q\nADGKLNPQ\n>h1\nGDGKLNPQ\n>h2\n--------\n',
+                    'unpairedMsa': '>q\nADGKLNPQ\n>u1\nSDGKLPNQ\n',
+                    'templates': [],
+                }
+            },
+            {
+                'protein': {
+                    'id': 'C',
+                    'sequence': 'VWYFIMKT',
+                    'modifications': [],
+                    'pairedMsa': '>q\nVWYFIMKT\n>h1\n--------\n>h2\nAWYFIMKT\n',
+                    'unpairedMsa': '>q\nVWYFIMKT\n>u1\nLWYFIMKT\n',
+                    'templates': [],
+                }
+            },
+        ],
+    }
+    gap = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP).index(residue_names.GAP)
+    for model in ('boltz2', 'intellifold2'):
+      with self.subTest(model=model):
+        fi = folding_input.Input.from_json(json.dumps(job))
+        spec = model_registry.get(model)
+        fi = model_features.prepare_input(fi, spec)
+        def raw():
+          return featurisation.featurise_input(
+              fold_input=fi, buckets=None, ccd=decoded_ccd.get_ccd(),
+              **model_registry.featurise_kwargs(spec))
+        (batch,) = raw()
+        out = model_features.apply(batch, spec, fold_input=fi, has_msa=True, seed=1, refeaturise=raw)
+        n_tok = int(np.asarray(out['seq_mask']).sum())
+        n_rows = int(np.asarray(out['num_alignments']))
+        msa = np.asarray(out['msa'])[:n_rows, :n_tok]
+        # Row 0: query; Row 1: keyed query (0); Row 2: key 1 (A+B paired, C unpaired);
+        # Row 3: key 2 (A+C paired, B unpaired); Rows 4..6: 3 remaining available rows
+        # (max remaining available = 3 for A). Before dropping all-gap rows, B and C
+        # each kept flat="" as a paired entry, so rows 2 and 3 paired an all-gap block
+        # with msa_paired=1 and inflated intellifold2's profile gap fraction.
+        self.assertEqual(n_rows, 7)
+        self.assertFalse(np.all(msa[2, 16:24] == gap))
+        self.assertFalse(np.all(msa[3, 8:16] == gap))
+        msa_paired = np.asarray(out['msa_paired'])[:n_rows, :n_tok]
+        self.assertTrue(np.all(msa_paired[2, 16:24] == 0))
+        self.assertTrue(np.all(msa_paired[3, 8:16] == 0))
+        if model == 'intellifold2':
+          # Each chain has 3 unique non-gap sequences (A has 4), so within each
+          # chain's valid depth there is no phantom all-gap sequence in profile.
+          profile = np.asarray(out['profile'])[:n_tok]
+          np.testing.assert_allclose(profile[:, gap], 0.0, atol=1e-6)
+
+
 if __name__ == '__main__':
   absltest.main()

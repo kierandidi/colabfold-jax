@@ -107,12 +107,30 @@ def _boltz_csv(paired, unpaired):
                                         zip(keys + [-1] * len(ur), pr + ur)])
 
 
+def _check_asym_homomer_mods(j):
+  """Stock IntelliFold schema.py groups polymer entities by (type, sequence) and broadcasts
+  items[0]'s modifications across all identical-sequence chains."""
+  seen = {}
+  for entry in j['sequences']:
+    (kind, e), = entry.items()
+    if kind not in ('protein', 'rna', 'dna'):
+      continue
+    key = (kind, e['sequence'])
+    mods = tuple(sorted(
+        (m.get('ptmPosition', m.get('basePosition')), m.get('ptmType', m.get('modificationType')))
+        for m in e.get('modifications', [])))
+    if key in seen and seen[key] != mods:
+      _vendor_na(f'stock IntelliFold schema.py broadcasts modifications across identical-sequence {kind} chains')
+    seen[key] = mods
+
+
 def _yaml_from_af3(j, msa_dir):
   """AF3 fold-input JSON -> IntelliFold YAML (docs/input_yaml_format.md, the
   boltz schema). A chain whose alignment is only its own query runs the
   single-sequence path the CLI documents (`msa: empty`). An AF3 ligand -- Mg
   included -- is a CCD ligand (`ccd:`); the YAML has no separate ion type."""
   import yaml
+  _check_asym_homomer_mods(j)
   seqs = []
   for entry in j['sequences']:
     (kind, e), = entry.items()

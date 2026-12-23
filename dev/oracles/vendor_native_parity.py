@@ -196,10 +196,41 @@ def _s_inputs_to_ours(model, x):
       from converters.helixfold3 import AF3_TO_HF3 as remap, HF3_UNK_DNA as dn
       return x[..., np.concatenate([384 + remap, 416 + remap, [448], np.arange(384),
                                     [384 + dn, 416 + dn]])]
+    if model in ('protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2'):
+      # Protenix / Mol-1 / OpenDDE carry DN on the same two trailing columns (model_config.PROTENIX_DN_CLASS)
+      from converters.openfold3 import _OF3_UNK_DNA_AATYPE as dn
+      return x[..., np.concatenate([384 + np.asarray(remap), 416 + np.asarray(remap),
+                                    [448], np.arange(384), [384 + dn, 416 + dn]])]
     idx = np.concatenate([384 + np.asarray(remap), 416 + np.asarray(remap),
                           [448], np.arange(384)])
     return x[..., idx]
   return x
+
+
+def _vendor_json(model, j):
+  """Adapt raw unaligned UniProt pairedMsa hits to row-aligned blocks for models whose stock
+  runners expect pre-paired alignments (boltz2, intellifold2, rosettafold3, chai1), matching
+  model_features._pair_raw_hits_by_species. Our own featurise_ours still receives the raw `j`."""
+  from alphafold3.common import folding_input
+  from alphafold3.model import model_registry
+  from alphafold3.model.pipeline import model_features
+  if not (model_registry.get(model).featurise or {}).get('species_pair_raw_hits'):
+    return j
+  fi = folding_input.Input.from_json(json.dumps(_strip_cyclic(j)))
+  paired_fi = model_features._pair_raw_hits_by_species(fi)
+  if paired_fi is fi:
+    return j
+  by_id = {c.id: c for c in paired_fi.protein_chains}
+  out = json.loads(json.dumps(j))
+  for entry in out['sequences']:
+    if 'protein' not in entry:
+      continue
+    e = entry['protein']
+    cid = e['id'][0] if isinstance(e['id'], list) else e['id']
+    if cid in by_id:
+      e['pairedMsa'] = by_id[cid].paired_msa or ''
+      e['unpairedMsa'] = by_id[cid].unpaired_msa or ''
+  return out
 
 
 def _names(chars):
@@ -556,7 +587,7 @@ def trajectory_case(model, name, j, recycles):
   with tempfile.TemporaryDirectory() as tmp:
     cj = os.path.join(tmp, 'case.json')
     with open(cj, 'w') as f:
-      json.dump(j, f)
+      json.dump(_vendor_json(model, j), f)
     bdir = os.path.join(tmp, 'vendor')
     _vendor(model, 'featurise', cj, bdir)
     lay = dict(np.load(os.path.join(bdir, 'layout.npz')))
@@ -1048,7 +1079,7 @@ def run_case(model, name, j, recycles, bf16, graded=False):
   with tempfile.TemporaryDirectory() as tmp:
     cj = os.path.join(tmp, 'case.json')
     with open(cj, 'w') as f:
-      json.dump(j, f)
+      json.dump(_vendor_json(model, j), f)
     bdir = os.path.join(tmp, 'vendor')
     _vendor(model, 'featurise', cj, bdir)
     lay = dict(np.load(os.path.join(bdir, 'layout.npz')))
