@@ -82,6 +82,7 @@ wheel.exclude = [
     "var/**",
     "alphafold3/test_data/**",
     "alphafold3/common/test_data/metal_coordination/**",
+    "alphafold3/common/test_data/stereo/**",
     "alphafold3/data/tools/test_data/ccd_coordination_versions.*",
     "lib64/**",
     "lib/**",

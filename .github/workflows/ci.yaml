@@ -64,6 +64,7 @@ jobs:
           src/alphafold3/model/pipeline/json_compatibility_test.py \
           src/alphafold3/model/pipeline/model_features_test.py \
           src/alphafold3/model/pipeline/opendde_v2_parity_test.py \
+          src/alphafold3/model/pipeline/rf3_stock_parity_test.py \
           src/alphafold3/model/pipeline/typed_bond_features_test.py \
           src/alphafold3/model/model_stages_test.py \
           src/alphafold3/model/network/structural_tokens_test.py \

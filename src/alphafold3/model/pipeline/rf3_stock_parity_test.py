@@ -589,3 +589,66 @@ def test_rf3_ring_cis_trans_and_metal_stereocentres_match_stock() -> None:
   assert hem_rows == []
   assert 'MG' not in {c[0] for c in chiral_features._component_centres('CLA')}
   assert 'CO' not in {c[0] for c in chiral_features._component_centres('B12')}
+
+
+def _rf3_ligand_rows(code: str) -> list[tuple[tuple[str, ...], int]]:
+  batch = _featurise_rf3(fi.Input(
+      name=f'rf3_chiral_{code}', rng_seeds=(1,),
+      chains=(fi.ProteinChain(id='A', sequence='GG', ptms=(), unpaired_msa='', paired_msa='', templates=()),
+              fi.Ligand(id='B', ccd_ids=(code,)))))
+  lay = batch['token_atoms_layout'].item()
+  names = lay.atom_name.reshape(-1)
+  return [(tuple(str(names[i]) for i in c), 1 if a > 0 else -1)
+          for c, a in zip(batch['chiral_centers'], batch['chiral_angles']) if a != 0]
+
+
+def test_rf3_chlorophyll_rows_match_native_though_rdkit_refuses_it() -> None:
+  # RDKit will not sanitise chlorophyll (its magnesium's valence), and the stereocentres were dropped whole: no chiral
+  # term at all. colabfold-cpp's perception never refuses a component, and atomworks rescues the sanitisation; both
+  # keep the five carbon centres (never the magnesium). Rows as af3-featurise --family=rosettafold3 writes them
+  # (colabfold-cpp c7b26f8): centres in the component's own atom order, not alphabetical.
+  assert _rf3_ligand_rows('CLA') == [
+      (('C2A', 'C1A', 'C3A', 'CAA'), 1), (('C2A', 'C1A', 'CAA', 'C3A'), -1), (('C2A', 'C3A', 'CAA', 'C1A'), 1),
+      (('C3A', 'C2A', 'C4A', 'CMA'), -1), (('C3A', 'C2A', 'CMA', 'C4A'), 1), (('C3A', 'C4A', 'CMA', 'C2A'), -1),
+      (('CBD', 'CHA', 'CAD', 'CGD'), 1), (('CBD', 'CHA', 'CGD', 'CAD'), -1), (('CBD', 'CAD', 'CGD', 'CHA'), 1),
+      (('C8', 'C7', 'C9', 'C10'), 1), (('C8', 'C7', 'C10', 'C9'), -1), (('C8', 'C9', 'C10', 'C7'), 1),
+      (('C13', 'C12', 'C14', 'C15'), 1), (('C13', 'C12', 'C15', 'C14'), -1), (('C13', 'C14', 'C15', 'C12'), 1),
+  ]
+
+
+def test_rf3_cobalamin_centres_match_native_though_rdkit_refuses_it() -> None:
+  from alphafold3.model.pipeline import chiral_features
+
+  want = ['C1', 'C2', 'C3', 'C7', 'C8', 'C13', 'C17', 'C18', 'C19', 'C2P', 'C3R', 'C2R', 'C1R', 'C4R']
+  for code in ('B12', 'CNC'):
+    assert [c[0] for c in chiral_features._component_centres(code)] == want
+
+
+def test_rf3_unsanitisable_components_keep_native_centres() -> None:
+  # P6Q: a boron cluster RDKit will not sanitise, and no metal in it. FDC: a hydroxyl oxygen bonded to iron (valence
+  # 3), no ideal coordinates (the model ones stand in), and five C-H carbons whose model geometry is near planar --
+  # colabfold-cpp reads a hand only where the signed volume of the first three written neighbours exceeds 0.1, so
+  # they are not centres there, while O3 and O4 (bonded to both irons) are. FUT: a three-coordinate arsenic. FUT
+  # entered the CCD on 2026-04-20, after the snapshot CI reads, so its entry (modified 2026-09-16) is carried here.
+  import gzip
+  from pathlib import Path
+  from alphafold3.constants.decoded_ccd import get_ccd
+  from alphafold3.model.pipeline import chiral_features
+
+  assert [c[0] for c in chiral_features._component_centres('P6Q')] == ['B11', 'B5', 'B9', 'B8', 'B3']
+  assert [c[0] for c in chiral_features._component_centres('FDC')] == ['O3', 'O4', 'C3', 'C9']
+  path = Path(__file__).parents[2] / 'common/test_data/stereo/FUT-2026-09-16.cif.gz'
+  with gzip.open(path, 'rt') as handle:
+    fut = get_ccd(user_ccd=handle.read()).get('FUT')
+  assert [c[0] for c in chiral_features._cif_centres(fut)] == ['C6', 'C7', "C3'", 'AS1']
+
+
+def test_rf3_four_neighbour_centre_rows_sorted_as_native() -> None:
+  # A centre with four heavy neighbours has twelve rows, and atomworks / colabfold-cpp sort a component's keys whole
+  # (by atom index): the side-by-side enumeration put (C1, C3, C4, C2) third where native puts it seventh.
+  assert _rf3_ligand_rows('WQL') == [
+      (('C1', 'C2', 'C3', 'C4'), -1), (('C1', 'C2', 'C3', 'C5'), 1), (('C1', 'C2', 'C4', 'C3'), 1),
+      (('C1', 'C2', 'C4', 'C5'), -1), (('C1', 'C2', 'C5', 'C3'), -1), (('C1', 'C2', 'C5', 'C4'), 1),
+      (('C1', 'C3', 'C4', 'C2'), -1), (('C1', 'C3', 'C4', 'C5'), 1), (('C1', 'C3', 'C5', 'C2'), 1),
+      (('C1', 'C3', 'C5', 'C4'), -1), (('C1', 'C4', 'C5', 'C2'), -1), (('C1', 'C4', 'C5', 'C3'), 1),
+  ]
