@@ -92,6 +92,10 @@ class _Protein:
     self.names = [names[i] for i in self.idx]
     self.res_name = [labels[i] for i in self.idx]
     self.res = np.array([res[i] for i in self.idx])
+    # model positions keep a crop's internal gaps (the featuriser's
+    # model_residue_idx): no peptide link is expected or measured across one
+    positions = topo.get('model_residue_idx', res)
+    self.position = np.array([positions[i] for i in self.idx], np.int64)
     self.chain = np.array([chain[i] for i in self.idx])
     self.element = [_symbol(topo['element'][i]) for i in self.idx]
     self.bonds = sorted({_key(where[a], where[b]) for a, b in bonds if a in where and b in where})
@@ -153,9 +157,9 @@ def _check_topology(p, extra):
       if k in bb:
         bonds = {('N', 'CA'), ('CA', 'C'), ('C', 'O')} | (SIDECHAIN_BONDS[p.res_name[lo]] if std else set())
         expected.update(_key(tag(k, lo, a), tag(k, lo, b)) for a, b in bonds)
-        if prev_c is not None:
-          expected.add(_key(prev_c, tag(k, lo, 'N')))
-        prev_c = tag(k, lo, 'C')
+        if prev_c is not None and p.position[lo] == p.position[prev_c[1]] + 1:
+          expected.add(_key(prev_c[0], tag(k, lo, 'N')))
+        prev_c = (tag(k, lo, 'C'), lo)
       else:
         prev_c = None
   res_of = np.zeros(len(p.idx), np.int64)
@@ -198,7 +202,7 @@ def _geometry(p):
           if a in by and b in by:
             main_pairs.append((by[a], by[b]))
             main_win.append(w)
-        if prev_c is not None and 'N' in by:
+        if prev_c is not None and 'N' in by and p.position[lo] == p.position[prev_c] + 1:
           main_pairs.append((prev_c, by['N']))
           main_win.append(PEPTIDE_BOND_WINDOW)
         prev_c = by.get('C')

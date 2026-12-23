@@ -20,6 +20,28 @@ def _input(sequences, bonds=None):
   return folding_input.Input.from_json(json.dumps(j))
 
 
+def _extended_backbone(n, shift):
+  """An ideal, fully extended glycine backbone of `n` residues, {atom: xyz} each."""
+  def place(a, b, c, length, angle, torsion):
+    t, x = np.radians(angle), np.radians(torsion)
+    bc = (c - b) / np.linalg.norm(c - b)
+    nv = np.cross(b - a, bc)
+    nv /= np.linalg.norm(nv)
+    m = np.cross(nv, bc)
+    d = (-length * np.cos(t), length * np.sin(t) * np.cos(x), length * np.sin(t) * np.sin(x))
+    return c + d[0] * bc + d[1] * m + d[2] * nv
+  t = np.radians(111.2)
+  N, CA = np.array([0.0, shift, 0.0]), np.array([1.458, shift, 0.0])
+  C = np.array([1.458 - 1.525 * np.cos(t), shift + 1.525 * np.sin(t), 0.0])
+  out = []
+  for _ in range(n):
+    out.append({'N': N, 'CA': CA, 'C': C, 'O': place(N, CA, C, 1.231, 120.5, 0)})
+    nxt = place(N, CA, C, 1.329, 116.2, 180)
+    nxt_ca = place(CA, C, nxt, 1.458, 121.7, 180)
+    C, N, CA = place(C, nxt, nxt_ca, 1.525, 111.2, 180), nxt, nxt_ca
+  return out
+
+
 class BioEmu2FeaturesTest(absltest.TestCase):
 
   @classmethod
@@ -93,6 +115,41 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     edge = lambda a, b: tuple(sorted((keys.index(a), keys.index(b))))
     self.assertIn(edge(('A', 3, 'C'), ('A', 6, 'N')), bonds)
     self.assertNotIn(edge(('A', 6, 'C'), ('A', 9, 'N')), bonds)
+
+  def test_crop_gaps_physicality(self):
+    # colabfold-cpp's featurise/bioemu2_crop_test.cpp: an 11-residue crop of a
+    # 19-residue glycine chain (model positions 2-5, 10-13, 17-19) and a whole
+    # 5-residue one, on an ideal extended backbone laid out at the WHOLE chain's
+    # positions, so a link inferred across a gap is a C-N of 14-19 A.
+    from alphafold3.model.pipeline import bioemu2_physicality as ph
+    from alphafold3.model.pipeline.bioemu2_steering import Graph
+    kept = (2, 3, 4, 5, 10, 11, 12, 13, 17, 18, 19)
+    chains = {'A': _extended_backbone(19, 0.0), 'B': _extended_backbone(5, 30.0)}
+    for cropped in (False, True):
+      fi = _input([{'protein': {'id': 'A', 'sequence': 'G' * 11, 'unpairedMsa': '',
+                                'pairedMsa': '', 'templates': []}},
+                   {'protein': {'id': 'B', 'sequence': 'G' * 5, 'unpairedMsa': '',
+                                'pairedMsa': '', 'templates': []}}])
+      if cropped:
+        fi = dataclasses.replace(fi, residue_numbering={'A': tuple(range(1, 12))},
+                                 model_residue_numbering={'A': kept})
+      _, keys, topology = bf.featurise(fi, self.ccd, return_topology=True)
+      bonds = Graph(topology, self.ccd).bonds
+      peptides = sum(1 for a, b in bonds if topology['residue_idx'][a] != topology['residue_idx'][b])
+      self.assertEqual(peptides, 12 if cropped else 14)
+      coords = np.array([[chains[c][(kept[r - 1] if c == 'A' else r) - 1][n] for c, r, n in keys]])
+      ok, _, stats = ph.check(topology, bonds, self.ccd, coords, 'no_violations')
+      self.assertEqual(int(stats['bad_bonds_backbone'][0]), 0 if cropped else 2)
+      self.assertEqual(int(stats['bonds_mismatch'][0]), 0)
+      self.assertEqual(bool(ok[0]), cropped)
+      if cropped:
+        # a link across a gap is an unexpected bond, and a lost real one a missing bond
+        c5, n10 = keys.index(('A', 4, 'C')), keys.index(('A', 5, 'N'))
+        p = ph._Protein(topology, bonds + [(c5, n10)], self.ccd)
+        self.assertEqual(ph._check_topology(p, set())['bonds_mismatch'], 1)
+        lost = [b for b in bonds if b != (keys.index(('A', 1, 'C')), keys.index(('A', 2, 'N')))]
+        p = ph._Protein(topology, lost, self.ccd)
+        self.assertEqual(ph._check_topology(p, set())['bonds_mismatch'], 1)
 
   def test_heteromer_unpaired_msa_preserved_without_paired_msa(self):
     # Matches stock bioemu2 get_msa() for heteromers with 0 paired hits (e.g. 2w3o_msa):
