@@ -34,7 +34,10 @@ class AF2ModelRunner:
   def __init__(self, spec, device, model_dir, *, num_recycles=3,
                use_bfloat16=True, num_msa=512, num_extra_msa=1024,
                model_names=None, use_cluster_profile=True,
-               use_templates=False, use_mlm=True, use_dropout=False):
+               use_templates=False, use_mlm=True, use_dropout=False,
+               return_embeddings=False, return_distogram=False):
+    if num_recycles < 0:
+      raise ValueError(f'num_recycles must be >= 0, got {num_recycles}')
     self._spec = spec
     self._device = device
     self._model_dir = str(model_dir)
@@ -49,6 +52,8 @@ class AF2ModelRunner:
     # drives AF2Runner directly) leaves it off.
     self._use_mlm = use_mlm
     self._use_dropout = use_dropout
+    self._return_embeddings = return_embeddings
+    self._return_distogram = return_distogram
     # TEMPLATES ARE NOT JUST A FEATURE HERE. `use_templates` picks a
     # template-enabled config (model_1_ptm rather than model_3_ptm), KEEPS the
     # template weights (they are dropped by `rm_templates` otherwise), and
@@ -137,9 +142,9 @@ class AF2ModelRunner:
     aatype = jnp.asarray(
         [af2_features.rc.restype_order.get(a, af2_features.rc.restype_num)
          for a in seq])
-    # Clipped to the 20 standard types: an X would one-hot to index 20, which is
-    # outside the alphabet AF2's sequence parameters span.
-    wt = jax.nn.one_hot(jnp.clip(aatype, 0, 19), 20)
+    # Unknown residues (aatype == 20, X) stay all-zero in the 20-AA sequence
+    # space rather than clipping to index 19 (VAL).
+    wt = jax.nn.one_hot(aatype, 20)
 
     if soft_seq is None:
       blended = wt
@@ -321,6 +326,8 @@ class AF2ModelRunner:
       )
 
   def extract_embeddings(self, result, num_tokens):
+    if self is not None and not self._return_embeddings:
+      return None
     reps = result.get('representations') or {}
     out = {}
     if 'single' in reps:
@@ -332,6 +339,8 @@ class AF2ModelRunner:
     return out or None
 
   def extract_distogram(self, result, num_tokens):
+    if self is not None and not self._return_distogram:
+      return None
     dgram = result.get('distogram')
     if not dgram or 'logits' not in dgram:
       return None

@@ -160,6 +160,8 @@ def make_config(model_type='alphafold2_ptm', use_templates=False,
       if name not in keep and 'weight' in cfg.model.heads[name]:
         cfg.model.heads[name].weight = 0.0
 
+  if num_recycle < 0:
+    raise ValueError(f'num_recycle must be >= 0, got {num_recycle}')
   cfg.model.num_recycle = num_recycle
   gc = cfg.model.global_config
   gc.use_remat = use_remat
@@ -543,22 +545,30 @@ class AF2Runner:
       from .model.msa import make_msa_feats
       inputs.update(self.update_seq_gamma(seq, inputs, pssm=pssm))
       inputs['seq_mask'] = jnp.asarray(inputs['seq_mask'])
+    # BERT MASKING. Stock AlphaFold 2 applies it at INFERENCE too
+    # (modules_multimer calls make_masked_msa unconditionally,
+    # replace_fraction 0.15), so PREDICTION sets this True -- and it is
+    # what makes a prediction depend on its seed, because the masking and
+    # the subsampling are both drawn from `key`. DESIGN leaves it False:
+    # mutating the sequence under optimisation is a different thing.
+      mlm_env = os.environ.get('AF2_MLM')
+      use_mlm = (mlm_env.strip().lower() not in ('', '0', 'false', 'no', 'off')
+                 if mlm_env is not None else self.use_mlm)
       inputs = make_msa_feats(
           inputs, key if key is not None else jax.random.PRNGKey(0),
           num_msa=self.num_msa, num_extra_msa=self.num_extra_msa,
-          # BERT MASKING. Stock AlphaFold 2 applies it at INFERENCE too
-          # (modules_multimer calls make_masked_msa unconditionally,
-          # replace_fraction 0.15), so PREDICTION sets this True -- and it is
-          # what makes a prediction depend on its seed, because the masking and
-          # the subsampling are both drawn from `key`. DESIGN leaves it False:
-          # mutating the sequence under optimisation is a different thing.
-          use_mlm=(bool(os.environ['AF2_MLM'])
-                   if os.environ.get('AF2_MLM') is not None else self.use_mlm),
+          use_mlm=use_mlm,
           mlm_opt=opt.get('mlm'),
           use_cluster_profile=self.use_cluster_profile)
     else:
       inputs.update(self.update_seq(seq, inputs, pssm=pssm))
-    inputs.update(self.update_aatype(seq['pseudo'][0].argmax(-1), inputs))
+    pseudo = seq['pseudo'][0]
+    aatype = jnp.where(
+        jnp.any(pseudo != 0, axis=-1),
+        pseudo.argmax(-1),
+        ALPHABET_SIZE,
+    )
+    inputs.update(self.update_aatype(aatype, inputs))
     inputs['msa_mask'] = jnp.where(inputs['seq_mask'], inputs['msa_mask'], 0)
     inputs['seq'] = seq
     inputs['use_dropout'] = opt.get('dropout', False)
@@ -608,6 +618,8 @@ class AF2Runner:
     # model when the caller does not sample (single-model or a plain predict).
     mp = model_params if model_params is not None else self.model_params[0]
     n = int(getattr(self.cfg.model, 'num_recycle', 0) or 0)
+    if n < 0:
+      raise ValueError(f'num_recycle must be >= 0, got {n}')
 
     def one_pass(params, inputs, key):
       feature_key, model_key = jax.random.split(key)
@@ -691,8 +703,8 @@ class AF2Runner:
     for i, a in enumerate(seq):
       j = order.get(a)
       if j is not None:
-        x[:, i, j] = 20.0                          # peaked: argmax and softmax give `a`
-    o = {'weights': {}, 'alpha': 2.0, 'temp': 1.0, 'soft': 1.0, 'hard': 1.0}
+        x[:, i, j] = 1.0                           # exact one-hot; unknown 'X' stays all-zero -> aatype=20
+    o = {'weights': {}, 'alpha': 1.0, 'temp': 1.0, 'soft': 0.0, 'hard': 0.0}
     if opt:
       o.update(opt)
     inp = {**inputs, 'opt': {**inputs.get('opt', {}), **o}}

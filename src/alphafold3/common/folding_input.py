@@ -1216,11 +1216,27 @@ class Input:
         object.__setattr__(self, field, {
             chain: tuple(ids) for chain, ids in numbering.items()
         })
-    object.__setattr__(self, '_model_residue_ids', {
-        (chain, authored): model
-        for chain, numbers in (self.model_residue_numbering or {}).items()
-        for authored, model in zip(self.residue_numbering[chain], numbers, strict=True)
-    })
+    chain_lengths = {
+        c.id: len(c.sequence) for c in self.chains if hasattr(c, 'sequence')
+    }
+    model_ids: dict[tuple[str, int], int] = {}
+    for chain, numbers in (self.model_residue_numbering or {}).items():
+      if self.residue_numbering and chain in self.residue_numbering:
+        authored_ids = self.residue_numbering[chain]
+      elif chain in chain_lengths:
+        authored_ids = range(1, chain_lengths[chain] + 1)
+      else:
+        raise ValueError(
+            f'model_residue_numbering references unknown polymer chain {chain!r}'
+        )
+      if len(authored_ids) != len(numbers):
+        raise ValueError(
+            f'model_residue_numbering for chain {chain!r} has length '
+            f'{len(numbers)}, expected {len(authored_ids)}'
+        )
+      for authored, model in zip(authored_ids, numbers, strict=True):
+        model_ids[(chain, authored)] = model
+    object.__setattr__(self, '_model_residue_ids', model_ids)
     seq_idx: dict[tuple[str, int], int] = {}
     for chain, numbers in (self.residue_numbering or {}).items():
       for idx, authored in enumerate(numbers):

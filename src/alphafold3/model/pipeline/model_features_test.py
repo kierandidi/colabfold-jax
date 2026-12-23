@@ -282,14 +282,16 @@ class EmptyTemplateGapTest(absltest.TestCase):
     np.testing.assert_array_equal(batch['template_aatype'], want)
     np.testing.assert_array_equal(batch['template_atom_mask'], mask)
 
-  def test_all_slot_dummy_remains_a_batch_level_fallback(self):
+  def test_all_slot_dummy_gaps_uncovered_chains_in_slot_zero(self):
     aatype = np.zeros((4, 2), np.int32)
     mask = np.zeros((4, 2, 24), np.float32)
     mask[0, 0, :4] = 1
     batch = {'template_aatype': aatype.copy(), 'template_atom_mask': mask,
              'asym_id': np.array([1, 2])}
     model_features._empty_template_gap(batch, slots='all')
-    np.testing.assert_array_equal(batch['template_aatype'], aatype)
+    want = aatype.copy()
+    want[0, 1] = 21
+    np.testing.assert_array_equal(batch['template_aatype'], want)
 
   def test_atoms_mode_gaps_every_slot_and_token_without_atoms(self):
     # openfold3 starts every (slot, token) as GAP: a real template keeps what it covers, the rest reads 21

@@ -180,16 +180,24 @@ def _unsanitised_mol(ccd_cif, heavy_only):
   mol = rd_chem.RWMol()
   rdkit_utils._populate_atoms_in_mol(
       mol=mol, atom_names=names, atom_types=types, atom_charges=charges,
-      implicit_hydrogens=False, ligand_name=ccd_cif['_chem_comp.id'][0].rjust(3),
+      implicit_hydrogens=False,
+      ligand_name=(ccd_cif.get('_chem_comp.id') or ['LIG'])[0].rjust(3),
       atom_leaving_flags=leaving)
   rdkit_utils._populate_bonds_in_mol(mol, names, begins, ends, orders, [False] * len(orders))
   if heavy_only:
     for atom in mol.GetAtoms():
-      valences = _IMPLICIT_VALENCES.get(atom.GetSymbol().upper())
+      sym = atom.GetSymbol().upper()
+      valences = _IMPLICIT_VALENCES.get(sym)
       if not valences:
         continue
       bonded = sum(int(b.GetBondTypeAsDouble()) for b in atom.GetBonds())
-      shift = -atom.GetFormalCharge() if atom.GetSymbol().upper() == 'B' else atom.GetFormalCharge()
+      charge = atom.GetFormalCharge()
+      if sym == 'B':
+        shift = -charge
+      elif sym == 'C':
+        shift = -abs(charge)
+      else:
+        shift = charge
       for v in valences:
         if v + shift >= bonded:
           atom.SetNumExplicitHs(v + shift - bonded)
@@ -738,42 +746,81 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
 
 
 def apply_query_letter_on_atomized(batch, fold_input):
-  """An atomised protein residue's MSA query row and profile take the INPUT sequence letter, as of3 builds its query row
-  from the sequence: PXZ written as G reads G there, where AF3's query row reads the CCD parent (none: UNK)."""
+  """An atomised polymer residue's MSA query row and profile take the INPUT sequence letter, as of3 builds its query
+  row from the sequence: PXZ written as G reads G there, and a modified RNA/DNA residue keeps its typed base letter,
+  where AF3's query row reads the CCD parent (none: UNK / N)."""
+  from alphafold3.common import folding_input as fi
   from alphafold3.constants import residue_names
 
   layout = batch.get('token_atoms_layout')
   if layout is None or fold_input is None or batch.get('msa') is None:
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
-  # the sequence as typed: ProteinChain.sequence already swaps a modified position for its CCD parent (X for PXZ)
+  # the sequence as typed: Chain.sequence already swaps a modified position for its CCD parent (X for PXZ)
   numbering = fold_input.residue_numbering or {}
-  letters = {
-      (c.id, int(residue)): letter
-      for c in fold_input.protein_chains
-      for residue, letter in zip(numbering.get(c.id, range(1, len(c.sequence) + 1)), c._sequence, strict=True)
-  }
+  chains = getattr(fold_input, 'chains', None)
+  if chains is None:
+    chains = getattr(fold_input, 'protein_chains', ())
+  letters = {}
+  for c in chains:
+    if isinstance(c, fi.ProteinChain):
+      kind = 'protein'
+    elif isinstance(c, fi.RnaChain):
+      kind = 'rna'
+    elif isinstance(c, fi.DnaChain):
+      kind = 'dna'
+    else:
+      continue
+    typed = getattr(c, '_sequence', c.sequence)
+    for residue, letter in zip(numbering.get(c.id, range(1, len(typed) + 1)), typed, strict=True):
+      letters[(str(c.id), int(residue))] = (kind, letter.upper())
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  gap = vocab.index(residue_names.GAP)
   standard = _standard_residues()
   mask = np.asarray(batch['ref_mask']).astype(bool)
   msa = np.array(batch['msa'], copy=True)
   profile = np.array(batch['profile'], copy=True)
   rows = np.asarray(batch['msa_mask']).astype(bool) if batch.get('msa_mask') is not None else np.ones(msa.shape, bool)
-  for t in np.flatnonzero(np.asarray(batch['is_protein']).astype(bool).reshape(-1)):
+  n_tok = msa.shape[1]
+  poly = np.zeros(n_tok, dtype=bool)
+  for flag in ('is_protein', 'is_rna', 'is_dna'):
+    if batch.get(flag) is not None:
+      poly |= np.asarray(batch[flag]).astype(bool).reshape(-1)
+  tok_chain = np.array(
+      [str(layout.chain_id[t, s[0]]) if (s := np.flatnonzero(mask[t])).size else ''
+       for t in range(n_tok)],
+      dtype=object,
+  )
+  chain_live_cache: dict[str, np.ndarray] = {}
+  for t in np.flatnonzero(poly):
     s = np.flatnonzero(mask[t])
     if not s.size or str(layout.res_name[t, s[0]]) in standard:
       continue
-    letter = letters.get((str(layout.chain_id[t, s[0]]), int(layout.res_id[t, s[0]])))
-    if letter is None:
+    cid = str(layout.chain_id[t, s[0]])
+    entry = letters.get((cid, int(layout.res_id[t, s[0]])))
+    if entry is None:
       continue
-    three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
+    kind, letter = entry
+    if kind == 'protein':
+      three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
+    elif kind == 'rna':
+      three = letter if letter in residue_names.RNA_TYPES else residue_names.UNK_RNA
+    else:
+      dna_code = 'D' + letter
+      three = dna_code if dna_code in residue_names.DNA_TYPES else residue_names.UNK_DNA
     cls = vocab.index(three) if three in vocab else vocab.index(residue_names.UNK)
     old = int(msa[0, t])
     if old == cls:
       continue
-    # the query and its copies (AF3 adds the query again to an empty MSA) carry the old class
-    hit = rows[:, t] & (msa[:, t] == old)
-    n = max(int(rows[:, t].sum()), 1)
+    # Profile frequencies are over this chain's own non-gap live MSA rows, not
+    # rows belonging only to other chains in a stacked complex MSA.
+    chain_live = chain_live_cache.get(cid)
+    if chain_live is None:
+      ctoks = np.flatnonzero(tok_chain == cid)
+      chain_live = (rows[:, ctoks] & (msa[:, ctoks] != gap)).any(axis=1)
+      chain_live_cache[cid] = chain_live
+    hit = chain_live & rows[:, t] & (msa[:, t] == old)
+    n = max(int(chain_live.sum()), 1)
     profile[t, old] -= hit.sum() / n
     profile[t, cls] += hit.sum() / n
     msa[hit, t] = cls

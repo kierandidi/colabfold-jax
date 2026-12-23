@@ -1160,7 +1160,9 @@ def make_model_runner(
     return af2_inference.AF2ModelRunner(
         spec, device=device, model_dir=model_dir,
         num_recycles=3 if num_recycles is None else num_recycles,
-        use_templates=use_templates, use_dropout=use_dropout, **kwargs)
+        use_templates=use_templates, use_dropout=use_dropout,
+        return_embeddings=return_embeddings, return_distogram=return_distogram,
+        **kwargs)
   if flash_attention_implementation == 'auto':
     device_platform = getattr(device, 'platform', None)
     if device_platform in ('cpu', 'mps'):

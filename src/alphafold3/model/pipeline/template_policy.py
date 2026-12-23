@@ -304,8 +304,11 @@ def boltz_offset_map(query, template):
   aligner = Align.PairwiseAligner(scoring='blastp')
   aligner.mode = 'local'
   aligner.open_gap_score = aligner.extend_gap_score = -1000
+  alphabet = set(aligner.substitution_matrix.alphabet)
+  q_clean = ''.join(c if c in alphabet else 'X' for c in query.upper())
+  t_clean = ''.join(c if c in alphabet else 'X' for c in template.upper())
   mapping = {}
-  for hit in aligner.align(query, template):
+  for hit in aligner.align(q_clean, t_clean):
     i, j = hit.coordinates[:, 0]
     offset = int(j - i)
     for q in range(max(0, -offset), min(len(query), len(template) - offset)):

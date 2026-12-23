@@ -950,8 +950,19 @@ def _empty_template_gap(batch, gap_index=21, slots='first'):
         aatype[0, asym == chain] = gap_index
     batch['template_aatype'] = aatype
     return
-  if not aatype.shape[0] or mask.any():
-    return                                  # no slots, or a real template
+  if not aatype.shape[0]:
+    return
+  if mask.any():
+    # Even when another chain carries a real template, an uncovered chain still
+    # gets a slot-0 GAP fallback under slots='all' (matching C++/JS).
+    if slots == 'all' and 'asym_id' in batch:
+      asym = np.asarray(batch['asym_id'])
+      aatype = aatype.copy()
+      for chain in np.unique(asym):
+        if chain > 0 and not mask[:, asym == chain].any():
+          aatype[0, asym == chain] = gap_index
+      batch['template_aatype'] = aatype
+    return
   aatype = aatype.copy()
   if slots == 'all':
     aatype[:] = gap_index
@@ -1261,7 +1272,7 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
                       + [(None, r) for r in unpaired]):
       line = line.strip()
       flat = line.replace('-', '').upper()
-      if not line or flat in seen:
+      if not flat or flat in seen:
         continue
       seen.add(flat)
       rows.append((key, line))
@@ -1501,11 +1512,19 @@ def _rf3_msa(batch, fold_input):
       if not a.size or str(layout.res_name[t, a[0]]) not in standard:
         msa[0, t] = unk
   asym_of = _chain_asym_ids(batch, fold_input)
+  lig = (np.asarray(batch['is_ligand']).astype(bool).reshape(-1)
+         if 'is_ligand' in batch else np.zeros(asym.size, bool))
+  tok_chain = (np.asarray(layout.chain_id)[:, 0].astype(str)
+               if layout is not None else None)
   for i, key in chain_entity.items():
-    grp = asym_of.get(str(fold_input.chains[i].id))
+    cid = str(fold_input.chains[i].id)
+    grp = asym_of.get(cid)
     if grp is None:
       continue                  # the cleaning dropped this chain
-    sel = np.flatnonzero(real & (asym == grp) & ~atomised)
+    own = real & (asym == grp) & ~atomised & ~lig
+    if tok_chain is not None:
+      own &= tok_chain == cid
+    sel = np.flatnonzero(own)
     if not sel.size:
       continue                  # every residue atomised: a ligand to atomworks, no MSA columns (msa.py:671-674)
     col = _chain_sequence_indices(fold_input, fold_input.chains[i], resi[sel])
@@ -3296,16 +3315,29 @@ def _of3_paired_query_row(batch, fold_input):
   paired = [grp for c in fold_input.chains if _has_alignment(getattr(c, 'paired_msa', None))
             and (grp := asym_of.get(str(c.id))) is not None]
   unpaired_tok = ~np.isin(asym, paired)
+  # Preserve the final row when the MSA table is completely full instead of
+  # silently dropping a live alignment row.
+  full = ('msa_mask' in batch
+          and np.asarray(batch['msa_mask']).shape[0] > 0
+          and bool(np.asarray(batch['msa_mask'])[-1].any()))
   for k in ('msa', 'msa_mask', 'deletion_matrix'):
     if k not in batch:
       continue
     v = np.asarray(batch[k])
+    if v.shape[0] == 0:
+      continue
     row = v[:1].copy()
     if k == 'msa':
       row[0, unpaired_tok] = gap
     elif k == 'deletion_matrix':
       row[0, unpaired_tok] = 0
-    batch[k] = np.concatenate([v[:1], row, v[1:-1]], 0)
+    tail = v[1:] if full else v[1:-1]
+    batch[k] = np.concatenate([v[:1], row, tail], 0)
+  if 'num_alignments' in batch and 'msa_mask' in batch:
+    batch['num_alignments'] = np.asarray(
+        int(np.asarray(batch['msa_mask']).any(-1).sum()),
+        dtype=np.asarray(batch['num_alignments']).dtype,
+    )
 
 
 def _modified_restype_protein_letter(batch, fold_input, rebuild_profile=True):
@@ -4342,6 +4374,10 @@ def _chai1_constraints(batch, fold_input):
     chain, res = spec
     if chain not in seq:
       raise ValueError(f'{where} {list(spec)}: chai1 restrains protein residues only (a ligand only as a binder)')
+    if isinstance(res, bool) or not isinstance(res, (int, np.integer)) or res < 1 or res > len(seq[chain]):
+      raise ValueError(
+          f'{where} {list(spec)}: residue {res} out of range 1..{len(seq[chain])} for chain {chain!r}'
+      )
     if seq[chain][res - 1] not in residue_names.PROTEIN_TYPES_ONE_LETTER + ('X',):
       raise ValueError(f'{where} {list(spec)}: chai1 restrains standard residues only')
     hit = [t for t, (c, r, _) in enumerate(tokens) if c == chain and r == res]
