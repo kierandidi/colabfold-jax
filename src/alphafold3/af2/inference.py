@@ -52,8 +52,8 @@ class AF2ModelRunner:
     # drives AF2Runner directly) leaves it off.
     self._use_mlm = use_mlm
     self._use_dropout = use_dropout
-    self._return_embeddings = return_embeddings
-    self._return_distogram = return_distogram
+    self.return_embeddings = bool(return_embeddings)
+    self.return_distogram = bool(return_distogram)
     # TEMPLATES ARE NOT JUST A FEATURE HERE. `use_templates` picks a
     # template-enabled config (model_1_ptm rather than model_3_ptm), KEEPS the
     # template weights (they are dropped by `rm_templates` otherwise), and
@@ -326,8 +326,6 @@ class AF2ModelRunner:
       )
 
   def extract_embeddings(self, result, num_tokens):
-    if self is not None and not self._return_embeddings:
-      return None
     reps = result.get('representations') or {}
     out = {}
     if 'single' in reps:
@@ -339,8 +337,6 @@ class AF2ModelRunner:
     return out or None
 
   def extract_distogram(self, result, num_tokens):
-    if self is not None and not self._return_distogram:
-      return None
     dgram = result.get('distogram')
     if not dgram or 'logits' not in dgram:
       return None

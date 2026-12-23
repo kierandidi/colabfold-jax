@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -52,7 +53,7 @@ def _decode_tensor(raw: memoryview, dtype: str, shape: list[int], path: str, key
   itemsize = _SAFETENSORS_ITEMSIZE.get(dtype)
   if itemsize is None:
     raise ValueError(f"{path}: {key} has unsupported dtype {dtype!r} (expected F32, F16, or BF16)")
-  expected_bytes = int(np.prod(shape, dtype=np.int64)) * itemsize
+  expected_bytes = math.prod(shape) * itemsize
   if len(raw) != expected_bytes:
     raise ValueError(f"{path}: {key} byte length {len(raw)} != expected {expected_bytes} for {dtype} {shape}")
   if dtype == "F32":
@@ -62,6 +63,17 @@ def _decode_tensor(raw: memoryview, dtype: str, shape: list[int], path: str, key
   # BF16: shift 16-bit IEEE 754 upper half into float32 bits without extra deps.
   u16 = np.frombuffer(raw, dtype="<u2")
   return (u16.astype(np.uint32) << 16).view("<f4").reshape(shape)
+
+
+def _no_duplicate_json_keys(path: str):
+  def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+      if k in out:
+        raise ValueError(f"{path}: duplicate JSON key {k!r} in safetensors header")
+      out[k] = v
+    return out
+  return hook
 
 
 def params_tree(safetensors_path: str | os.PathLike[str]) -> dict[str, dict[str, np.ndarray]]:
@@ -76,16 +88,21 @@ def params_tree(safetensors_path: str | os.PathLike[str]) -> dict[str, dict[str,
     if len(header_bytes) < header_len:
       raise ValueError(f"{path}: truncated safetensors header")
     try:
-      header = json.loads(header_bytes.decode("utf-8"))
+      header = json.loads(
+          header_bytes.decode("utf-8"),
+          object_pairs_hook=_no_duplicate_json_keys(path),
+      )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
       raise ValueError(f"{path}: invalid safetensors JSON header") from exc
     if not isinstance(header, dict):
       raise ValueError(f"{path}: safetensors header must be a JSON object")
     data = memoryview(f.read())
 
-  tree: dict[str, dict[str, np.ndarray]] = {}
+  entries: list[tuple[int, int, str, str, str, str, list[int]]] = []
   for key, meta in header.items():
     if key == "__metadata__":
+      if meta is not None and not isinstance(meta, dict):
+        raise ValueError(f"{path}: malformed __metadata__ entry")
       continue
     if not key:
       raise ValueError(f"{path}: empty tensor key")
@@ -97,10 +114,43 @@ def params_tree(safetensors_path: str | os.PathLike[str]) -> dict[str, dict[str,
       scope, name = "", key
     if not isinstance(meta, dict) or "dtype" not in meta or "shape" not in meta or "data_offsets" not in meta:
       raise ValueError(f"{path}: malformed metadata for {key!r}")
-    start, end = meta["data_offsets"]
+    dtype = meta["dtype"]
+    if not isinstance(dtype, str) or dtype not in _SAFETENSORS_ITEMSIZE:
+      raise ValueError(f"{path}: {key} has unsupported dtype {dtype!r} (expected F32, F16, or BF16)")
+    raw_shape = meta["shape"]
+    if not isinstance(raw_shape, list) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in raw_shape):
+      raise ValueError(f"{path}: malformed shape {raw_shape!r} for {key!r}")
+    offsets = meta["data_offsets"]
+    if (
+        not isinstance(offsets, list)
+        or len(offsets) != 2
+        or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+    ):
+      raise ValueError(f"{path}: malformed data_offsets {offsets!r} for {key!r}")
+    start, end = offsets
     if not (0 <= start <= end <= len(data)):
       raise ValueError(f"{path}: out-of-bounds data_offsets {[start, end]} for {key!r}")
-    arr = _decode_tensor(data[start:end], str(meta["dtype"]), [int(d) for d in meta["shape"]], path, key)
+    expected_bytes = math.prod(raw_shape) * _SAFETENSORS_ITEMSIZE[dtype]
+    if end - start != expected_bytes:
+      raise ValueError(
+          f"{path}: {key} byte length {end - start} != expected {expected_bytes} for {dtype} {raw_shape}"
+      )
+    entries.append((start, end, key, scope, name, dtype, raw_shape))
+
+  entries.sort(key=lambda item: (item[0], item[1]))
+  cursor = 0
+  for start, end, key, *_ in entries:
+    if start < cursor:
+      raise ValueError(f"{path}: overlapping data_offsets for {key!r} ({start} < {cursor})")
+    if start > cursor:
+      raise ValueError(f"{path}: non-contiguous data_offsets before {key!r} (expected {cursor}, got {start})")
+    cursor = end
+  if cursor != len(data):
+    raise ValueError(f"{path}: payload size {len(data)} != covered tensor bytes {cursor}")
+
+  tree: dict[str, dict[str, np.ndarray]] = {}
+  for start, end, key, scope, name, dtype, shape in entries:
+    arr = _decode_tensor(data[start:end], dtype, shape, path, key)
     if name in tree.setdefault(scope, {}):
       raise ValueError(f"{path}: duplicate key {key!r}")
     tree[scope][name] = arr
@@ -172,6 +222,7 @@ def _validate_transformer_block(
   _check_shape(flat, f"{prefix}.init_repr_factory.linear_out.weight", (d, None))
   _check_shape(flat, f"{prefix}.cond_factory.linear_out.weight", (c, None))
   if p > 0:
+    _check_shape(flat, f"{prefix}.pair_repr_builder.init_repr_factory.linear_out.weight", (p, None))
     _check_shape(flat, f"{prefix}.pair_repr_builder.linear_out.weight", (p, None))
 
   for key in flat:
@@ -185,21 +236,46 @@ def _validate_transformer_block(
   t_dim = int(cfg.get("tri_mult_c", 0))
   for i in range(nlayers):
     lp = f"{prefix}.transformer_layers.{i}"
-    for proj in ("to_q", "to_k", "to_v", "to_g", "to_out"):
+    # Native RFD4-Proteina fused QKV / output / gate / norms.
+    _check_shape(flat, f"{lp}.mhba.mha.to_qkv.weight", (3 * d, d))
+    _check_shape(flat, f"{lp}.mhba.mha.to_qkv.bias", (3 * d,))
+    _check_shape(flat, f"{lp}.mhba.mha.to_out_node.weight", (d, d))
+    _check_shape(flat, f"{lp}.mhba.mha.to_out_node.bias", (d,))
+    _check_shape(flat, f"{lp}.mhba.mha.to_g.weight", (d, d))
+    _check_shape(flat, f"{lp}.mhba.mha.to_g.bias", (d,))
+    for norm_name in ("node_norm", "q_layer_norm", "k_layer_norm"):
+      _check_shape(flat, f"{lp}.mhba.mha.{norm_name}.weight", (d,))
+    # Legacy unfused aliases if present in synthetic checkpoints.
+    for proj in ("to_q", "to_k", "to_v", "to_out"):
       _check_shape(flat, f"{lp}.mhba.mha.{proj}.weight", (d, d))
     if p > 0:
+      _check_shape(flat, f"{lp}.mhba.mha.pair_norm.weight", (p,))
       _check_shape(flat, f"{lp}.mhba.mha.to_bias.weight", (h, p))
     for sub in ("mhba", "transition"):
+      _check_shape(flat, f"{lp}.{sub}.adaln.norm_cond.weight", (c,))
       _check_shape(flat, f"{lp}.{sub}.adaln.to_gamma.0.weight", (d, c))
       _check_shape(flat, f"{lp}.{sub}.adaln.to_beta.weight", (d, c))
       _check_shape(flat, f"{lp}.{sub}.scale_output.to_adaln_zero_gamma.0.weight", (d, c))
+    _check_shape(flat, f"{lp}.transition.swish_linear.0.weight", (None, d))
+    _check_shape(flat, f"{lp}.transition.linear_out.weight", (d, None))
     up = f"{prefix}.pair_update_layers.{i}"
     if p > 0:
+      _check_shape(flat, f"{up}.layer_norm_in.weight", (d,))
+      _check_shape(flat, f"{up}.linear_x.weight", (2 * p, d))
+      _check_shape(flat, f"{up}.transition_out.layer_norm.weight", (p,))
+      _check_shape(flat, f"{up}.transition_out.linear_1.weight", (None, p))
+      _check_shape(flat, f"{up}.transition_out.linear_2.weight", (p, None))
       for tri in ("tri_mult_out", "tri_mult_in"):
+        _check_shape(flat, f"{up}.{tri}.layer_norm_in.weight", (p,))
         _check_shape(flat, f"{up}.{tri}.norm_in.weight", (p,))
         if t_dim > 0:
           _check_shape(flat, f"{up}.{tri}.linear_a_p.weight", (t_dim, p))
+          _check_shape(flat, f"{up}.{tri}.linear_a_g.weight", (t_dim, p))
           _check_shape(flat, f"{up}.{tri}.linear_b_p.weight", (t_dim, p))
+          _check_shape(flat, f"{up}.{tri}.linear_b_g.weight", (t_dim, p))
+          _check_shape(flat, f"{up}.{tri}.layer_norm_out.weight", (t_dim,))
+          _check_shape(flat, f"{up}.{tri}.linear_z.weight", (p, t_dim))
+          _check_shape(flat, f"{up}.{tri}.linear_g.weight", (p, p))
 
 
 def validate_shapes(tree: dict[str, dict[str, np.ndarray]], config: dict[str, Any]) -> None:
@@ -255,6 +331,14 @@ def _block_manifest(
       any(k.startswith(f"{prefix}.transformer_layers.") and k.endswith(".mhba.mha.to_g.weight") for k in flat)
       if flat is not None else True
   )
+  use_tri_mult = bool(block_cfg.get("use_tri_mult", False))
+  raw_tri_gate = block_cfg.get("tri_mult_gate")
+  if raw_tri_gate is not None:
+    tri_mult_gate = str(raw_tri_gate)
+  elif use_tri_mult:
+    tri_mult_gate = "sigmoid"
+  else:
+    tri_mult_gate = "none"
   return {
       "dims": {
           "token": d,
@@ -269,11 +353,12 @@ def _block_manifest(
       "modes": {
           "norm": _normalise_norm_mode(block_cfg.get("norm_type"), default=default_norm),
           "gate": "sigmoid" if has_gate else "none",
+          "tri_mult_gate": tri_mult_gate,
           "pair_write": str(block_cfg.get("pair_write", "none")),
           "qk_norm": bool(block_cfg.get("use_qkln", False)),
           "attn_pair_bias": bool(block_cfg.get("use_attn_pair_bias", prefix == "nn")),
           "parallel_mha_transition": bool(block_cfg.get("parallel_mha_transition", False)),
-          "use_tri_mult": bool(block_cfg.get("use_tri_mult", False)),
+          "use_tri_mult": use_tri_mult,
           "tri_mult_bias": bool(block_cfg.get("tri_mult_bias", False)),
           "recycle": bool((block_cfg.get("recycle") or {}).get("enabled", False)),
       },
@@ -324,6 +409,7 @@ def build_manifest(
         "tri_mult_c": trunk["dims"]["tri_mult"],
         "norm_mode": trunk["modes"]["norm"],
         "gate_mode": trunk["modes"]["gate"],
+        "tri_mult_gate": trunk["modes"]["tri_mult_gate"],
         "pair_write": trunk["modes"]["pair_write"],
     })
 
@@ -361,6 +447,7 @@ def build_manifest(
         "dec_n_residue_types": dec["dims"]["n_residue_types"],
         "dec_norm_mode": dec["modes"]["norm"],
         "dec_gate_mode": dec["modes"]["gate"],
+        "dec_tri_mult_gate": dec["modes"]["tri_mult_gate"],
         "dec_pair_write": dec["modes"]["pair_write"],
     })
   if ae_manifest:

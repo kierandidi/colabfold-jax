@@ -381,10 +381,19 @@ class AF2Runner:
     aatype / deletion_matrix / msa_mask, and model.py then calls make_msa_feats
     to turn them into msa_feat and extra_msa_feat.
     '''
+    is_unk = ~jnp.any(seq['pseudo'] != 0, axis=-1)
     one_hot = jnp.pad(seq['pseudo'], [[0, 0], [0, 0],
                                       [0, 22 - seq['pseudo'].shape[-1]]])
-    prf = one_hot if pssm is None else jnp.pad(
-        pssm, [[0, 0], [0, 0], [0, 22 - pssm.shape[-1]]])
+    unk = jnp.zeros(one_hot.shape[-1], one_hot.dtype).at[ALPHABET_SIZE].set(1.0)
+    # Populate unknown residue channel 20 ('X') wherever all 20 AA channels are
+    # zero so make_msa_feats / st_one_hot never argmax an all-zero vector to
+    # Alanine (0); target_feat stays [:20] (all zeros for 'X').
+    one_hot = jnp.where(is_unk[..., None], unk, one_hot)
+    if pssm is None:
+      prf = one_hot
+    else:
+      prf = jnp.pad(pssm, [[0, 0], [0, 0], [0, 22 - pssm.shape[-1]]])
+      prf = jnp.where(is_unk[..., None], unk.astype(prf.dtype), prf)
 
     # opt['profile_gap'] blends the profile channels toward the GAP token -- the
     # profile is meant to carry real MSA statistics, and during single-sequence
@@ -450,9 +459,13 @@ class AF2Runner:
     '''
     one_hot = seq['pseudo']
     pssm = seq['pseudo'] if pssm is None else pssm
+    is_unk = ~jnp.any(one_hot != 0, axis=-1)
     target_feat = one_hot[0, :, :20]
     pad = lambda x: jnp.pad(x, [[0, 0], [0, 0], [0, 22 - x.shape[-1]]])
     one_hot, pssm = pad(one_hot), pad(pssm)
+    unk = jnp.zeros(one_hot.shape[-1], one_hot.dtype).at[ALPHABET_SIZE].set(1.0)
+    one_hot = jnp.where(is_unk[..., None], unk, one_hot)
+    pssm = jnp.where(is_unk[..., None], unk.astype(pssm.dtype), pssm)
     msa_feat = (jnp.zeros_like(inputs['msa_feat'])
                 .at[..., 0:22].set(one_hot)
                 .at[..., 25:47].set(pssm))

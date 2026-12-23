@@ -803,12 +803,15 @@ def apply_query_letter_on_atomized(batch, fold_input):
     kind, letter = entry
     if kind == 'protein':
       three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
+      fallback = residue_names.UNK
     elif kind == 'rna':
-      three = letter if letter in residue_names.RNA_TYPES else residue_names.UNK_RNA
+      three = letter if letter in residue_names.RNA_TYPES else residue_names.UNK_NUCLEIC_ONE_LETTER
+      fallback = residue_names.UNK_NUCLEIC_ONE_LETTER
     else:
       dna_code = 'D' + letter
-      three = dna_code if dna_code in residue_names.DNA_TYPES else residue_names.UNK_DNA
-    cls = vocab.index(three) if three in vocab else vocab.index(residue_names.UNK)
+      three = dna_code if dna_code in residue_names.DNA_TYPES else residue_names.UNK_NUCLEIC_ONE_LETTER
+      fallback = residue_names.UNK_NUCLEIC_ONE_LETTER
+    cls = vocab.index(three) if three in vocab else vocab.index(fallback)
     old = int(msa[0, t])
     if old == cls:
       continue
@@ -821,8 +824,9 @@ def apply_query_letter_on_atomized(batch, fold_input):
       chain_live_cache[cid] = chain_live
     hit = chain_live & rows[:, t] & (msa[:, t] == old)
     n = max(int(chain_live.sum()), 1)
-    profile[t, old] -= hit.sum() / n
-    profile[t, cls] += hit.sum() / n
+    delta = min(hit.sum() / n, max(float(profile[t, old]), 0.0), max(1.0 - float(profile[t, cls]), 0.0))
+    profile[t, old] -= delta
+    profile[t, cls] += delta
     msa[hit, t] = cls
   batch['msa'], batch['profile'] = msa, np.clip(profile, 0.0, 1.0)
   return batch

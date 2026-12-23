@@ -1498,6 +1498,7 @@ class Model(hk.Module):
               seq_mask=diff_batch.token_features.mask,
               token_atoms_to_pseudo_beta=diff_batch.pseudo_beta_info.token_atoms_to_pseudo_beta,
               asym_id=diff_batch.token_features.asym_id,
+              output_asym_id=diff_batch.token_features.output_asym_id,
               # boltz-2 rebuilds z inside the confidence head from relative position,
               # bonds and restraints, so it needs the token features and the bond
               # matrix -- unused by every other model's head.
@@ -1567,7 +1568,6 @@ class Model(hk.Module):
       # (helixfold/common/confidence.py predicted_tm_score: w_i * w_j)
       fm = np.asarray(batch.frames.mask).astype(bool)  # pyrefly: ignore[missing-attribute]
       pae_single_mask = fm[:, None] & fm[None, :]
-    asym_ids = batch.token_features.asym_id[:num_tokens]  # pyrefly: ignore[missing-attribute]
     # Every per-chain output is the JOB's chains in job order. The model's
     # asym_id is not always that: a family may renumber it (RoseTTAFold3 ranks
     # atomworks' pn_unit ids as text and joins bonded ligand chains into one
@@ -1575,7 +1575,8 @@ class Model(hk.Module):
     # numbered by its position among the structure's chains -- for AF3, whose
     # asym IDs are 1 + that position, this is the asym_id itself.
     chain_asym_ids = _output_chain_asym_ids(batch, pred_structure)
-    chain_ids = [pred_structure.chains[a - 1] for a in chain_asym_ids[:num_tokens]]
+    output_asym_ids = chain_asym_ids[:num_tokens]
+    chain_ids = [pred_structure.chains[a - 1] for a in output_asym_ids]
     res_ids = batch.token_features.residue_index[:num_tokens]  # pyrefly: ignore[missing-attribute]
 
     # A model with no confidence head predicts a structure and nothing about
@@ -1597,14 +1598,14 @@ class Model(hk.Module):
     ptm = _compute_ptm(
         result=result,
         num_tokens=num_tokens,
-        asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
+        asym_id=output_asym_ids,
         pae_single_mask=pae_single_mask,
         interface=False,
     )
     iptm = _compute_ptm(
         result=result,
         num_tokens=num_tokens,
-        asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
+        asym_id=output_asym_ids,
         pae_single_mask=pae_single_mask,
         interface=True,
     )
@@ -1621,17 +1622,17 @@ class Model(hk.Module):
       ptm, iptm = confidences.protenix_ptm_iptm(
           np.asarray(result['tmscore_adjusted_pae_global'])[:, :num_tokens, :num_tokens],
           np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
-          np.asarray(asym_ids))
-    if model_name == 'chai1' and 'tmscore_adjusted_pae_others' in result and len(np.unique(asym_ids)) > 1:
+          np.asarray(output_asym_ids))
+    if model_name == 'chai1' and 'tmscore_adjusted_pae_others' in result and len(np.unique(output_asym_ids)) > 1:
       # chai-lab's ipTM (ranking/ptm.py interface_ptm): d0 from the tokens outside the anchor's chain; the chain-level
       # scores below keep AF3's definition
       iptm = confidences.chai_iptm(
           np.asarray(result['tmscore_adjusted_pae_others'])[:, :num_tokens, :num_tokens],
           np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
-          np.asarray(asym_ids))
+          np.asarray(output_asym_ids))
     ptm_iptm_average = 0.8 * iptm + 0.2 * ptm
 
-    if len(np.unique(asym_ids[:num_tokens])) > 1:
+    if len(np.unique(output_asym_ids)) > 1:
       # There is more than one chain, hence interface pTM (i.e. ipTM) defined,
       # so use it.
       ranking_confidence = ptm_iptm_average
@@ -1741,7 +1742,7 @@ class Model(hk.Module):
         pred_structure = confidences.mol1_rebuild_cterminal_oxygens(pred_structure)
       if model_name in ('opendde', 'opendde_v2'):
         pred_structure = confidences.opendde_repair_terminal_oxt(
-            pred_structure, *opendde_reference, asym_ids, res_ids)
+            pred_structure, *opendde_reference, output_asym_ids, res_ids)
       yield InferenceResult(
           predicted_structure=pred_structure,
           numerical_data={
