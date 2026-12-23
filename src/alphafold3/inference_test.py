@@ -275,3 +275,19 @@ def test_prepare_structure_examples_defers_esmfold2_and_refreshes_crosslink_ccd(
   assert deferred is not None and 'globals' in deferred
   assert any(getattr(c, 'ccd_ids', None) for c in prepared_input.chains)
   assert len(examples) == 1
+
+
+@pytest.mark.parametrize('cap', ['8.6', '8.9'])
+@pytest.mark.parametrize('requested,expected', [('auto', 'xla'), ('tokamax', 'tokamax')])
+def test_consumer_gpu_auto_glu_with_cudnn(monkeypatch, tmp_path, cap, requested, expected):
+  """The unfused GLU fits the per-block shared memory budget on these cards."""
+  from alphafold3.model.components import pallas_attn
+  monkeypatch.setattr(pallas_attn, 'installed', lambda: False)
+  monkeypatch.setattr(inference.weights, 'ensure_weights', lambda *a, **kw: tmp_path)
+  device = SimpleNamespace(platform='gpu', compute_capability=cap)
+  runner = inference.make_model_runner(
+      'boltz2', device=device, model_dir=tmp_path,
+      download_weights=False, glu_kernel=requested)
+  config = runner._model_config.global_config
+  assert config.flash_attention_implementation == 'cudnn'
+  assert config.glu_kernel == expected

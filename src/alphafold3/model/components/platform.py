@@ -281,7 +281,11 @@ def attention_config(device: str = None, cap: float | None = None,
                       'for any shape here, and cuDNN\'s backward OOMs at 384 '
                       'residues where Triton runs in 4.2 s.'}
 
-  return {'attention': CUDNN, 'xla_flags': [NO_TRITON_GEMM], 'nojit': False,
+  # With cuDNN attention, an automatic GLU still dispatches to tokamax.
+  # Boltz2 on an RTX A6000 requests 110592 bytes per block (limit 101376).
+  # This fails at launch, too late for tokamax's trace-time fallback.
+  glu = XLA if cap is not None and needs_tokamax_patch(cap) else 'auto'
+  return {'attention': CUDNN, 'glu': glu, 'xla_flags': [NO_TRITON_GEMM], 'nojit': False,
           'reason': f'Ada/consumer GPU (cc {cap}): Triton kernels cannot launch '
                     '(shared memory too small), but cuDNN fused attention can and '
                     'is faster than XLA -- measured 1.48x on the A10 i_con scorer '
