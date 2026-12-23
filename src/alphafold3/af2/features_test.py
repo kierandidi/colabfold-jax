@@ -115,6 +115,22 @@ class FromAf3BatchScopeTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'modified residue'):
       af2_features.from_af3_batch(batch)
 
+  def test_featurise_input_uses_model_residue_index_and_keeps_author_numbering(self):
+    inp = folding_input.Input(
+        name='crop',
+        rng_seeds=[1],
+        chains=[folding_input.ProteinChain(
+            id='A', sequence=_SEQ[:6], ptms=(),
+            unpaired_msa='', paired_msa='', templates=())],
+        residue_numbering={'A': (102, 103, 104, 108, 109, 110)},
+        model_residue_numbering={'A': (1, 2, 3, 7, 8, 9)},
+    )
+    inputs, seq, output = af2_features.featurise_input(inp, num_templates=1)
+    self.assertEqual(seq, _SEQ[:6])
+    np.testing.assert_array_equal(inputs['residue_index'], [1, 2, 3, 7, 8, 9])
+    np.testing.assert_array_equal(
+        output.token_features.residue_index[:6], [102, 103, 104, 108, 109, 110])
+
 
 if __name__ == '__main__':
   absltest.main()
