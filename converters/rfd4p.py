@@ -276,7 +276,7 @@ def _resolve_attn_pair_bias(
       raise ValueError(
           f"rfd4p {prefix} has use_attn_pair_bias=False but found to_bias.weight on layers {with_bias}"
       )
-    if enabled and present_layers and with_bias != all_layers:
+    if enabled and with_bias != all_layers:
       missing = sorted(set(all_layers) - set(with_bias))
       raise ValueError(
           f"rfd4p {prefix} has use_attn_pair_bias=True but missing to_bias.weight on layers {missing}"
@@ -508,16 +508,21 @@ def _recycle_conditioning_dim(nn_cfg: dict[str, Any]) -> int:
   recycle_cfg = nn_cfg.get("recycle")
   if not isinstance(recycle_cfg, dict) or not recycle_cfg.get("enabled", False):
     return 0
+  max_rec = recycle_cfg.get("training_max_recycles")
+  if max_rec is not None:
+    if isinstance(max_rec, bool) or not isinstance(max_rec, int) or max_rec <= 0:
+      raise ValueError(
+          f"rfd4p invalid recycle.training_max_recycles: {max_rec!r} (must be a positive integer)"
+      )
   grad = recycle_cfg.get("grad", "last")
   if grad == "last":
     grad_depth = 1
   elif grad == "last2":
     grad_depth = 2
   elif grad == "all":
-    max_rec = recycle_cfg.get("training_max_recycles")
-    if isinstance(max_rec, bool) or not isinstance(max_rec, int) or max_rec <= 0:
+    if max_rec is None:
       raise ValueError(
-          f"rfd4p invalid recycle.training_max_recycles: {max_rec!r} (must be a positive integer when grad='all')"
+          "rfd4p invalid recycle.training_max_recycles: None (must be a positive integer when grad='all')"
       )
     grad_depth = max_rec
   else:

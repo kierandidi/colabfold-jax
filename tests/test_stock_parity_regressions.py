@@ -205,6 +205,8 @@ def test_rfd4p_manifest_modes_and_recycle_dim(recycle_cfg, feats_cond, expected_
         ({'enabled': True, 'conditioning_dim': True}, 'conditioning_dim'),
         ({'enabled': True, 'grad': 'bad', 'conditioning_dim': 3}, 'recycle.grad'),
         ({'enabled': True, 'grad': 'all', 'training_max_recycles': 0, 'conditioning_dim': 3}, 'training_max_recycles'),
+        ({'enabled': True, 'grad': 'last', 'training_max_recycles': 0, 'conditioning_dim': 3}, 'training_max_recycles'),
+        ({'enabled': True, 'grad': 'last2', 'training_max_recycles': 0, 'conditioning_dim': 3}, 'training_max_recycles'),
         ({'enabled': True, 'grad': 'all'}, 'training_max_recycles'),
     ],
 )
@@ -316,6 +318,7 @@ def test_rfd4p_pair_cond_default_t_emb_and_na_ss_pair_width(feats_pair_cond, goo
 @pytest.mark.parametrize(
     'use_attn_pair_bias,tree',
     [
+        (True, {'nn.init_repr_factory.linear_out': {'weight': np.zeros((16, 10), np.float32)}}),
         (True, {'nn.transformer_layers.0.mhba.adaln.to_beta': {'weight': np.zeros((16, 8), np.float32)}}),
         (
             None,
