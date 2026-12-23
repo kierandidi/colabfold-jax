@@ -498,3 +498,94 @@ def test_rf3_infer_link_order_matches_atomworks() -> None:
     got = lc.infer_link_order((lc.residue_from_ccd(a[0], ccd.get(a[0]), finite=True), a[1]),
                               (lc.residue_from_ccd(b[0], ccd.get(b[0]), finite=True), b[1]))
     assert got == want, (a, b, got)
+
+
+_FLAT_WITH_H_LIG_CIF = """data_XF1
+_chem_comp.id XF1
+_chem_comp.name 'Flat 2D custom ligand with explicit hydrogens'
+_chem_comp.type 'NON-POLYMER'
+_chem_comp.mon_nstd_parent_comp_id ?
+_chem_comp.one_letter_code ?
+_chem_comp.formula 'C3 H6 O2'
+_chem_comp.formula_weight 74.08
+_chem_comp.pdbx_synonyms ?
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+_chem_comp_atom.charge
+_chem_comp_atom.pdbx_leaving_atom_flag
+_chem_comp_atom.pdbx_model_Cartn_x_ideal
+_chem_comp_atom.pdbx_model_Cartn_y_ideal
+_chem_comp_atom.pdbx_model_Cartn_z_ideal
+XF1 C1 C 0 N 0.000 0.000 0.000
+XF1 C2 C 0 N 1.500 0.000 0.000
+XF1 C3 C 0 N 2.250 1.300 0.000
+XF1 O2 O 0 N 2.250 -1.300 0.000
+XF1 O3 O 0 N 3.550 1.300 0.000
+XF1 H11 H 0 N -0.500 0.900 0.000
+XF1 H12 H 0 N -0.500 -0.900 0.000
+XF1 H13 H 0 N -0.900 0.000 0.000
+XF1 H2  H 0 N 1.500 0.900 0.000
+XF1 HO2 H 0 N 3.200 -1.300 0.000
+XF1 H3  H 0 N 1.750 2.200 0.000
+loop_
+_chem_comp_bond.comp_id
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+_chem_comp_bond.pdbx_aromatic_flag
+XF1 C1 C2 SING N
+XF1 C2 C3 SING N
+XF1 C2 O2 SING N
+XF1 C3 O3 DOUB N
+XF1 C1 H11 SING N
+XF1 C1 H12 SING N
+XF1 C1 H13 SING N
+XF1 C2 H2  SING N
+XF1 O2 HO2 SING N
+XF1 C3 H3  SING N
+"""
+
+
+def test_rf3_flat_conformer_with_hydrogens_emits_chiral_centres() -> None:
+  # Flat (2D, all z equal) or missing conformer with explicit H and no stereo column: AssignStereochemistryFrom3D gives
+  # zero volumes (or fails to parse coords), while atomworks embeds a 3D conformer and marks every possible tetrahedral
+  # centre (colabfold-cpp #68).
+  from alphafold3.constants import chemical_components
+  from alphafold3.model.pipeline import chiral_features
+
+  ccd = chemical_components.Ccd(user_ccd=_FLAT_WITH_H_LIG_CIF)
+  entry = ccd.get('XF1')
+  assert [c[0] for c in chiral_features._cif_centres(entry)] == ['C2']
+  no_coords = {k: v for k, v in entry.items() if 'Cartn_' not in k}
+  assert [c[0] for c in chiral_features._cif_centres(no_coords)] == ['C2']
+
+
+def test_rf3_ring_cis_trans_and_metal_stereocentres_match_stock() -> None:
+  # Ring cis/trans atoms (myo-inositol INS, cis-1,4-dimethylcyclohexane SMILES) keep their tetrahedral tags without
+  # CIP codes, so atomworks includes them while FindMolChiralCenters alone dropped them. Metals (HEM FE, CLA MG,
+  # B12 CO) are never tetrahedral stereocentres (colabfold-cpp #68 / colabfold-js #15).
+  from alphafold3.model.pipeline import chiral_features
+
+  ins = [c[0] for c in chiral_features._component_centres('INS')]
+  assert ins == ['C1', 'C2', 'C3', 'C4', 'C5', 'C6']
+
+  batch = _featurise_rf3(fi.Input(
+      name='rf3_ring_cis_trans', rng_seeds=(1,),
+      chains=(fi.ProteinChain(id='A', sequence='ACDEF', ptms=(), unpaired_msa='', paired_msa='', templates=()),
+              fi.Ligand(id='B', ccd_ids=('INS',)),
+              fi.Ligand(id='C', smiles='C[C@H]1CC[C@H](C)CC1'),
+              fi.Ligand(id='D', ccd_ids=('HEM',)))))
+  lay = batch['token_atoms_layout'].item()
+  names = lay.atom_name.reshape(-1)
+  res_names = lay.res_name.reshape(-1)
+  ins_rows = [str(names[c[0]]) for c in batch['chiral_centers'] if str(res_names[c[0]]) == 'INS']
+  assert sorted(set(ins_rows)) == ['C1', 'C2', 'C3', 'C4', 'C5', 'C6']
+  assert len(ins_rows) == 18
+  smi_rows = [str(names[c[0]]) for c in batch['chiral_centers'] if str(res_names[c[0]]) == 'LIG_C']
+  assert len(smi_rows) == 6
+  hem_rows = [str(names[c[0]]) for c in batch['chiral_centers'] if str(res_names[c[0]]) == 'HEM']
+  assert hem_rows == []
+  assert 'MG' not in {c[0] for c in chiral_features._component_centres('CLA')}
+  assert 'CO' not in {c[0] for c in chiral_features._component_centres('B12')}

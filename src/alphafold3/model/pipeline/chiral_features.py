@@ -70,6 +70,13 @@ def _component_centres(res_name: str):
   return _cif_centres(get_ccd().get(res_name))
 
 
+# Non-metal atomic numbers matching colabfold-cpp / colabfold-js componentStereoCentres
+# (H, He, B, C, N, O, F, Ne, Si, P, S, Cl, Ar, As, Se, Br, Kr, Te, I, Xe, At, Rn).
+_NON_METAL_ATOMIC_NUMS = frozenset((
+    1, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 33, 34, 35, 36, 52, 53, 54, 85, 86,
+))
+
+
 def _cif_centres(ccd_cif):
   '''_component_centres for one component's CCD cif (a built-in or a userCCD entry).'''
   from alphafold3.data.tools import rdkit_utils
@@ -77,18 +84,25 @@ def _cif_centres(ccd_cif):
   if not ccd_cif:
     return ()
   # A component written without hydrogens (a userCCD entry can be heavy atoms only) would parse as radicals with no
-  # stereocentre at all. atomworks gives it implicit hydrogens and marks its stereocentres off a conformer it embeds
-  # itself (get_stereochemistry: generate_conformers when the mol has none usable), so every potential tetrahedral
-  # centre is one -- the hand comes from the batch's ref_pos either way. Stock RF3 on k56's heavy-only XG1: C2's
-  # three rows.
+  # stereocentre at all. Similarly, a component with explicit hydrogens but flat (2D, all z equal) conformer
+  # coordinates has zero signed volumes under AssignStereochemistryFrom3D. In both cases atomworks embeds its own 3D
+  # conformer (get_stereochemistry: generate_conformers when the mol has none usable), so every potential tetrahedral
+  # centre is one -- the hand comes from the batch's ref_pos either way.
   heavy_only = 'H' not in [str(t).upper() for t in ccd_cif.get('_chem_comp_atom.type_symbol', ())]
   mol = None
-  for cif in (ccd_cif, _model_conformer_cif(ccd_cif)):
+  flat = False
+  for cif in (ccd_cif, _model_conformer_cif(ccd_cif), _zero_conformer_cif(ccd_cif)):
     if cif is None:
       continue
     try:
       mol = rdkit_utils.mol_from_ccd_cif(
-          cif, force_parse=False, use_coordination_flags=False, implicit_hydrogens=heavy_only)
+          cif, force_parse=False, use_coordination_flags=False,
+          remove_hydrogens=False, implicit_hydrogens=heavy_only)
+      if mol.GetNumConformers() == 0:
+        flat = True
+      else:
+        pos = mol.GetConformer().GetPositions()
+        flat = pos.shape[0] == 0 or bool(np.all(pos[:, 2] == pos[0, 2]))
       mol = rdkit_utils.sanitize_mol(mol, sort_alphabetically=False,
                                      remove_hydrogens=True)
       break
@@ -96,7 +110,7 @@ def _cif_centres(ccd_cif):
       mol = None
   if mol is None:
     return ()                              # unparseable component: no chiral term
-  return _mol_centres(mol, include_unassigned=heavy_only)
+  return _mol_centres(mol, include_unassigned=heavy_only or flat)
 
 
 @functools.lru_cache(maxsize=64)
@@ -121,14 +135,31 @@ def _mol_centres(mol, include_unassigned=False):
   # _cif_centres). force=True re-perceives rather than trusting cached properties on the mol.
   centres = rd_chem.FindMolChiralCenters(mol, force=True, includeUnassigned=include_unassigned,
                                          useLegacyImplementation=True)
+  # Keep every atom whose tetrahedral chiral tag legacy perception preserved: CIP-coded centres AND ring cis/trans
+  # atoms (e.g. myo-inositol INS), which keep CHI_TETRAHEDRAL_CW/CCW without receiving a CIP code (atomworks
+  # get_chiral_centers; colabfold-cpp #68 / colabfold-js #15).
+  idxs = {idx for idx, _ in centres}
+  tetrahedral = (
+      rd_chem.ChiralType.CHI_TETRAHEDRAL_CW,
+      rd_chem.ChiralType.CHI_TETRAHEDRAL_CCW,
+  )
+  for atom in mol.GetAtoms():
+    if atom.GetChiralTag() in tetrahedral:
+      idxs.add(atom.GetIdx())
   out = []
-  for idx, _chirality in centres:
+  for idx in sorted(idxs):
     atom = mol.GetAtomWithIdx(idx)
+    if atom.GetAtomicNum() not in _NON_METAL_ATOMIC_NUMS:
+      continue
     nbrs = [n.GetIdx() for n in atom.GetNeighbors() if n.GetAtomicNum() > 1]
     if len(nbrs) not in (3, 4):
       continue
-    # atomworks drops a P or S bonded to two or more oxygens (a phosphate or sulfate, which interconverts), however the
-    # CCD tags it -- ATP's PA and PB are R/S there (atomworks rdkit_utils._is_false_positive_tetrahedral)
+    # atomworks _is_false_positive_tetrahedral: drop aromatic atoms bonded to a metal (e.g. ferrocene ring carbons),
+    # and P or S bonded to two or more oxygens (a phosphate or sulfate, which interconverts, e.g. ATP's PA and PB).
+    if atom.GetIsAromatic() and any(
+        n.GetAtomicNum() not in _NON_METAL_ATOMIC_NUMS for n in atom.GetNeighbors()
+    ):
+      continue
     if atom.GetAtomicNum() in (15, 16) and sum(n.GetAtomicNum() == 8 for n in atom.GetNeighbors()) >= 2:
       continue
     name = lambda i: mol.GetAtomWithIdx(i).GetProp('atom_name')
@@ -168,6 +199,26 @@ def _model_conformer_cif(ccd_cif):
   patched = dict(ccd_cif)
   for want, have in zip(ideal, model):
     patched[want] = ccd_cif[have]
+  return patched
+
+
+def _zero_conformer_cif(ccd_cif):
+  """The same component with flat (all-zero) ideal coordinates when no conformer parsed.
+
+  Preserves strict `force_parse=False` atom/bond/charge/coordination validation while
+  allowing a valid component that omits coordinates (or writes `?` for both ideal and
+  model coordinates) to be perceived as flat (`include_unassigned=True`), matching
+  atomworks' conformer-embedding fallback and `colabfold-cpp #68`.
+  """
+  atom_ids = ccd_cif.get('_chem_comp_atom.atom_id')
+  if not atom_ids:
+    return None
+  zeros = ['0.000'] * len(atom_ids)
+  patched = dict(ccd_cif)
+  for k in ('_chem_comp_atom.pdbx_model_Cartn_x_ideal',
+            '_chem_comp_atom.pdbx_model_Cartn_y_ideal',
+            '_chem_comp_atom.pdbx_model_Cartn_z_ideal'):
+    patched[k] = zeros
   return patched
 
 
