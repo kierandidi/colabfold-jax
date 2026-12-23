@@ -129,6 +129,7 @@ annotated-cif = [
     { name = "filelock" },
     { name = "jax" },
     { name = "jax-mps", marker = "sys_platform != 'linux'" },
+    { name = "kalign-python" },
     { name = "rdkit" },
     { name = "tokamax" },
 ]
@@ -142,6 +143,7 @@ runtime = [
     { name = "filelock" },
     { name = "jax" },
     { name = "jax-mps", marker = "sys_platform != 'linux'" },
+    { name = "kalign-python" },
     { name = "rdkit" },
     { name = "tokamax" },
 ]
@@ -171,6 +173,7 @@ requires-dist = [
     { name = "gcsfs", marker = "extra == 'gcsfs'" },
     { name = "jax", marker = "extra == 'runtime'", specifier = "==0.10.2" },
     { name = "jax-mps", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'runtime'", specifier = "==0.10.11" },
+    { name = "kalign-python", marker = "extra == 'runtime'", specifier = "==4.0.1" },
     { name = "ml-collections" },
     { name = "msgpack" },
     { name = "numpy" },
@@ -958,6 +961,23 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ab/b0/e90fbbffef4b345329c878a69f0336d3edc5a1f9fcba193931aca2132d62/jmp-0.0.4.tar.gz", hash = "sha256:5dfeb0fd7c7a9f72a70fff0aab9d0cbfae32a809c02f4037ff3485ceb33e1730", size = 18582, upload-time = "2023-01-30T12:47:13.634Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/27/e5/cce82de2831e5aff9332d8d624bb57188f1b2af6ccf6979caf898a8a4348/jmp-0.0.4-py3-none-any.whl", hash = "sha256:6aa7adbddf2bd574b28c7faf6e81a735eb11f53386447896909c6968dc36807d", size = 18274, upload-time = "2023-01-30T12:47:11.931Z" },
+]
+
+[[package]]
+name = "kalign-python"
+version = "4.0.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f9/1f/7a0164bf1a7fc0c56484df61fb8e8db73b552603b4830cb3b9154566b311/kalign_python-4.0.1.tar.gz", hash = "sha256:516302b7854a302ce8ead15f04770a08cda983978b27a282bbe2b6200488a702", size = 470264, upload-time = "2026-12-17T06:48:45.223Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/39/5b/cfa391850211567397169fdd6a71237fca99049fe43fd0a953cfc5a0b6e1/kalign_python-4.0.1-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:3efc32ebfa514efa709e3dfc43d90504c3672a2e26e01a30280c42e5e4a89d8c", size = 372486, upload-time = "2026-12-17T06:48:32.841Z" },
+    { url = "https://files.pythonhosted.org/packages/95/99/2183aaad694c39dfe6d375e12189ac3c5796d522221a71c943ee6272c23b/kalign_python-4.0.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c93d768cd77cf1f0c95f0dab0b7a617795ca0a561cce8812e503dc61c0c1c9a2", size = 465122, upload-time = "2026-12-17T06:48:35.628Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/21/76e4bd1e350ca87b5f115663a90a8550bd03906369e593a555c844818f6f/kalign_python-4.0.1-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:dffe8b76a752d87d945237aa5b8c3a52a2b719bf831f9fc0fa1949ca86a5b977", size = 372593, upload-time = "2026-12-17T06:48:37.125Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/f8/71f059d219435e70b39b94980f0c81ceb511d1e260a83269eb1658eae58d/kalign_python-4.0.1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ac7e9b7f6cc4a35ecd815fe7eb3b3613cf5426df6b36d2cc19382b41af8233a7", size = 465088, upload-time = "2026-12-17T06:48:39.924Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/02/9c75f6fc54dbab780dafdc8277b9a1cd2640b44f9fd33c03c127da1c5a7b/kalign_python-4.0.1-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:c7bca3c7c0045c44e34c2c0407d1c0b4e5befd1a53fd353cd9dbe0c46f56d216", size = 372839, upload-time = "2026-12-17T06:48:41.232Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/26/1d685cd5662f5b9f3ecb5b0b3f10c9cd67b8cd787e3d0cda71474e1100d5/kalign_python-4.0.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8e935e7d6656fd6f990c52489ec85a6ee4a73aba4b6834372ecd835a17b033ba", size = 465229, upload-time = "2026-12-17T06:48:44.029Z" },
 ]
 
 [[package]]

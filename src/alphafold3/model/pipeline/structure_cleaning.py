@@ -306,6 +306,7 @@ def create_empty_output_struc_and_layout(
     ligand_ligand_bonds: atom_layout.AtomLayout | None = None,
     drop_ligand_leaving_atoms: bool = False,
     fix_standalone_glycans: bool = False,
+    glycan_parents: tuple[tuple[str, str], ...] = (),
     ccd_leaving: dict[tuple[str, int], set[str]] | None = None,
     output_bond_source: structure.Structure | None = None,
     bond_leaving_atoms: dict[tuple[str, int], set[str]] | None = None,
@@ -325,6 +326,7 @@ def create_empty_output_struc_and_layout(
       drop_ligand_leaving_atoms is True.
     ccd_leaving: see atom_layout.make_flat_atom_layout.
     output_bond_source: Input structure carrying declared polymer and coordination links.
+    glycan_parents: Original CCD identities of annotated aliases for link rules.
     bond_leaving_atoms: Covalent leaving groups, excluding coordination.
 
   Returns:
@@ -368,6 +370,7 @@ def create_empty_output_struc_and_layout(
       drop_ligand_leaving_atoms=drop_ligand_leaving_atoms,
       fix_standalone_glycans=fix_standalone_glycans,
       ccd_leaving=ccd_leaving,
+      glycan_parents=glycan_parents,
       keep_modified_nucleotide_op3=keep_modified_nucleotide_op3,
   )
 

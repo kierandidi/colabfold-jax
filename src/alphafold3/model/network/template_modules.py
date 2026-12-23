@@ -90,6 +90,60 @@ def chai1_template_covered(atom_mask):
   """
   return jnp.any(atom_mask > 0, axis=-1)
 
+
+def chai1_template_bins(beta, valid, covered, same_chain):
+  """Chai-1 template distance classes for one aligned slot."""
+  distance = jnp.sqrt(
+      jnp.sum(jnp.square(beta[:, None] - beta[None, :]), -1) + 1e-10)
+  edges = jnp.linspace(3.25, 50.75, 38)[1:]
+  bins = jnp.sum(distance[..., None] > edges, -1)
+  # chai-lab 0.6.1 TemplateHit.indices_query spans the first to the last
+  # aligned residue of each chain. Inside it, LoadedTemplate gives missing
+  # beta atoms (including internal gaps) distance 100, in the final bin.
+  # align_2d leaves flanks at distance zero. TemplateDistogramGenerator
+  # replaces only cross-chain pairs with the separate mask class.
+  same_chain = same_chain > 0
+  index = jnp.arange(covered.shape[0])
+  matches = same_chain & covered[None, :]
+  left = jnp.any(matches & (index[None, :] <= index[:, None]), axis=-1)
+  right = jnp.any(matches & (index[None, :] >= index[:, None]), axis=-1)
+  aligned = left & right
+  missing = jnp.where(aligned[:, None] & aligned[None, :], 37, 0)
+  bins = jnp.where(valid[:, None] * valid[None, :] > 0, bins, missing)
+  return jnp.where(same_chain, bins, 38)
+
+
+def protenix_template_vectors(atom_positions, atom_mask, grp):
+  """IntelliFold, OpenDDE and Protenix subtract CA positions before projecting.
+
+  All three put epsilon outside each norm. Computing the displacement
+  first also makes the diagonal exactly zero, including for translated hits.
+  """
+  bb = grp[:, 0]                                                    # [C, CA, N]
+  take = jax.vmap(lambda x, i: x[i])
+  c_at = take(atom_positions, bb[:, 0])
+  ca = take(atom_positions, bb[:, 1])
+  n_at = take(atom_positions, bb[:, 2])
+  frame_mask = (take(atom_mask, bb[:, 0]) * take(atom_mask, bb[:, 1])
+                * take(atom_mask, bb[:, 2])).astype(jnp.float32)    # (N,)
+
+  def normalize(v):
+    # Zero vectors occur on the entire diagonal and at padding. Keep the
+    # square root's derivative finite there as well as the forward value.
+    squared = jnp.sum(v * v, axis=-1, keepdims=True)
+    zero = squared == 0
+    norm = jnp.where(zero, 0., jnp.sqrt(jnp.where(zero, 1., squared)))
+    return v / (norm + 1e-6)
+
+  e1 = normalize(c_at - ca)
+  v2 = n_at - ca
+  e2 = normalize(v2 - e1 * jnp.sum(e1 * v2, axis=-1, keepdims=True))
+  rot = jnp.stack([e1, e2, jnp.cross(e1, e2)], axis=-1)
+  diff = ca[None, :, :] - ca[:, None, :]
+  uvec = normalize(jnp.einsum('ilk,ijl->ijk', rot, diff))
+  return uvec, frame_mask
+
+
 def make_backbone_rigid(
     positions: geometry.Vec3Array,
     mask: jnp.ndarray,
@@ -372,27 +426,9 @@ class SingleTemplateEmbedding(hk.Module):
       )
       pseudo_beta_mask_2d *= multichain_mask_2d
       if self.global_config.model == 'chai1':
-        # chai's TemplateDistogramGenerator is NOT AF3's dgram_from_positions.
-        # Two differences, both in chai_lab source
-        # (data/features/generators/templates.py) and both visible in its
-        # captured feature stream:
-        #   * 38 distance classes from searchsorted over
-        #     linspace(3.25, 50.75, 38)[1:] -- 37 thresholds. AF3 uses 39 evenly
-        #     spaced bins over the same range, so the two disagree by about one
-        #     bin through the middle of the range and more at the top.
-        #   * class 38 is a MASK class (can_mask=True -> mask_value=num_classes),
-        #     assigned to pairs the template does not cover and, with
-        #     allow_inter_chain=False, to every cross-chain pair. AF3 instead
-        #     multiplies the distogram by pseudo_beta_mask_2d, i.e. feeds an
-        #     ALL-ZERO row there, so our column 38 was never once activated.
-        # Confirmed in ~/chai_1stp_tmpl: at pairs whose template mask is 0 the
-        # native classes are 38 (3872 of 4369), and the padding region is 0.
-        d = jnp.sqrt(jnp.sum(jnp.square(pseudo_beta_positions[:, None]
-                                        - pseudo_beta_positions[None, :]), -1)
-                     + 1e-10)
-        edges = jnp.linspace(3.25, 50.75, 38)[1:]
-        cls = jnp.sum(d[..., None] > edges, -1)
-        cls = jnp.where(pseudo_beta_mask_2d > 0, cls, 38)
+        cls = chai1_template_bins(
+            pseudo_beta_positions, pseudo_beta_mask,
+            chai1_template_covered(dense_atom_mask), multichain_mask_2d)
         dgram = jax.nn.one_hot(cls, 39, dtype=dtype)
       else:
         dgram = dgram_from_positions(
@@ -430,15 +466,20 @@ class SingleTemplateEmbedding(hk.Module):
           geometry_aatype,
           axis=0,
       )
-      rigid, backbone_mask = make_backbone_rigid(
-          geometry.Vec3Array.from_array(dense_atom_positions),
-          dense_atom_mask,
-          template_group_indices.astype(jnp.int32),
-      )
-      points = rigid.translation
-      rigid_vec = rigid[:, None].inverse().apply_to_point(points)  # pyrefly: ignore[bad-index]
-      unit_vector = rigid_vec.normalized()
-      unit_vector = [unit_vector.x, unit_vector.y, unit_vector.z]
+      if self.global_config.model in ('opendde', 'intellifold2'):
+        vectors, backbone_mask = protenix_template_vectors(
+            dense_atom_positions, dense_atom_mask, template_group_indices.astype(jnp.int32))
+        unit_vector = [vectors[..., i] for i in range(3)]
+      else:
+        rigid, backbone_mask = make_backbone_rigid(
+            geometry.Vec3Array.from_array(dense_atom_positions),
+            dense_atom_mask,
+            template_group_indices.astype(jnp.int32),
+        )
+        points = rigid.translation
+        rigid_vec = rigid[:, None].inverse().apply_to_point(points)  # pyrefly: ignore[bad-index]
+        unit_vector = rigid_vec.normalized()
+        unit_vector = [unit_vector.x, unit_vector.y, unit_vector.z]
 
       unit_vector = [x.astype(dtype) for x in unit_vector]
       backbone_mask = backbone_mask.astype(dtype)
@@ -721,22 +762,7 @@ class Protenix2TemplateEmbedding(Boltz2TemplateEmbedding):
     cb, cb_mask = scoring.pseudo_beta_fn(aatype, atom_positions, atom_mask, use_jax=True)
     grp = jnp.take(protein_data_processing.RESTYPE_RIGIDGROUP_DENSE_ATOM_IDX,
                    aatype, axis=0).astype(jnp.int32)
-    bb = grp[:, 0]                                                    # [C, CA, N]
-    take = jax.vmap(lambda x, i: x[i])
-    c_at = take(atom_positions, bb[:, 0]); ca = take(atom_positions, bb[:, 1])
-    n_at = take(atom_positions, bb[:, 2])
-    frame_mask = (take(atom_mask, bb[:, 0]) * take(atom_mask, bb[:, 1])
-                  * take(atom_mask, bb[:, 2])).astype(jnp.float32)    # (N,)
-    eps = 1e-6
-    v1 = c_at - ca; v2 = n_at - ca
-    e1 = v1 / (jnp.linalg.norm(v1, axis=-1, keepdims=True) + eps)
-    u2 = v2 - e1 * jnp.sum(e1 * v2, axis=-1, keepdims=True)
-    e2 = u2 / (jnp.linalg.norm(u2, axis=-1, keepdims=True) + eps)
-    e3 = jnp.cross(e1, e2)
-    rot = jnp.stack([e1, e2, e3], axis=-1)                           # (N,3,3), cols [e1,e2,e3]
-    diff = ca[None, :, :] - ca[:, None, :]                           # (N,N,3): ca_j - ca_i
-    uvec = jnp.einsum('ilk,ijl->ijk', rot, diff)                     # R_i^T @ (ca_j - ca_i)
-    uvec = uvec / (jnp.linalg.norm(uvec, axis=-1, keepdims=True) + eps)
+    uvec, frame_mask = protenix_template_vectors(atom_positions, atom_mask, grp)
     cb_d2 = jnp.sum((cb[:, None] - cb[None]) ** 2, -1)[..., None]
     lower = jnp.square(jnp.linspace(3.25, 50.75, 39))
     upper = jnp.concatenate([lower[1:], jnp.asarray([1e8], lower.dtype)])

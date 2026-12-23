@@ -81,6 +81,9 @@ def _configs(json_path, dump_dir, dtype):
   if os.environ.get('MOL1_TF32'):
     args += ' --enable_tf32 true'
   c = parse_configs(configs=base, arg_str=args, fill_required_with_null=True)
+  with open(json_path) as f:
+    c.use_rna_msa = any(entry.get('rnaSequence', {}).get('unpairedMsa')
+                        for job in json.load(f) for entry in job['sequences'])
   if os.environ.get('MOL1_COND_ROW_CHUNK') == '0':
     c.infer_setting.diffusion_conditioning_row_chunk_size = None
   if os.environ.get('MOL1_CHUNK'):
@@ -88,12 +91,11 @@ def _configs(json_path, dump_dir, dtype):
     c.infer_setting.chunk_size = int(os.environ['MOL1_CHUNK'])
   tdir = PX._template_dir(dump_dir)
   if os.path.isdir(tdir):
-    import shutil
+    # Mol-1's find_kalign resolves the binary on PATH.
     c.use_template = True
     c.data.template.prot_template_mmcif_dir = os.path.join(tdir, 'mmcif')
     c.data.template.release_dates_path = os.path.join(tdir, 'release_dates.json')
     c.data.template.obsolete_pdbs_path = os.path.join(tdir, 'obsolete.json')
-    c.data.template.kalign_binary_path = shutil.which('kalign') or dev_path('~/.local/bin/kalign')
     c.data.template.fetch_remote = False
   return c
 
@@ -129,7 +131,7 @@ def featurise(model, case_json, out_dir):
            token_pad=np.ones(f['residue_index'].shape[-1], bool),
            **{'feat.ref_pos': f['ref_pos'].numpy(),
               'feat.ref_space_uid': f['ref_space_uid'].numpy(),
-              **{'feat.' + k: f[k].float().numpy() for k in ('msa', 'has_deletion', 'deletion_value', 'profile',
+              **{'feat.' + k: f[k].float().numpy() for k in ('restype', 'msa', 'has_deletion', 'deletion_value', 'profile',
                                                             'deletion_mean') if k in f}},
            **{'feat.' + k: np.asarray(v) for k, v in f.items()
               if k.startswith('template') and hasattr(v, 'shape')})

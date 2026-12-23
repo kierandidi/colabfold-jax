@@ -57,10 +57,7 @@ def _self_template(cif, chain):
 def our_features(model, cfg, single, asym_mask_2d):  # noqa: C901
   """The 108 template channels, from the MODEL'S OWN feature builder.
 
-  Not a re-derivation: this runs `Protenix2TemplateEmbedding._features`, the
-  same code the graph runs, so a difference found downstream cannot be an
-  artefact of the harness rebuilding the features differently. The documented
-  column order is
+  Run the same feature builder as the model graph. Protenix's column order is
   [dgram(39), pb_mask(1), restype_i(32), restype_j(32), uvec(3), bb_mask(1)],
   and it is split back out here into the names native takes.
   """
@@ -74,12 +71,13 @@ def our_features(model, cfg, single, asym_mask_2d):  # noqa: C901
   # -- it builds them inline in SingleTemplateEmbedding.construct_input -- so
   # this branch returns before the shared path below touches that method.
   if model in ('openfold3', 'openbind0', 'intellifold2', 'opendde'):
-    dgram, pb, bb, uv = _af3_template_features(cfg, single, asym_mask_2d)
+    dgram, pb, bb, uv = _af3_template_features(cfg, single, asym_mask_2d, model)
     return dict(aatype=np.asarray(single.aatype), dgram=dgram, pb_mask=pb,
                 bb_mask=bb, uvec=uv)
 
   cls = {'rosettafold3': T.RoseTTAFold3TemplateEmbedding,
          'boltz2': T.Boltz2TemplateEmbedding,
+         'helixfold3': T.HelixFold3TemplateEmbedding,
          'openfold3': T.TemplateEmbedding, 'openbind0': T.TemplateEmbedding,
          'intellifold2': T.TemplateEmbedding,
          'opendde': T.TemplateEmbedding}.get(
@@ -130,10 +128,15 @@ def our_features(model, cfg, single, asym_mask_2d):  # noqa: C901
   assert a.shape[-1] == 108, 'expected 108 or 66 template channels, got %d' % a.shape[-1]
   o = 0
   out = {}
-  for name, w in (('template_distogram', 39), ('template_pseudo_beta_mask', 1),
-                  ('restype_i', 32), ('restype_j', 32),
-                  ('template_unit_vector', 3),
-                  ('template_backbone_frame_mask', 1)):
+  widths = (('template_distogram', 39), ('template_pseudo_beta_mask', 1),
+            ('restype_i', 32), ('restype_j', 32), ('template_unit_vector', 3),
+            ('template_backbone_frame_mask', 1))
+  if model == 'helixfold3':
+    # HelixFold3 places all geometry before the two restype blocks.
+    widths = (('template_distogram', 39), ('template_backbone_frame_mask', 1),
+              ('template_unit_vector', 3), ('template_pseudo_beta_mask', 1),
+              ('restype_i', 32), ('restype_j', 32))
+  for name, w in widths:
     out[name] = a[..., o:o + w] if w > 1 else a[..., o]
     o += w
   assert o == 108
@@ -374,7 +377,7 @@ def native_boltz2(model, feats, z, pair_mask, hidden_scale_up):
   return np.asarray(out).reshape(z.shape[0], z.shape[1], -1)
 
 
-def _af3_template_features(cfg, single, asym_mask_2d):
+def _af3_template_features(cfg, single, asym_mask_2d, model):
   """The per-feature pieces AF3's own SingleTemplateEmbedding builds.
 
   Derived with OUR library functions (`scoring.pseudo_beta_fn`,
@@ -401,10 +404,13 @@ def _af3_template_features(cfg, single, asym_mask_2d):
     pb, pb_mask = scoring.pseudo_beta_fn(aatype, pos, msk)
     dgram = T.dgram_from_positions(pb, cfg.dgram_features)
     grp = jnp.take(pdp.RESTYPE_RIGIDGROUP_DENSE_ATOM_IDX, aatype, axis=0)
-    rigid, bb_mask = T.make_backbone_rigid(
-        geometry.Vec3Array.from_array(pos), msk, grp.astype(jnp.int32))
-    uv = rigid[:, None].inverse().apply_to_point(rigid.translation).normalized()
-    uv = jnp.stack([uv.x, uv.y, uv.z], -1)
+    if model in ('opendde', 'intellifold2'):
+      uv, bb_mask = T.protenix_template_vectors(pos, msk, grp.astype(jnp.int32))
+    else:
+      rigid, bb_mask = T.make_backbone_rigid(
+          geometry.Vec3Array.from_array(pos), msk, grp.astype(jnp.int32))
+      uv = rigid[:, None].inverse().apply_to_point(rigid.translation).normalized()
+      uv = jnp.stack([uv.x, uv.y, uv.z], -1)
     # MASK THEM, as the module does. `SingleTemplateEmbedding.construct_input`
     # multiplies the distogram by `pseudo_beta_mask_2d` and the unit vector by
     # `backbone_mask_2d`, and BOTH have already been multiplied by
@@ -872,6 +878,7 @@ def ours(model, cfg, model_dir, templates, z, pair_mask, multichain):
     # does not have, 50 unmapped). evoformer.py picks a per-family class.
     cls = {'rosettafold3': template_modules.RoseTTAFold3TemplateEmbedding,
            'boltz2': template_modules.Boltz2TemplateEmbedding,
+           'helixfold3': template_modules.HelixFold3TemplateEmbedding,
            'openfold3': template_modules.TemplateEmbedding,
            'openbind0': template_modules.TemplateEmbedding,
            'intellifold2': template_modules.TemplateEmbedding,

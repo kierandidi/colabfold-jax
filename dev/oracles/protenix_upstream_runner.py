@@ -84,12 +84,13 @@ def _template_a3m(e, cid, out_dir):
 
 def _protenix_json(j, msa_root):
   """AF3 fold-input JSON -> protenix's input JSON (a one-element list)."""
-  seqs, entity_of = [], {}
+  seqs, entity_of, copy_of = [], {}, {}
   for entry in j['sequences']:
     (kind, e), = entry.items()
     ids = e['id'] if isinstance(e['id'], list) else [e['id']]
-    for cid in ids:
+    for copy, cid in enumerate(ids, start=1):
       entity_of[cid] = len(seqs) + 1
+      copy_of[cid] = copy
     if kind == 'protein':
       d = {'sequence': e['sequence'], 'count': len(ids)}
       mods = [{'ptmType': 'CCD_' + m['ptmType'], 'ptmPosition': m['ptmPosition']}
@@ -119,6 +120,8 @@ def _protenix_json(j, msa_root):
               for m in e.get('modifications', [])]
       if mods:
         d['modifications'] = mods
+      if kind == 'rna' and e.get('unpairedMsa'):
+        d['unpairedMsa'] = e['unpairedMsa']
       seqs.append({'rnaSequence' if kind == 'rna' else 'dnaSequence': d})
     elif kind == 'ligand':
       # An AF3 input has no `ion` type: Mg is a CCD ligand, which is protenix's
@@ -135,9 +138,11 @@ def _protenix_json(j, msa_root):
       raise NotImplementedError(kind)
   out = {'sequences': seqs, 'name': j['name']}
   if j.get('bondedAtomPairs'):
+    # Every AF3 endpoint identifies one chain. Omitting a copy index tells
+    # the stock loader to apply the bond to every copy of that entity.
     out['covalent_bonds'] = [
-        {'entity1': entity_of[a[0]], 'position1': a[1], 'atom1': a[2],
-         'entity2': entity_of[b[0]], 'position2': b[1], 'atom2': b[2]}
+        {'entity1': entity_of[a[0]], 'copy1': copy_of[a[0]], 'position1': a[1], 'atom1': a[2],
+         'entity2': entity_of[b[0]], 'copy2': copy_of[b[0]], 'position2': b[1], 'atom2': b[2]}
         for a, b in j['bondedAtomPairs']]
   return [out]
 
@@ -182,6 +187,9 @@ def _configs(model, json_path, dump_dir, dtype):
   if os.environ.get('PROTENIX_NO_RNG'):
     args += ' --mc_dropout_apply_rate 0'
   c = parse_configs(configs=base, arg_str=args, fill_required_with_null=True)
+  with open(json_path) as f:
+    c.use_rna_msa = any(entry.get('rnaSequence', {}).get('unpairedMsa')
+                        for job in json.load(f) for entry in job['sequences'])
   tdir = _template_dir(dump_dir)
   if os.path.isdir(tdir):
     # the CLI's `--use_template true` with offline caches (runner/batch_inference.py): kalign from PATH
@@ -226,7 +234,7 @@ def featurise(model, case_json, out_dir):
            **{'feat.ref_pos': f['ref_pos'].numpy(),
               'feat.ref_space_uid': f['ref_space_uid'].numpy(),
               # the MSA as protenix featurised it, for a feature-level diff
-              **{'feat.' + k: f[k].float().numpy() for k in ('msa', 'has_deletion', 'deletion_value', 'profile',
+              **{'feat.' + k: f[k].float().numpy() for k in ('restype', 'msa', 'has_deletion', 'deletion_value', 'profile',
                                                             'deletion_mean') if k in f}},
            # the template features protenix built (for a field-by-field diff against ours)
            **{'feat.' + k: np.asarray(v) for k, v in f.items()

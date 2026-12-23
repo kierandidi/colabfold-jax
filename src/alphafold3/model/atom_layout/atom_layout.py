@@ -658,6 +658,11 @@ _STANDARD_NUCLEOTIDES = frozenset(
     {'A', 'C', 'G', 'U', 'N', 'DA', 'DC', 'DG', 'DT', 'DN'})
 
 
+def is_modified_nucleotide(res_name: str, chain_type: str) -> bool:
+  return (chain_type in mmcif_names.NUCLEIC_ACID_CHAIN_TYPES
+          and res_name not in _STANDARD_NUCLEOTIDES)
+
+
 def get_link_drop_atoms(
     res_name: str,
     chain_type: str,
@@ -704,8 +709,8 @@ def get_link_drop_atoms(
     # keep_modified_nucleotide_op3: IntelliFold's parse_ccd_residue keeps every
     # CCD heavy atom but OXT, so an INTERNAL modified nucleotide (PSU, 5CM)
     # keeps its OP3 there; the standard bases follow its fixed atom tables.
-    standard = res_name in _STANDARD_NUCLEOTIDES
-    if not is_start_terminus and (standard or not keep_modified_nucleotide_op3):
+    preserve = keep_modified_nucleotide_op3 and is_modified_nucleotide(res_name, chain_type)
+    if not is_start_terminus and not preserve:
       drop_atoms.update({'OP3'})
   elif (
       drop_ligand_leaving_atoms and chain_type in mmcif_names.LIGAND_CHAIN_TYPES
@@ -785,6 +790,7 @@ def make_flat_atom_layout(
     skip_unk_residues: bool = True,
     drop_ligand_leaving_atoms: bool = False,
     fix_standalone_glycans: bool = False,
+    glycan_parents: tuple[tuple[str, str], ...] = (),
     ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
     keep_modified_nucleotide_op3: bool = False,
 ) -> AtomLayout:
@@ -811,6 +817,7 @@ def make_flat_atom_layout(
       undesirable behavior, but moves away from the regime where AlphaFold 3 was
       trained and evaluated. This has only an effect if
       drop_ligand_leaving_atoms is True.
+    glycan_parents: Parent CCD names for annotated ligand link rules only.
     ccd_leaving: the leaving atoms as protenix removes them, by the CCD's own
       flags: a linked residue keeps an OXT the CCD does not mark leaving (the
       free alpha-carboxyl of a side-chain-linked IAS or FGA), and drops the atom
@@ -830,6 +837,9 @@ def make_flat_atom_layout(
   target_chain_ids = []
   target_chain_types = []
 
+  glycan_aliases = {alias: parent for alias, parent in glycan_parents
+                    if parent in chemical_component_sets.GLYCAN_OTHER_LIGANDS
+                    or parent in chemical_component_sets.GLYCAN_LINKING_LIGANDS}
   for idx in range(num_res):
     # skip 'UNK' residues if requested
     if (
@@ -883,8 +893,11 @@ def make_flat_atom_layout(
         residues.chain_id[idx],
     )
     # Connect the amino-acids, i.e. remove OXT, HXT and H2.
+    # Keep the alias for the CCD, atom names and output identity. Only the
+    # glycan link rule needs the parent name to recognize the leaving O1.
+    name = residues.res_name[idx]
     drop_atoms = get_link_drop_atoms(
-        res_name=residues.res_name[idx],
+        res_name=glycan_aliases.get(name, name),
         chain_type=residues.chain_type[idx],
         is_start_terminus=residues.is_start_terminus[idx],
         is_end_terminus=residues.is_end_terminus[idx],

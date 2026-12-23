@@ -644,6 +644,17 @@ def _element_symbols(periodic_table):
   return {v: k.upper() for k, v in periodic_table.ATOMIC_NUMBER.items()}
 
 
+# Chai-lab v0.6.1 get_restype uses RX/DX only for codes that Gemmi
+# recognises as nucleic acids. All other modified bases get X (20).
+# Generated with gemmi 0.6.7 find_tabulated_residue(code).is_nucleic_acid()
+# over all one- to three-character alphanumeric CCD codes.
+_CHAI_NUCLEIC = frozenset("""
+1MA 1MG 2MA 2MG 3DR 4OC 4SU 5BU 5CM 5MU 6MZ 7MG 8OG
+A BRU C CBR CCC DA DC DG DI DN DOC DT DU G H2U I
+M2G MA6 MIA N OMC OMG OMU PSU U UR3
+""".split())
+
+
 def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None, channels=('aatype', 'profile', 'msa'),
                                      msa_nucleic_only=False):
   '''an atomised polymer token is UNKNOWN to RF3, not its parent residue type.
@@ -673,8 +684,8 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
   base our methylated DNA folded 18 A from native. RF3 does the same: native atomworks puts restype and profile 20 on
   all 160 atomised 5CM tokens of methylated_dna, and the parent base read pLDDT 84.2 against native's 78.5.
 
-  nucleic_unknown gives a modified nucleotide's atomised tokens that class instead: chai-1's DX/RX, both our N (30), on
-  which the forward tells DNA from RNA.
+  nucleic_unknown gives atomised nucleotides that class. The 'chai' setting
+  uses N (30) only for Gemmi-recognised bases and X (20) otherwise.
 
   channels: of3 sets UNK on restype alone and keeps the sequence letter in its msa and profile.
   msa_nucleic_only: esm reads a protein MSA from the a3m, whose query keeps the parent letter; only a nucleotide's row 0
@@ -703,19 +714,22 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
 
   num_token, num_dense = mask.shape[-2], mask.shape[-1]
   atomized = np.zeros((num_token,), bool)
+  cls = np.full((num_token,), unknown)
+  if nucleic_unknown is not None and nucleic_unknown != 'chai':
+    cls[is_nucleic] = nucleic_unknown
   for t in range(num_token):
     if not polymer[t]:
       continue
     for s in range(num_dense):
       if mask[t, s]:
-        atomized[t] = str(layout.res_name[t, s]) not in standard
+        code = str(layout.res_name[t, s])
+        atomized[t] = code not in standard
+        if nucleic_unknown == 'chai' and is_nucleic[t] and code in _CHAI_NUCLEIC:
+          cls[t] = 30
         break
   if not atomized.any():
     return batch
 
-  cls = np.full((num_token,), unknown)
-  if nucleic_unknown is not None:
-    cls[is_nucleic] = nucleic_unknown
   aatype = np.array(batch['aatype'])
   aatype[atomized] = cls[atomized]
   batch['aatype'] = aatype

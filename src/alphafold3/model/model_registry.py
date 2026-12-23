@@ -460,9 +460,10 @@ TEMPLATE_POLICIES = {
     # boltz: gemmi keeps the first altloc; a modified residue is atomised (its N stands for it); the YAML takes a whole
     # chain and boltz aligns the query to it
     'boltz2': dict(altloc='first', modified='unk_n', realign='boltz_offset'),
-    # protenix's template featuriser (OpenDDE copies it): prefilter, kalign to the whole SEQRES, a modified residue UNK
-    **{m: dict(modified='unk_n', realign='whole_chain', prefilter=True, hit_letter='X')
-       for m in ('protenix1', 'protenix2', 'mol1', 'opendde')},
+    # Protenix, Mol-1 and OpenDDE TemplateHitProcessor align the complete sequences with Kalign
+    # after filtering search hits. Its parser encodes modified residues as X.
+    **{m: dict(modified='unk_n', realign='kalign', prefilter=True, hit_letter='X')
+       for m in (*model_config.PROTENIX_FAMILY, 'opendde')},
     # HelixFold3 runs AlphaFold 2's template pipeline (TemplateHitFeaturizer): the same prefilter
     # (_assess_hit: a near-duplicate of the query is dropped -- 5K9P on itself never reaches it),
     # the hit's own alignment kept (AF2 realigns only on a sequence mismatch), a modified residue read as UNK
@@ -479,7 +480,7 @@ TEMPLATE_POLICIES = {
     # OpenFold3 (0.4.5 and v0.5.0 alike) in CIF-direct mode: kalign of the query to the chain's whole canonical
     # (parent-letter) sequence, templates ranked by seq_id * q_cov, and a modified template residue typed UNK on its
     # own backbone (vendor_native_parity template / multi_template: SEP 20 read UNK; the 11-60 hit realigned to 1-76)
-    **{m: dict(modified='unk_restype', realign='whole_chain', hit_letter='parent', rank=True)
+    **{m: dict(modified='unk_restype', realign='kalign', hit_letter='parent', rank=True)
        for m in ('openfold3', 'openbind0')},
 }
 
@@ -834,8 +835,9 @@ _FEATURISE = {
                     dedupe_self_msa=not os.environ.get('AF3_NO_DDE_DEDUPE_MSA'),
                     # its featuriser fills a ligand's MSA with UNK and a nucleic chain's all-gap rows with its query
                     native_nonprotein_msa=not os.environ.get('AF3_NO_DDE_NONPROTEIN_MSA'),
-                    # and deduplicates a protein chain's unpaired MSA, which AF3 keeps as supplied
+                    # and deduplicates protein and RNA unpaired rows after stripping insertions
                     dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
+                    dedupe_rna_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
                     # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
                     pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa=True,
                     # after the centring its featuriser moves each reference conformer by U(-1, 1) per axis
@@ -863,6 +865,7 @@ _FEATURISE = {
     # (bfc01fa) the same. The depth-1 self MSA this used to remove was an older
     # protenix's (its dump carried (1, 76)). The depth matters: the pair-weighted
     # averaging and the row transition are depth-sensitive (_dedupe_self_msa).
+    # RawMsa also deduplicates the supplied RNA alignment (dedupe_rna_msa).
     # The template gap is env-overridable for A/B on a target, the way the esmfold2 dedupe
     # already is -- a convention that changes a fold by 9 A deserves a switch
     # that can be flipped without an edit.
@@ -870,6 +873,7 @@ _FEATURISE = {
     **{m: dict(padded_keys=True,
                empty_template_gap=not os.environ.get('AF3_NO_PX_TEMPLATE_GAP'),
                templates=TEMPLATE_POLICIES[m],
+               dedupe_rna_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
                native_nonprotein_msa=not os.environ.get('AF3_NO_PX_NONPROTEIN_MSA'),
                dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
                # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
@@ -904,10 +908,10 @@ _FEATURISE = {
                        drop_inner_terminal_atoms='keep_all',
                        keep_ligand_leaving_atoms=True,
                        empty_template_gap='no_msa', empty_template_gap_slots='atoms',
-                       # the query ONCE (a chain with no alignment is one row,
-                       # create_chain_features_without_real_msa; AF3 builds two), and
-                       # duplicate rows dropped ignoring insertions (AF2 make_msa_features)
-                       dedupe_self_msa='query', dedupe_unpaired_msa=True,
+                       # create_chain_features_without_real_msa emits the query once.
+                       # Both msa_pipeline_protein and msa_pipeline_rna deduplicate
+                       # aligned sequences after the Stockholm parser removes inserts.
+                       dedupe_self_msa='query', dedupe_unpaired_msa=True, dedupe_rna_msa=True,
                        # blank atom-token names, a DNA token's gap profile, a ligand's UNK msa row
                        hf3_features=True,
                        # its chain order: protein, RNA (identical chains together), DNA, ligand
@@ -920,7 +924,6 @@ _FEATURISE = {
                        # built from the CCD UNK (N CA C O CB CG)
                        modified_restype='hf3', ccd_unk=True,
                        mask_padded_atoms=True),
-    'intellifold2': dict(qblock_keys=bool(__import__('os').environ.get('IF2_QBLOCK'))),
     # IntelliFold-2's atom key window edge is the atom count ROUNDED UP to a
     # whole query block, because it reshapes the flat atom axis into windows
     # (`b (n w) -> b n w`) and must pad to a multiple of 32 first -- so its last
@@ -1036,7 +1039,7 @@ _FEATURISE = {
     # parent; atomised, a phosphoserine's ten tokens are UNKNOWN to chai
     # (data/parsing/structure/residue.py get_restype), and its ESM2 sequence
     # reads X there too (_resolve_esm).
-    # atomized_unknown_restype='chai': a modified nucleotide's atomised tokens are chai's DX/RX (our N), not the parent
+    # atomized_unknown_restype='chai': Gemmi-recognised modified bases use DX/RX (our N), others use X
     # chai_msa: its uint8 profile and single-sequence context for chains without an alignment (model_features._chai_msa)
     'chai1': dict(circular_keys=True, drop_atoms=('OXT', 'OP3'), constraints='chai1',
                   zero_msa_without_alignment=True, esm=True, full_msa=True,
@@ -1633,6 +1636,7 @@ def featurise_kwargs(spec):
   """
   knobs = getattr(spec, 'featurise', None) or {}
   return dict(
+      annotated_glycan_links=getattr(spec, 'name', None) == 'alphafold3',
       template_padding_restype=knobs.get('template_padding_restype', 0),
       flatten_non_standard_residues=not knobs.get('modified_as_one_token',
                                                   False),

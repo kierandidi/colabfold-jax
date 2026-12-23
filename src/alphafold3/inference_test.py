@@ -277,16 +277,56 @@ def test_prepare_structure_examples_defers_esmfold2_and_refreshes_crosslink_ccd(
   assert len(examples) == 1
 
 
+@pytest.mark.parametrize('model', ['chai1', *model_registry.ESMFOLD2_VARIANTS])
+def test_language_tower_reads_precrop_context_then_gathers(monkeypatch, tmp_path, model):
+  """Embedding rows are indexed by source order, independently of author labels."""
+  from alphafold3.common import input_controls
+
+  inp = folding_input.Input(name='crop', rng_seeds=[1], chains=[
+      folding_input.ProteinChain(id='B', sequence='AG', ptms=[]),
+      folding_input.RnaChain(id='R', sequence='AC', modifications=[]),
+      folding_input.ProteinChain(id='A', sequence='G', ptms=[]),
+      folding_input.ProteinChain(id='C', sequence='SA', ptms=[('SEP', 1)]),
+  ], residue_numbering={'B': (120, 151), 'C': (1, 101)})
+  chains = {
+      'B': {'proteinContext': dict(residues=['LYS', 'ALA', 'SEP', 'GLY'], indices=[1, 3])},
+      'C': {'proteinContext': dict(residues=['SEP', 'GLY', 'ALA', 'GLY'], indices=[0, 2])},
+  }
+  inp = input_controls.apply(inp, {'chains': chains}, path=tmp_path / 'input.cif')
+  calls = []
+  hidden = np.arange(9 * 6).reshape((9, 6) if model == 'chai1' else (9, 2, 3))
+
+  def embed(sequences, path, family, *tower):
+    calls.append((sequences, family, tower))
+    return hidden
+
+  monkeypatch.setattr(esm, 'embed', embed)
+  monkeypatch.setattr(esm, 'load_shim_params', lambda *args: 'shim')
+  runner = SimpleNamespace(model_name=model, model_dir=tmp_path)
+  token, pair = inference._resolve_esm(None, inp, runner)
+  if model == 'chai1':
+    assert calls == [(['KASG', 'G', 'SGAG'], 'esm2', ())]
+    assert pair is None
+    gathered = token
+  else:
+    tower = model_registry.get(model).language_model
+    assert calls == [(['KAXG', 'G', 'XGAG'], 'esmc', (tower,))]
+    assert token is None and pair[1] == 'shim'
+    gathered = pair[0]
+  np.testing.assert_array_equal(gathered, hidden[[1, 3, 4, 5, 7]])
+
+
+@pytest.mark.parametrize('model', ['boltz2', 'intellifold2'])
 @pytest.mark.parametrize('cap', ['8.6', '8.9'])
 @pytest.mark.parametrize('requested,expected', [('auto', 'xla'), ('tokamax', 'tokamax')])
-def test_consumer_gpu_auto_glu_with_cudnn(monkeypatch, tmp_path, cap, requested, expected):
+def test_consumer_gpu_auto_glu_with_cudnn(monkeypatch, tmp_path, model, cap, requested, expected):
   """The unfused GLU fits the per-block shared memory budget on these cards."""
   from alphafold3.model.components import pallas_attn
   monkeypatch.setattr(pallas_attn, 'installed', lambda: False)
   monkeypatch.setattr(inference.weights, 'ensure_weights', lambda *a, **kw: tmp_path)
   device = SimpleNamespace(platform='gpu', compute_capability=cap)
   runner = inference.make_model_runner(
-      'boltz2', device=device, model_dir=tmp_path,
+      model, device=device, model_dir=tmp_path,
       download_weights=False, glu_kernel=requested)
   config = runner._model_config.global_config
   assert config.flash_attention_implementation == 'cudnn'

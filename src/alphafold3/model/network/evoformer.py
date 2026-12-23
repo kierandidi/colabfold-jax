@@ -658,6 +658,8 @@ class Evoformer(hk.Module):
       )
     templates = batch.templates
     asym_id = batch.token_features.asym_id
+    if batch.token_features.template_asym_id is not None:
+      asym_id = batch.token_features.template_asym_id
     # Construct a mask such that only intra-chain template features are
     # computed, since all templates are for each chain individually.
     multichain_mask = (asym_id[:, None] == asym_id[None, :]).astype(dtype)

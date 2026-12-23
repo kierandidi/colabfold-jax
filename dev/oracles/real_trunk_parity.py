@@ -111,14 +111,9 @@ def main(argv=None):
   print('  shapes: single %s pair %s target_feat %s'
         % (got['single'].shape, got['pair'].shape, got['target_feat'].shape))
 
-  # s_inputs: native's is the 449-wide VENDOR layout, ours the 447-wide AF3
-  # one. Gather native down with the vendor's OWN permutation -- rf3's is not
-  # of3's, and using the wrong one is worth ~2% on every token.
-  from converters.openfold3 import _AF3_TO_OF3_AATYPE as _remap
-  idx = np.concatenate([384 + np.asarray(_remap), 416 + np.asarray(_remap),
-                        [448], np.arange(384)])
   if 's_inputs' in nat.files:
-    _cmp('s_inputs', got['target_feat'], nat['s_inputs'][:, idx])
+    from vendor_native_parity import _s_inputs_to_ours
+    _cmp('s_inputs', got['target_feat'], _s_inputs_to_ours(args.model, nat['s_inputs']))
   if 's_trunk' in nat.files:
     _cmp('s_trunk (single)', got['single'], nat['s_trunk'])
   if 'z_trunk' in nat.files:

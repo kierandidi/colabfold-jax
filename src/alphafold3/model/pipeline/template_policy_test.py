@@ -78,7 +78,7 @@ class TemplatePolicyTest(absltest.TestCase):
   def test_of3_policy(self):
     p = template_policy.resolve(model_registry.TEMPLATE_POLICIES['openfold3'])
     self.assertEqual((p['modified'], p['realign'], p['hit_letter'], p['rank']),
-                     ('unk_restype', 'whole_chain', 'parent', True))
+                     ('unk_restype', 'kalign', 'parent', True))
     self.assertEqual(model_registry.TEMPLATE_POLICIES['openbind0'], model_registry.TEMPLATE_POLICIES['openfold3'])
     # no other model reads templates OpenFold3's way
     for model, policy in model_registry.TEMPLATE_POLICIES.items():
@@ -170,6 +170,117 @@ class TemplatePolicyTest(absltest.TestCase):
     template_policy.atomized_template_centers(batch, numbered)
     np.testing.assert_array_equal(batch['template_atom_positions'], expected_pos)
     np.testing.assert_array_equal(batch['template_atom_mask'], expected_mask)
+
+  def test_kalign_map_cli_fallback_when_package_missing(self):
+    import builtins
+    import os
+    import stat
+    import tempfile
+    from unittest import mock
+
+    real_import = builtins.__import__
+
+    def no_kalign_pkg(name, *args, **kwargs):
+      if name == 'kalign':
+        raise ModuleNotFoundError("No module named 'kalign'")
+      return real_import(name, *args, **kwargs)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      script = os.path.join(tmpdir, 'kalign')
+      with open(script, 'w') as f:
+        f.write(
+            '#!/bin/sh\n'
+            'out=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi\n'
+            'done\n'
+            'printf ">query\\nMQIFVK\\nTLTGKT\\n>template\\n--IFVK\\nTLTG--\\n" > "$out"\n'
+        )
+      os.chmod(script, stat.S_IRWXU)
+      with mock.patch.object(builtins, '__import__', side_effect=no_kalign_pkg), \
+           mock.patch('shutil.which', return_value=script):
+        mapping = template_policy.kalign_map('MQIFVKTLTGKT', 'IFVKTLTG')
+    self.assertEqual(mapping, {2: 0, 3: 1, 4: 2, 5: 3, 6: 4, 7: 5, 8: 6, 9: 7})
+
+  def test_kalign_map_errors_without_package_or_cli(self):
+    import builtins
+    from unittest import mock
+
+    real_import = builtins.__import__
+
+    def no_kalign_pkg(name, *args, **kwargs):
+      if name == 'kalign':
+        raise ModuleNotFoundError("No module named 'kalign'")
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch.object(builtins, '__import__', side_effect=no_kalign_pkg), \
+         mock.patch('shutil.which', return_value=None):
+      with self.assertRaisesRegex(RuntimeError, 'kalign'):
+        template_policy.kalign_map('MQIFVKTLTGKT', 'MQIFVKTLTGKT')
+
+  def test_kalign_policy_and_prefilter(self):
+    import datetime
+    from unittest import mock
+    import numpy as np
+    from alphafold3 import structure
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import mmcif_names, residue_names
+
+    policy = dict(modified='unk_n', realign='kalign', prefilter=True, hit_letter='X')
+    self.assertEqual(
+        template_policy.resolve(policy),
+        dict(altloc='occupancy', modified='unk_n', realign='kalign',
+             prefilter=True, hit_letter='X', rank=False),
+    )
+
+    query = 'MQIFVKTLTGKS'
+    one_to_three = residue_names.PROTEIN_COMMON_ONE_TO_THREE
+
+    def make_cif(res_names, release_date):
+      n = len(res_names)
+      s = structure.from_atom_arrays(
+          name='tpl',
+          release_date=release_date,
+          chain_id=np.array(['A'] * n, dtype=object),
+          chain_type=np.array([mmcif_names.PROTEIN_CHAIN] * n, dtype=object),
+          res_id=np.arange(1, n + 1, dtype=np.int32),
+          res_name=np.array(res_names, dtype=object),
+          atom_name=np.array(['N'] * n, dtype=object),
+          atom_element=np.array(['N'] * n, dtype=object),
+          atom_x=np.arange(n, dtype=np.float32),
+          atom_y=np.zeros(n, dtype=np.float32),
+          atom_z=np.zeros(n, dtype=np.float32),
+      )
+      return s.to_mmcif()
+
+    std_names = [one_to_three[c] for c in query]
+    mod_names = std_names[:-1] + ['SEP']
+    cif_self = make_cif(std_names, datetime.date(2016, 6, 1))
+    cif_mod = make_cif(mod_names, datetime.date(2016, 6, 1))
+    cif_late = make_cif(mod_names, datetime.date(2022, 1, 1))
+    full_map = {i: i for i in range(len(query))}
+
+    def fake_kalign(q, t):
+      return {i: i for i in range(min(len(q), len(t)))}
+
+    inp = fi.Input(
+        name='protenix_tpl',
+        rng_seeds=[1],
+        chains=[fi.ProteinChain(
+            id='A', sequence=query, ptms=[], unpaired_msa='', paired_msa='',
+            templates=[
+                fi.Template(mmcif=cif_self, query_to_template_map=full_map),
+                fi.Template(mmcif=cif_late, query_to_template_map=full_map),
+                fi.Template(mmcif=cif_mod, query_to_template_map=full_map),
+                fi.Template(mmcif=cif_mod, query_to_template_map=full_map),
+            ])],
+    )
+    with mock.patch.object(template_policy, 'kalign_map', side_effect=fake_kalign):
+      out = template_policy.apply(inp, policy)
+    self.assertEqual(len(out.chains[0].templates), 1)
+    kept_cif = out.chains[0].templates[0].mmcif
+    self.assertNotIn(' SEP ', kept_cif)
+    self.assertIn(' UNK ', kept_cif)
 
 
 if __name__ == '__main__':

@@ -55,11 +55,34 @@ def _template_dir(out_dir):
   return os.path.join(out_dir, 'templates_in')
 
 
+def _hit_sequence(query, seqres, qmap):
+  """Encode the supplied mapping in the hmmsearch A3M used by IntelliFold.
+
+  A lowercase insertion consumes one position in the hit and none in the
+  query. Omitting it shifts every subsequent match, even though the total
+  number of aligned residues is unchanged.
+  """
+  aligned = []
+  previous = None
+  for i in range(len(query)):
+    if i not in qmap:
+      aligned.append('-')
+      continue
+    hit = qmap[i]
+    if previous is not None:
+      if hit <= previous:
+        raise ValueError('IntelliFold A3M requires increasing template indices')
+      aligned.append(seqres[previous + 1:hit].lower())
+    aligned.append(seqres[hit])
+    previous = hit
+  return ''.join(aligned)
+
+
 def _template_a3m(e, cid, out_dir):
   """The case's AF3 templates as IntelliFold's template search output (the yaml `template:` path, an hmmsearch
   a3m `>pdbid_chain/start-end mol:protein length:N`, the hit aligned to the query), each mmCIF pre-placed in an
-  offline mmcif dir with its release date (construct_template_featurizer's INTELLIFOLD_CACHE layout). IntelliFold's
-  template code is protenix's: it re-aligns the query to the chain's full SEQRES with kalign and prefilters the hit
+  offline mmcif dir with its release date (construct_template_featurizer's INTELLIFOLD_CACHE layout).
+  IntelliFold reads the alignment directly for hits matching the chain's SEQRES
   (intellifold/data/template/template_utils.py)."""
   import re
   from intellifold.data.template.template_parser import TemplateParser
@@ -81,7 +104,7 @@ def _template_a3m(e, cid, out_dir):
     seqres = res.mmcif_object.chain_to_seqres[chain]
     dates[pdb_id] = {'release_date': res.mmcif_object.header['release_date']}
     qmap = dict(zip(t['queryIndices'], t['templateIndices']))
-    aligned = ''.join(seqres[qmap[i]] if i in qmap else '-' for i in range(len(q)))
+    aligned = _hit_sequence(q, seqres, qmap)
     ts = sorted(qmap.values())
     lines += ['>%s_%s/%d-%d [subseq from] mol:protein length:%d  case template'
               % (pdb_id, chain, ts[0] + 1, ts[-1] + 1, len(seqres)), aligned]
@@ -113,6 +136,8 @@ def _yaml_from_af3(j, msa_dir):
   single-sequence path the CLI documents (`msa: empty`). An AF3 ligand -- Mg
   included -- is a CCD ligand (`ccd:`); the YAML has no separate ion type."""
   import yaml
+  if 'metalc' in (j.get('bondedAtomTypes') or ()):
+    _vendor_na('IntelliFold YAML cannot distinguish metal coordination from covalent bonds')
   seqs = []
   for entry in j['sequences']:
     (kind, e), = entry.items()
@@ -149,6 +174,8 @@ def _yaml_from_af3(j, msa_dir):
       if e.get('templates'):
         d['template'] = _template_a3m(e, ids[0], msa_dir)
     elif kind in ('rna', 'dna'):
+      if e.get('unpairedMsa') or e.get('pairedMsa'):
+        _vendor_na('IntelliFold YAML only accepts protein alignments')
       d = {'id': ids, 'sequence': e['sequence']}
       mods = [{'position': m['basePosition'], 'ccd': m['modificationType']}
               for m in e.get('modifications', [])]

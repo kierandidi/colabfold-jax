@@ -530,7 +530,6 @@ class ContinuousPolymerBondTest(absltest.TestCase):
         batch['tokens_to_ligand_ligand_bonds:gather_mask'], expected)
 
 
-
 class MetalTokenBondTest(absltest.TestCase):
   """A declared bond to a metal is no token bond in OpenFold3 (openbind0), and is one in AlphaFold 3, Boltz and Protenix.
 
@@ -604,6 +603,56 @@ class DnaUnknownRestypeTest(absltest.TestCase):
         out['aatype'],
         [vocab.index('DA'), vocab.index(residue_names.UNK_RNA), vocab.index(residue_names.UNK_RNA)],
     )
+
+
+class Mol1ParityRegressionTest(absltest.TestCase):
+
+  def test_prepare_input_deduplicates_rna_unpaired_msa_for_mol1(self):
+    import json
+    from alphafold3.common import folding_input
+    from alphafold3.data import parsers
+
+    a3m = (
+        '>query\nACGU\n'
+        '>hit1\nACaGU\n'
+        '>hit2\nAC-U\n'
+        '>hit3\nACg-U\n'
+    )
+    fi = folding_input.Input.from_json(json.dumps({
+        'dialect': 'alphafold3', 'version': 4, 'name': 'rna_dedup', 'modelSeeds': [1],
+        'sequences': [{'rna': {'id': 'A', 'sequence': 'ACGU', 'unpairedMsa': a3m}}],
+    }))
+    prepared = model_features.prepare_input(fi, model_registry.get('mol1'))
+    seqs, _ = parsers.parse_fasta(prepared.chains[0].unpaired_msa)
+    self.assertEqual(seqs, ['ACGU', 'AC-U'])
+
+  def test_mol1_keeps_two_row_self_msa_for_single_sequence_monomer(self):
+    # Stock Mol-1's FeatureAssemblyLine emits paired + unpaired query rows (depth 2)
+    # whenever unique_prot_seqs <= 1 (monomers, homomers, nucleic-only) and depth 1
+    # for protein heteromers -- matching AF3's WholePdbPipeline without _dedupe_self_msa.
+    spec = model_registry.get('mol1')
+    self.assertFalse(spec.featurise.get('dedupe_self_msa'))
+
+    batch = {
+        **_atom_window_batch(),
+        'seq_mask': np.array([True, True, True]),
+        'asym_id': np.array([1, 1, 1], dtype=np.int32),
+        'is_protein': np.array([1, 1, 1], dtype=np.int32),
+        'is_rna': np.array([0, 0, 0], dtype=np.int32),
+        'is_dna': np.array([0, 0, 0], dtype=np.int32),
+        'is_ligand': np.array([0, 0, 0], dtype=np.int32),
+        'aatype': np.array([0, 1, 2], dtype=np.int32),
+        'msa': np.array([[0, 1, 2], [0, 1, 2], [21, 21, 21]], dtype=np.int32),
+        'msa_mask': np.array([[True, True, True], [True, True, True], [False, False, False]]),
+        'deletion_matrix': np.zeros((3, 3), dtype=np.float32),
+        'profile': np.eye(32, dtype=np.float32)[[0, 1, 2]],
+        'num_alignments': np.array(2, dtype=np.int32),
+    }
+    out = model_features.apply(batch, spec)
+    live = int(np.asarray(out['msa_mask']).any(-1).sum())
+    self.assertEqual(live, 2)
+    self.assertEqual(int(out['num_alignments']), 2)
+
 
 if __name__ == '__main__':
   absltest.main()

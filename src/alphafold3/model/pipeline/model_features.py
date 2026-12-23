@@ -1739,8 +1739,8 @@ def _dedupe_self_msa(batch, query_once=False):
   real alignment the duplicate is NOT ours to drop: protenix builds a paired and
   an unpaired MSA exactly as AF3 does, so its own batch for a 4-row a3m carries
   FIVE rows (paired query, unpaired query, three homologs). The depth-1
-  behaviour these vendors show is the NO-ALIGNMENT case, where their pipelines
-  skip the MSA path and synthesise a single dummy row.
+  behaviour applies to models that skip the MSA path for a self-MSA.
+  Protenix with use_msa enabled keeps both queries for a monomer.
 
   Getting that wrong is expensive and quiet: dropping the duplicate alongside a
   real MSA cost 2.3 A on ubiquitin (ours 4.024 against native's 1.704, both
@@ -1828,6 +1828,29 @@ def _native_nonprotein_msa(batch, unk=20, gap=21):
   batch['msa'] = msa.astype(np.asarray(batch['msa']).dtype)
   batch['msa_mask'] = mask
   return batch
+
+
+def _opendde_single_sequence(batch):
+  """OpenDDE make_dummy_feature copies the final residue type into both inputs.
+
+  With a real alignment the MSA featuriser assigns ligands UNK. Without
+  one it never runs, so e.g. an A3P ligand retains its CCD nucleotide type.
+  """
+  if 'msa' not in batch:
+    return
+  real = np.asarray(batch['seq_mask'], dtype=bool)
+  types = np.asarray(batch['aatype'])[real]
+  msa = np.array(batch['msa'], copy=True)
+  mask = np.zeros_like(batch['msa_mask'])
+  msa[0, real] = types
+  mask[0, real] = True
+  batch['msa'], batch['msa_mask'] = msa, mask
+  profile = np.zeros_like(batch['profile'])
+  profile[np.flatnonzero(real), types] = 1
+  batch['profile'] = profile
+  for name in ('deletion_matrix', 'deletion_mean'):
+    if name in batch:
+      batch[name] = np.zeros_like(batch[name])
 
 
 def _unknown_masked(batch, unk=20, gap=21, unk_nucleic=30):
@@ -2683,7 +2706,7 @@ def prepare_input(fold_input, spec, *, ccd=None):
 
   mse_to_met: a selenomethionine is folded as MET (boltz, intellifold, the protenix family); atomize_mse: one token per
   atom (its tokeniser knows the 20 standard residues only); neither: AF3's one MSE token.
-  dedupe_unpaired_msa: the protenix featuriser deduplicates each protein chain's unpaired MSA, ignoring insertions,
+  dedupe_unpaired_msa and dedupe_rna_msa: deduplicate protein and RNA unpaired MSAs respectively, ignoring insertions,
   where AF3 keeps a supplied MSA as given (msa_featurizer RawMsa, dedup=True); the paired MSA stays as given in both.
   of3_main_msa: OpenFold3 reads the first N rows of a protein or RNA chain's main MSA (max_seq_counts colabfold_main) and
   deduplicates them, ignoring insertions, before its profile and deletion mean; AF3 keeps every row and profiles them all.
@@ -2744,7 +2767,7 @@ def prepare_input(fold_input, spec, *, ccd=None):
   if knobs.get('species_pair_raw_hits'):
     fold_input = _pair_raw_hits_by_species(fold_input)
   cap = knobs.get('of3_main_msa')
-  if not (knobs.get('dedupe_unpaired_msa') or cap or knobs.get('pair_as_unpair')):
+  if not (knobs.get('dedupe_unpaired_msa') or knobs.get('dedupe_rna_msa') or cap or knobs.get('pair_as_unpair')):
     return fold_input
   import dataclasses
   import string
@@ -2773,7 +2796,7 @@ def prepare_input(fold_input, spec, *, ccd=None):
       c = folding_input.ProteinChain(id=c.id, sequence=getattr(c, '_sequence', c.sequence), ptms=c.ptms,
                                      description=c.description, unpaired_msa=dedupe(unpaired), paired_msa=c.paired_msa,
                                      templates=c.templates)
-    elif cap and isinstance(c, folding_input.RnaChain) and c.unpaired_msa:
+    elif (cap or knobs.get('dedupe_rna_msa')) and isinstance(c, folding_input.RnaChain) and c.unpaired_msa:
       c = folding_input.RnaChain(id=c.id, sequence=getattr(c, '_sequence', c.sequence), modifications=c.modifications,
                                  description=c.description, unpaired_msa=dedupe(c.unpaired_msa))
     chains.append(c)
@@ -3004,7 +3027,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     # before restype_alignment, which reads `aatype` to rewrite profile and msa.
     mode = knobs['atomized_unknown_restype']
     chiral_features.apply_unknown_restype_on_atomized(
-        batch, nucleic=mode in ('nucleic', 'esm', 'aatype'), nucleic_unknown=30 if mode == 'chai' else None,
+        batch, nucleic=mode in ('nucleic', 'esm', 'aatype'), nucleic_unknown='chai' if mode == 'chai' else None,
         channels=('aatype',) if mode == 'aatype' else ('aatype', 'profile', 'msa'), msa_nucleic_only=mode == 'esm')
   if knobs.get('ligand_residue_restype') and fold_input is not None:
     _ligand_residue_restype(batch, fold_input)
@@ -3120,6 +3143,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _free_residue_msa(batch, hf3=bool(knobs.get('hf3_features')))
     if fold_input is not None:
       mse_perms = _free_mse_atom_order(batch, fold_input)
+  if knobs.get('opendde') and not (has_msa or (fold_input is not None and input_has_msa(fold_input))):
+    _opendde_single_sequence(batch)
   if knobs.get('complex_msa_profile'):
     _complex_msa_profile(batch)
   if knobs.get('esm_deletion_mean'):
@@ -3774,6 +3799,14 @@ def _atomized_backbone_bonds(batch, fold_input=None, mode=True):
         break
   # a backbone link is a single bond
   _add_token_bonds(batch, wanted, 1)
+  if mode == 'both_atomized' and fold_input is not None:
+    # OpenFold3 atomizes every ligand. AF3's reference builder skips internal
+    # CCD bonds for standard residue names even on a ligand chain (6WTF's
+    # free TRP loses all 16 edges). Include them only for the intra-residue
+    # pass below, without inferring polymer links between ligand components.
+    ligands = {chain.id for chain in fold_input.ligands if chain.ccd_ids}
+    atomized = atomized.union(key for key, (name, _) in residues.items()
+                              if key[0] in ligands and name in standard)
   if not atomized or mode in ('esm', 'protenix'):
     return batch
   # a standard residue atomised for its ligand bond (features.ATOMIZED_RESIDUES) has no bonds of its own in AF3's table:
@@ -3832,8 +3865,18 @@ def _ligand_bonded_units(batch, fold_input):
   ligands = {str(c.id) for c in chains if isinstance(c, input_lib.Ligand)}
   pairs = tuple(getattr(fold_input, 'bonded_atom_pairs', None) or ())
 
+  # The CIF adapter gives a bound ion a generated CCD alias. A free copy
+  # (e.g. 2W3O calcium I) still shares the original ion entity with it.
+  aliases = dict(getattr(fold_input, 'residue_type_aliases', ()))
+  single_atom_ligs = {
+      cid for cid in ligands if int(np.count_nonzero(chain[real] == cid)) == 1
+  }
+
   def chain_key(c):
     if isinstance(c, input_lib.Ligand):
+      if c.ccd_ids and len(c.ccd_ids) == 1 and str(c.id) in single_atom_ligs:
+        code, = c.ccd_ids
+        return ('ligand', (aliases.get(code, code),))
       return ('ligand', tuple(c.ccd_ids) if c.ccd_ids else ('smiles', str(c.smiles)))
     return (type(c).__name__, tuple(c.to_ccd_sequence()))
   key_of = {str(c.id): chain_key(c) for c in chains}
@@ -3880,6 +3923,11 @@ def _ligand_bonded_units(batch, fold_input):
     for poly, lig in ((a, b), (b, a)):
       if str(lig[0]) in ligands and str(poly[0]) not in ligands and (str(poly[0]), int(poly[1])) in atomized:
         moved[(str(poly[0]), int(poly[1]))] = iid(unit_id[str(lig[0])])
+
+  # Foundry masks template distances by molecule. Moving an atomized
+  # residue to a ligand unit must preserve its source-chain distances.
+  if moved and np.any(batch.get('template_atom_mask', False)):
+    batch['template_asym_id'] = batch['asym_id']
 
   tok_iid = np.array([moved.get((c, int(r)), iid(unit_id[c])) if ok else '' for c, r, ok in zip(chain, res, real)],
                      dtype=object)
@@ -4066,10 +4114,15 @@ def _restraint_bond_pairs(fold_input, *, implicit_nucleic=False):
     letters = (residue_names.PROTEIN_TYPES_ONE_LETTER if protein else
                'ACGU' if isinstance(chain, input_lib.RnaChain) else 'ACGT')
     numbers = (fold_input.residue_numbering or {}).get(chain.id, range(1, len(chain.sequence) + 1))
+    # Adjacency follows the intact chain. Author IDs can jump within an
+    # uninterrupted polymer, and compact token positions hide crop gaps.
+    model_numbers = (fold_input.model_residue_numbering or {}).get(
+        chain.id, range(1, len(chain.sequence) + 1))
     modified = {position for _, position in (chain.ptms if protein else chain.modifications)}
-    for position, (number, letter) in enumerate(zip(numbers, chain.sequence, strict=True), 1):
+    for position, (number, model_number, letter) in enumerate(
+        zip(numbers, model_numbers, chain.sequence, strict=True), 1):
       key = (chain.id, int(number))
-      positions[key] = fold_input.model_residue_id(chain.id, int(number)) if fold_input.model_residue_numbering else position
+      positions[key] = int(model_number)
       if position not in modified and letter in letters:
         standard[key] = ('C', 'N') if protein else ("O3'", 'P')
   orders = fold_input.bonded_atom_orders or ('?',) * len(pairs)

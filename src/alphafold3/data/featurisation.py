@@ -62,6 +62,7 @@ def featurise_input(
     verbose: bool = False,
     template_padding_restype: int = 0,
     pair_homomer_msa: bool = False,
+    annotated_glycan_links: bool = False,
 ) -> Sequence[features.BatchDict]:
   """Featurise the folding input.
 
@@ -97,6 +98,8 @@ def featurise_input(
       where it wants one ten-atom token inflates the residue about 2.4x.
     ccd_leaving_atoms: Leaving atoms as protenix removes them: by the CCD's own
       flags, the groups at the declared bonds dropped before tokenising.
+    annotated_glycan_links: For AF3 structure inputs, decide glycan O1
+      retention from explicit links, including generated CCD aliases.
     template_padding_restype: Restype for absent chains, slots and token padding.
       Chai uses GAP (21); AlphaFold 3 keeps its zero padding.
     verbose: Whether to print progress messages.
@@ -109,6 +112,8 @@ def featurise_input(
   """
   validate_fold_input(fold_input)
 
+  # A sequence JSON has no complete topology. Preserve its original policy.
+  use_links = annotated_glycan_links and fold_input.bonds_are_topology
   # Set up data pipeline for single use.
   data_pipeline = pipeline.WholePdbPipeline(
       config=pipeline.WholePdbPipeline.Config(
@@ -116,7 +121,8 @@ def featurise_input(
           ref_max_modified_date=ref_max_modified_date,
           conformer_max_iterations=conformer_max_iterations,
           resolve_msa_overlaps=resolve_msa_overlaps,
-          fix_standalone_glycans=fix_standalone_glycans,
+          fix_standalone_glycans=fix_standalone_glycans or use_links,
+          glycan_parents=tuple(fold_input.residue_type_aliases) if use_links else (),
           flatten_non_standard_residues=flatten_non_standard_residues,
           drop_ligand_leaving_atoms=drop_ligand_leaving_atoms,
           ccd_leaving_atoms=ccd_leaving_atoms,

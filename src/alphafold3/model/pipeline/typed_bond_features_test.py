@@ -42,7 +42,7 @@ def _features(inp, model):
 
 
 @pytest.mark.parametrize('model', ['protenix1', 'protenix2', 'mol1', 'opendde',
-    'opendde_v2', 'boltz2', 'chai1', 'bioemu2'])
+    'opendde_v2', 'boltz2', 'chai1', 'bioemu2', 'intellifold2'])
 @pytest.mark.parametrize('modified', [False, True])
 @pytest.mark.parametrize('metadata', ['default', 'covale', 'metalc'])
 @pytest.mark.parametrize('topology,reverse', [(False, False), (True, True)])
@@ -119,7 +119,7 @@ def test_bond_dependent_atomization_uses_the_vendor_projection(model, kind, reve
     assert batch['asym_id'][tokens['A', 2, 'CA']] != batch['asym_id'][tokens['L', 1, 'C2']]
 
 
-@pytest.mark.parametrize('model', ['protenix2', 'mol1', 'opendde', 'opendde_v2', 'helixfold3'])
+@pytest.mark.parametrize('model', ['protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2', 'helixfold3'])
 @pytest.mark.parametrize('kind', ['covale', 'metalc'])
 def test_free_residue_policy_ignores_coordination(model, kind):
   inp = fi.Input(name='free_residue_projection', rng_seeds=(7,), chains=(
@@ -264,7 +264,7 @@ def test_mse_tokens_and_backbone_follow_authored_numbering(model, topology, ids)
   assert inp.to_json() == original
 
 
-@pytest.mark.parametrize('model', ['esmfold2', 'esmfold2_fast', 'boltz2', 'chai1'])
+@pytest.mark.parametrize('model', ['esmfold2', 'esmfold2_fast', 'boltz2', 'chai1', 'intellifold2'])
 @pytest.mark.parametrize('dna', [False, True])
 @pytest.mark.parametrize('ids', [(1, 2, 3), (4, 8, 12)])
 @pytest.mark.parametrize('topology', [False, True])
@@ -475,3 +475,43 @@ def test_intellifold2_annotated_modified_nucleotide_keeps_op3(topology):
   if topology:
     _, _, tokens_af3, _ = _features(inp, 'alphafold3')
     assert ('A', 2, 'OP3') not in tokens_af3
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_rf3_ligand_copies_follow_unit_order(reverse):
+  # AtomWorks numbers A, L, M in that order after both residues have moved.
+  pairs = ((('A', 2, 'SG'), ('M', 1, 'C2')), (('A', 4, 'SG'), ('L', 1, 'C2')))
+  if reverse:
+    pairs = tuple(pair[::-1] for pair in pairs[::-1])
+  inp = fi.Input(name='rf3_copies', rng_seeds=(7,), chains=(
+      fi.ProteinChain(id='A', sequence='ACACA', ptms=(),
+                      unpaired_msa='', paired_msa='', templates=()),
+      fi.Ligand(id='L', ccd_ids=('EDO',)), fi.Ligand(id='M', ccd_ids=('EDO',))),
+      bonded_atom_pairs=pairs, bonded_atom_types=('covale',) * 2,
+      bonded_atom_orders=('sing',) * 2, bonds_are_topology=True)
+  batch, _, _, _ = _features(inp, 'rosettafold3')
+  layout = batch['token_atoms_layout'].item()
+  for residue, copy in enumerate((1, 3, 1, 2, 1), start=1):
+    mask = (layout.chain_id[:, 0] == 'A') & (layout.res_id[:, 0] == residue)
+    assert mask.any()
+    assert np.all(batch['sym_id'][mask] == copy)
+
+
+@pytest.mark.parametrize('model', ['intellifold2', 'boltz2'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_explicit_backbone_link_across_crop_gap(model, reverse):
+  # Only the second pair spans a gap. The authored numbers alone are
+  # insufficient to tell which link is implicit in the cropped sequence.
+  chain = fi.ProteinChain(id='A', sequence='GMA', ptms=(), unpaired_msa='',
+                          paired_msa='', templates=())
+  pairs = ((('A', 2, 'C'), ('A', 19, 'N')), (('A', 19, 'C'), ('A', 20, 'N')))
+  if reverse:
+    pairs = tuple(pair[::-1] for pair in pairs)
+  inp = fi.Input(name='retained_link', rng_seeds=(7,), chains=(chain,),
+      residue_numbering={'A': (2, 19, 20)}, model_residue_numbering={'A': (1, 2, 9)},
+      bonded_atom_pairs=pairs, bonded_atom_orders=('sing', 'sing'), bonds_are_topology=True)
+  assert model_features._restraint_bond_pairs(inp) == pairs[1:]
+  _, _, tokens, matrix = _features(inp, model)
+  for index, pair in enumerate(pairs):
+    a, b = (tokens[atom] for atom in pair)
+    assert bool(matrix[a, b]) == bool(matrix[b, a]) == (index == 1)

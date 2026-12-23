@@ -19,9 +19,8 @@ vendors ported here each read a template differently, and every difference is a 
                                            featurisation: unknown_restype_templates
   realign     'given' (AF3)                AF3, IntelliFold (re-aligns within the hit range), chai
               'boltz_offset'               Boltz-2 extends a local BLASTP alignment's offset to both ends
-              'whole_chain'                protenix,
-                                           OpenDDE (kalign to the chain's whole SEQRES), OpenFold3 (CIF-direct:
-                                           kalign to the chain's canonical sequence)
+              'whole_chain'                global alignment to the chain's whole SEQRES
+              'kalign'                     Protenix, Mol-1, OpenDDE and OpenFold3 align the complete sequences
   prefilter   False (AF3)
               True                         protenix, OpenDDE, IntelliFold (template_utils._assess_hit + get_templates):
                                            released after 2021-09-30, aligned to <= 10% of the query, a large
@@ -46,13 +45,18 @@ template features, not of its input -- template_modules.Boltz2TemplateEmbedding.
 """
 
 import dataclasses
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 
 import numpy as np
 
 DEFAULT = dict(altloc='occupancy', modified='parent', realign='given', prefilter=False, hit_letter='X', rank=False)
 _AXES = {'altloc': ('occupancy', 'first'), 'modified': ('parent', 'unk_n', 'drop_hit', 'unk_restype'),
-         'realign': ('given', 'whole_chain', 'boltz_offset'), 'prefilter': (False, True), 'hit_letter': ('X', 'parent'),
+         'realign': ('given', 'whole_chain', 'boltz_offset', 'kalign'),
+         'prefilter': (False, True), 'hit_letter': ('X', 'parent'),
          'rank': (False, True)}
 
 # OpenFold3 TemplatePreprocessorSettings.cif_direct_min_score
@@ -116,6 +120,8 @@ def apply(fold_input, policy):
           continue
       if p['realign'] == 'whole_chain':
         qmap = global_align(query, seqres)
+      elif p['realign'] == 'kalign':
+        qmap = kalign_map(query, seqres)
       elif p['realign'] == 'boltz_offset':
         qmap = boltz_offset_map(query, seqres)
         if not qmap:
@@ -290,6 +296,77 @@ def template_seqres(cif, modified_letter='X'):
   return seq, (min(dates) if dates else '')
 
 
+def _parse_fasta_records(text):
+  """Parse a FASTA string into [(header, sequence), ...]."""
+  records, header, chunks = [], None, []
+  for raw in text.splitlines():
+    line = raw.strip()
+    if not line:
+      continue
+    if line.startswith('>'):
+      if header is not None:
+        records.append((header, ''.join(chunks)))
+      header, chunks = line[1:].strip(), []
+    else:
+      chunks.append(line)
+  if header is not None:
+    records.append((header, ''.join(chunks)))
+  return records
+
+
+def _kalign_align(query, template):
+  """Align two sequences with kalign-python, falling back to the kalign CLI."""
+  try:
+    import kalign
+  except ImportError:
+    binary = shutil.which('kalign')
+    if not binary:
+      raise RuntimeError(
+          'kalign realignment requires either the kalign Python package or a '
+          'kalign executable on PATH'
+      ) from None
+    with tempfile.TemporaryDirectory() as tmpdir:
+      in_path = os.path.join(tmpdir, 'in.fasta')
+      out_path = os.path.join(tmpdir, 'out.fasta')
+      with open(in_path, 'w') as f:
+        f.write(f'>query\n{query}\n>template\n{template}\n')
+      proc = subprocess.run(
+          [binary, '-i', in_path, '-o', out_path, '-format', 'fasta'],
+          capture_output=True,
+          text=True,
+          errors='replace',
+          check=False,
+      )
+      if proc.returncode:
+        raise RuntimeError(
+            f'kalign exited with code {proc.returncode}: {proc.stderr.strip()}'
+        )
+      with open(out_path) as f:
+        records = _parse_fasta_records(f.read())
+    by_name = dict(records)
+    if 'query' in by_name and 'template' in by_name:
+      return by_name['query'], by_name['template']
+    if len(records) == 2:
+      return records[0][1], records[1][1]
+    raise RuntimeError(f'kalign returned {len(records)} sequences, expected 2')
+  return kalign.align([query, template])
+
+
+def kalign_map(query, template):
+  """Kalign alignment of two full sequences, zero-based on both axes."""
+  if not query or not template:
+    return {}
+  aligned_query, aligned_template = _kalign_align(query, template)
+  i = j = 0
+  mapping = {}
+  for q, t in zip(aligned_query, aligned_template, strict=True):
+    if q != '-' and t != '-':
+      mapping[i] = j
+    i += q != '-'
+    j += t != '-'
+  return mapping
+
+
 def boltz_offset_map(query, template):
   """Reproduce Boltz-2's get_local_alignments and process_template_features.
 
@@ -314,9 +391,7 @@ def boltz_offset_map(query, template):
 
 
 def global_align(a, b):
-  """Needleman-Wunsch (match 1, mismatch -1, gap -1) of a onto b -> {i_a: i_b}. Stands in for the alignment a vendor
-  re-aligns a template with (e.g. kalign for protenix): on the near-identical sequences a template is, the
-  optimal global alignment is the one they return."""
+  """Needleman-Wunsch (match 1, mismatch -1, gap -1) of a onto b -> {i_a: i_b}."""
   n, m = len(a), len(b)
   score = np.zeros((n + 1, m + 1), np.int32)
   score[:, 0] = -np.arange(n + 1)

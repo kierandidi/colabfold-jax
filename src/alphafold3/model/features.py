@@ -1081,6 +1081,9 @@ class TokenFeatures:
   # sets it (model_features._modified_self_bonds). LAST, defaulted to None.
   self_bond_type: xnp_ndarray | None = None
 
+  # RF3 keeps intrachain template distances after atoms join a ligand unit.
+  template_asym_id: xnp_ndarray | None = None
+
   @classmethod
   def compute_features(
       cls,
@@ -1180,6 +1183,7 @@ class TokenFeatures:
         cyclic_period=batch.get('cyclic_period'),
         is_modified=batch.get('is_modified'),
         self_bond_type=batch.get('self_bond_type'),
+        template_asym_id=batch.get('template_asym_id'),
     )
 
   def as_data_dict(self) -> BatchDict:
@@ -1190,6 +1194,7 @@ class TokenFeatures:
         'seq_mask': self.mask,
         'entity_id': self.entity_id,
         'asym_id': self.asym_id,
+        **({'template_asym_id': self.template_asym_id} if self.template_asym_id is not None else {}),
         'sym_id': self.sym_id,
         'seq_length': self.seq_length,
         'is_protein': self.is_protein,

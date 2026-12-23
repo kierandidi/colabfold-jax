@@ -26,6 +26,8 @@ dev/**/*.npz
 dev/**/*.pt
 dev/**/*.pkl
 dev/**/*.cif
+# Small scored reference fixtures for offline regression.
+!dev/atomworks_matrix/references/boltz2/*.cif
 dev/**/*.pdb
 dev/**/*.log
 dev/**/__pycache__/
