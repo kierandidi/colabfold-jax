@@ -36,6 +36,8 @@ __all__ = [
 _SAFETENSORS_ITEMSIZE = {"F32": 4, "F16": 2, "BF16": 2}
 _LAYER_RE = re.compile(r"^(.*)\.transformer_layers\.(\d+)(?:\.|$)")
 _PAIR_UPDATE_RE = re.compile(r"^(.*)\.pair_update_layers\.(\d+)(?:\.|$)")
+_TRI_MULT_PROJS = ("linear_a_p", "linear_a_g", "linear_b_p", "linear_b_g", "linear_z", "linear_g")
+_VALID_OUTPUT_PARAMS = ("v", "x_1")
 
 
 def _variant_blob_path(path: str, suffix: str) -> str:
@@ -206,6 +208,135 @@ def _check_shape(flat: dict[str, tuple[int, ...]], key: str, expected: tuple[int
     raise ValueError(f"rfd4p shape mismatch for {key}: got {actual}, expected {exp_str}")
 
 
+def _pair_feat_dim(name: str, cfg: dict[str, Any]) -> int | None:
+  if name in ("time_emb_bb_ca", "time_emb_local_latents"):
+    raw = cfg.get("t_emb_dim")
+    return int(raw) if raw is not None else None
+  if name == "token_bond_path_length":
+    raw = cfg.get("seq_sep_dim")
+    return int(raw) if raw is not None else None
+  if name == "xt_bb_ca_pair_dists":
+    raw = cfg.get("xt_pair_dist_dim")
+    return int(raw) if raw is not None else None
+  if name == "ca_coors_nm_pair_dists":
+    return 30
+  if name == "x1_bb_pair_dists_nm":
+    return 84
+  if name in (
+      "molecule_idx_pair",
+      "molecule_entity_pair",
+      "index_group_pair",
+      "bond_mask",
+      "is_aromatic",
+      "canonical_polymer_ordering",
+  ):
+    return 1
+  if name == "bond_order":
+    return int(cfg.get("num_bond_orders", 5))
+  if name == "na_ss_pair":
+    return 3
+  return None
+
+
+def _expected_pair_cond_in_dim(cfg: dict[str, Any]) -> int | None:
+  feats = cfg.get("feats_pair_cond")
+  if not isinstance(feats, list) or not feats:
+    return None
+  total = 0
+  for name in feats:
+    dim = _pair_feat_dim(str(name), cfg)
+    if dim is None:
+      return None
+    total += dim
+  return total
+
+
+def _resolve_attn_pair_bias(
+    block_cfg: dict[str, Any],
+    prefix: str,
+    flat: dict[str, tuple[int, ...]] | None,
+) -> bool:
+  raw = block_cfg.get("use_attn_pair_bias")
+  if flat is None:
+    return True if raw is None else bool(raw)
+  present_mha = sorted({
+      int(m.group(2))
+      for k in flat
+      if (m := _LAYER_RE.match(k)) and m.group(1) == prefix and ".mhba.mha." in k
+  })
+  with_bias = sorted({
+      i for i in present_mha
+      if f"{prefix}.transformer_layers.{i}.mhba.mha.to_bias.weight" in flat
+  })
+  if with_bias and with_bias != present_mha:
+    missing = sorted(set(present_mha) - set(with_bias))
+    raise ValueError(
+        f"rfd4p inconsistent attn_pair_bias in {prefix}: missing to_bias.weight on layers {missing}"
+    )
+  if raw is not None:
+    enabled = bool(raw)
+    if enabled and present_mha and with_bias != present_mha:
+      missing = sorted(set(present_mha) - set(with_bias))
+      raise ValueError(
+          f"rfd4p {prefix} has use_attn_pair_bias=True but missing to_bias.weight on layers {missing}"
+      )
+    if not enabled and with_bias:
+      raise ValueError(
+          f"rfd4p {prefix} has use_attn_pair_bias=False but found to_bias.weight on layers {with_bias}"
+      )
+    return enabled
+  if present_mha:
+    if prefix == "nn" and int(block_cfg.get("pair_repr_dim", 0)) > 0 and not with_bias:
+      raise ValueError(
+          f"rfd4p {prefix} requires to_bias.weight on all transformer layers; missing on layers {present_mha}"
+      )
+    return bool(with_bias)
+  return True
+
+
+def _resolve_tri_mult_bias(
+    block_cfg: dict[str, Any],
+    prefix: str,
+    flat: dict[str, tuple[int, ...]] | None,
+) -> bool:
+  use_tri_mult = bool(block_cfg.get("use_tri_mult", False))
+  raw = block_cfg.get("tri_mult_bias")
+  if flat is None:
+    return bool(raw) if raw is not None else use_tri_mult
+  pair_pre = f"{prefix}.pair_update_layers."
+  weight_bases = sorted({
+      k[: -len(".weight")]
+      for k in flat
+      if k.startswith(pair_pre) and any(k.endswith(f".{proj}.weight") for proj in _TRI_MULT_PROJS)
+  })
+  bias_bases = sorted({
+      k[: -len(".bias")]
+      for k in flat
+      if k.startswith(pair_pre) and any(k.endswith(f".{proj}.bias") for proj in _TRI_MULT_PROJS)
+  })
+  if bias_bases and set(bias_bases) != set(weight_bases):
+    missing = sorted(set(weight_bases) - set(bias_bases))
+    extra = sorted(set(bias_bases) - set(weight_bases))
+    raise ValueError(
+        f"rfd4p inconsistent tri_mult_bias in {prefix}: missing biases {missing[:4]}, orphan biases {extra[:4]}"
+    )
+  if raw is not None:
+    enabled = bool(raw)
+    if enabled and weight_bases and set(bias_bases) != set(weight_bases):
+      missing = sorted(set(weight_bases) - set(bias_bases))
+      raise ValueError(
+          f"rfd4p {prefix} has tri_mult_bias=True but missing bias tensors: {missing[:4]}"
+      )
+    if not enabled and bias_bases:
+      raise ValueError(
+          f"rfd4p {prefix} has tri_mult_bias=False but found unexpected bias tensors: {bias_bases[:4]}"
+      )
+    return enabled
+  if weight_bases:
+    return bool(bias_bases)
+  return use_tri_mult
+
+
 def _validate_transformer_block(
     flat: dict[str, tuple[int, ...]],
     prefix: str,
@@ -223,7 +354,12 @@ def _validate_transformer_block(
   _check_shape(flat, f"{prefix}.cond_factory.linear_out.weight", (c, None))
   if p > 0:
     _check_shape(flat, f"{prefix}.pair_repr_builder.init_repr_factory.linear_out.weight", (p, None))
-    _check_shape(flat, f"{prefix}.pair_repr_builder.cond_factory.linear_out.weight", (c, None))
+    _check_shape(
+        flat,
+        f"{prefix}.pair_repr_builder.cond_factory.linear_out.weight",
+        (c, _expected_pair_cond_in_dim(cfg)),
+    )
+    _check_shape(flat, f"{prefix}.pair_repr_builder.cond_factory.ln_out.weight", (c,))
     _check_shape(flat, f"{prefix}.pair_repr_builder.linear_out.weight", (p, None))
 
   for key in flat:
@@ -235,6 +371,7 @@ def _validate_transformer_block(
       raise ValueError(f"rfd4p pair_update_layers index out of range in {key}: nlayers={nlayers}")
 
   t_dim = int(cfg.get("tri_mult_c", 0))
+  inner = int(d * cfg.get("expansion_factor", 4))
   for i in range(nlayers):
     lp = f"{prefix}.transformer_layers.{i}"
     # Native RFD4-Proteina fused QKV / output / gate / norms.
@@ -258,8 +395,14 @@ def _validate_transformer_block(
       _check_shape(flat, f"{lp}.{sub}.adaln.to_beta.weight", (d, c))
       _check_shape(flat, f"{lp}.{sub}.scale_output.to_adaln_zero_gamma.0.weight", (d, c))
     for tpre in (f"{lp}.transition.transition", f"{lp}.transition"):
-      _check_shape(flat, f"{tpre}.swish_linear.0.weight", (None, d))
-      _check_shape(flat, f"{tpre}.linear_out.weight", (d, None))
+      swish_key = f"{tpre}.swish_linear.0.weight"
+      out_key = f"{tpre}.linear_out.weight"
+      _check_shape(flat, swish_key, (2 * inner, d))
+      _check_shape(flat, out_key, (d, inner))
+      if swish_key in flat and out_key in flat and flat[out_key][1] * 2 != flat[swish_key][0]:
+        raise ValueError(
+            f"rfd4p SwiGLU inner-dim mismatch between {swish_key} {flat[swish_key]} and {out_key} {flat[out_key]}"
+        )
     up = f"{prefix}.pair_update_layers.{i}"
     if p > 0:
       _check_shape(flat, f"{up}.layer_norm_in.weight", (d,))
@@ -272,12 +415,21 @@ def _validate_transformer_block(
         _check_shape(flat, f"{up}.{tri}.norm_in.weight", (p,))
         if t_dim > 0:
           _check_shape(flat, f"{up}.{tri}.linear_a_p.weight", (t_dim, p))
+          _check_shape(flat, f"{up}.{tri}.linear_a_p.bias", (t_dim,))
           _check_shape(flat, f"{up}.{tri}.linear_a_g.weight", (t_dim, p))
+          _check_shape(flat, f"{up}.{tri}.linear_a_g.bias", (t_dim,))
           _check_shape(flat, f"{up}.{tri}.linear_b_p.weight", (t_dim, p))
+          _check_shape(flat, f"{up}.{tri}.linear_b_p.bias", (t_dim,))
           _check_shape(flat, f"{up}.{tri}.linear_b_g.weight", (t_dim, p))
+          _check_shape(flat, f"{up}.{tri}.linear_b_g.bias", (t_dim,))
           _check_shape(flat, f"{up}.{tri}.layer_norm_out.weight", (t_dim,))
           _check_shape(flat, f"{up}.{tri}.linear_z.weight", (p, t_dim))
+          _check_shape(flat, f"{up}.{tri}.linear_z.bias", (p,))
           _check_shape(flat, f"{up}.{tri}.linear_g.weight", (p, p))
+          _check_shape(flat, f"{up}.{tri}.linear_g.bias", (p,))
+
+  _resolve_attn_pair_bias(cfg, prefix, flat)
+  _resolve_tri_mult_bias(cfg, prefix, flat)
 
 
 def validate_shapes(tree: dict[str, dict[str, np.ndarray]], config: dict[str, Any]) -> None:
@@ -287,6 +439,8 @@ def validate_shapes(tree: dict[str, dict[str, np.ndarray]], config: dict[str, An
   nn_cfg = cfg.get("nn")
   if isinstance(nn_cfg, dict):
     _validate_transformer_block(flat, "nn", nn_cfg)
+    _parse_output_parameterization(nn_cfg)
+    _recycle_conditioning_dim(nn_cfg)
     d = int(nn_cfg["token_dim"])
     pf = cfg.get("product_flowmatcher") or {}
     ca_dim = int((pf.get("bb_ca") or {}).get("dim", 3))
@@ -320,17 +474,59 @@ def validate_shapes(tree: dict[str, dict[str, np.ndarray]], config: dict[str, An
     _check_shape(flat, "autoencoder.decoder.atom_presence_linear.1.weight", (37, dec_d))
 
 
-def _recycle_conditioning_dim(recycle_cfg: dict[str, Any] | None) -> int:
+def _parse_output_parameterization(nn_cfg: dict[str, Any]) -> dict[str, str]:
+  if "output_parameterization" not in nn_cfg:
+    return {"bb_ca": "v", "local_latents": "v"}
+  raw = nn_cfg["output_parameterization"]
+  if not isinstance(raw, dict):
+    raise ValueError(
+        f"rfd4p nn.output_parameterization must be a dict mapping modalities to {_VALID_OUTPUT_PARAMS}, got {raw!r}"
+    )
+  out_param: dict[str, str] = {}
+  for mod in ("bb_ca", "local_latents"):
+    val = raw[mod] if mod in raw else "v"
+    if not isinstance(val, str) or val not in _VALID_OUTPUT_PARAMS:
+      raise ValueError(
+          f"rfd4p nn.output_parameterization[{mod!r}] must be one of {_VALID_OUTPUT_PARAMS}, got {val!r}"
+      )
+    out_param[mod] = val
+  for mod, val in raw.items():
+    if mod in out_param:
+      continue
+    if not isinstance(val, str) or val not in _VALID_OUTPUT_PARAMS:
+      raise ValueError(
+          f"rfd4p nn.output_parameterization[{mod!r}] must be one of {_VALID_OUTPUT_PARAMS}, got {val!r}"
+      )
+    out_param[mod] = val
+  return out_param
+
+
+def _recycle_conditioning_dim(nn_cfg: dict[str, Any]) -> int:
+  recycle_cfg = nn_cfg.get("recycle")
   if not isinstance(recycle_cfg, dict) or not recycle_cfg.get("enabled", False):
     return 0
-  if recycle_cfg.get("conditioning_dim") is not None:
-    return int(recycle_cfg["conditioning_dim"])
+  raw_dim = recycle_cfg.get("conditioning_dim")
+  if raw_dim is not None:
+    if isinstance(raw_dim, bool) or not isinstance(raw_dim, int) or raw_dim <= 0:
+      raise ValueError(f"rfd4p invalid recycle.conditioning_dim: {raw_dim!r} (must be a positive integer)")
+  feats_cond = nn_cfg.get("feats_cond_seq") or []
+  if "recycle_remaining" not in feats_cond:
+    return 0
+  if raw_dim is not None:
+    return raw_dim
   grad = str(recycle_cfg.get("grad", "last"))
   if grad == "last2":
     return 2
   if grad == "all":
-    return int(recycle_cfg.get("training_max_recycles", 1))
-  return 1
+    max_rec = recycle_cfg.get("training_max_recycles", 1)
+    if isinstance(max_rec, bool) or not isinstance(max_rec, int) or max_rec <= 0:
+      raise ValueError(
+          f"rfd4p invalid recycle.training_max_recycles: {max_rec!r} (must be a positive integer)"
+      )
+    return max_rec
+  if grad == "last":
+    return 1
+  raise ValueError(f"rfd4p invalid recycle.grad: {grad!r} (expected 'last', 'last2', or 'all')")
 
 
 def _block_manifest(
@@ -360,26 +556,8 @@ def _block_manifest(
       if raw_pair_write is not None
       else ("sum" if block_cfg.get("update_pair_repr", False) else "none")
   )
-  raw_tri_bias = block_cfg.get("tri_mult_bias")
-  if raw_tri_bias is not None:
-    tri_mult_bias = bool(raw_tri_bias)
-  elif flat is not None and any(
-      k.startswith(f"{prefix}.pair_update_layers.") and k.endswith(".linear_a_p.weight") for k in flat
-  ):
-    tri_mult_bias = any(
-        k.startswith(f"{prefix}.pair_update_layers.") and k.endswith(".linear_a_p.bias") for k in flat
-    )
-  else:
-    tri_mult_bias = use_tri_mult
-  raw_attn_pair_bias = block_cfg.get("use_attn_pair_bias")
-  if raw_attn_pair_bias is not None:
-    attn_pair_bias = bool(raw_attn_pair_bias)
-  elif flat is not None and any(k.startswith(f"{prefix}.transformer_layers.") for k in flat):
-    attn_pair_bias = any(
-        k.startswith(f"{prefix}.transformer_layers.") and k.endswith(".mhba.mha.to_bias.weight") for k in flat
-    )
-  else:
-    attn_pair_bias = True
+  tri_mult_bias = _resolve_tri_mult_bias(block_cfg, prefix, flat)
+  attn_pair_bias = _resolve_attn_pair_bias(block_cfg, prefix, flat)
   return {
       "dims": {
           "token": d,
@@ -429,12 +607,9 @@ def build_manifest(
     trunk = _block_manifest(nn_cfg, "nn", flat, default_norm="layernorm")
     trunk["dims"]["ca"] = int((pf.get("bb_ca") or {}).get("dim", 3))
     trunk["dims"]["latent"] = int((pf.get("local_latents") or {}).get("dim", 32))
-    raw_out_param = nn_cfg.get("output_parameterization")
-    out_param = dict(raw_out_param) if isinstance(raw_out_param, dict) else {}
-    out_param.setdefault("bb_ca", "v")
-    out_param.setdefault("local_latents", "v")
+    out_param = _parse_output_parameterization(nn_cfg)
     trunk["modes"]["output_parameterization"] = out_param
-    trunk["modes"]["recycle_conditioning_dim"] = _recycle_conditioning_dim(nn_cfg.get("recycle"))
+    trunk["modes"]["recycle_conditioning_dim"] = _recycle_conditioning_dim(nn_cfg)
     seq_cfg = nn_cfg.get("sequence_readout") or {}
     has_insertion = (
         any(k.startswith("nn.insertion_") for k in flat) if flat is not None else False

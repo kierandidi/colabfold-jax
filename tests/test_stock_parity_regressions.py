@@ -138,21 +138,22 @@ def _protein_template_cif(residues: list[tuple[str, list[tuple[str, tuple[float,
 
 
 # ---------------------------------------------------------------------------
-# 1. RFD4-Proteina converter (N1, N4, N6, N8) & Protenix2 converter (F-08)
+# 1. RFD4-Proteina & Protenix2 converters
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
-    'recycle_cfg,expected_dim',
+    'recycle_cfg,feats_cond,expected_dim',
     [
-        (None, 0),
-        ({'enabled': False}, 0),
-        ({'enabled': True, 'grad': 'last'}, 1),
-        ({'enabled': True, 'grad': 'last2'}, 2),
-        ({'enabled': True, 'grad': 'all', 'training_max_recycles': 4}, 4),
-        ({'enabled': True, 'conditioning_dim': 3}, 3),
+        (None, ['time_emb_bb_ca'], 0),
+        ({'enabled': False}, ['recycle_remaining'], 0),
+        ({'enabled': True, 'grad': 'last2', 'conditioning_dim': 2}, ['time_emb_bb_ca'], 0),
+        ({'enabled': True, 'grad': 'last'}, ['time_emb_bb_ca', 'recycle_remaining'], 1),
+        ({'enabled': True, 'grad': 'last2'}, ['recycle_remaining'], 2),
+        ({'enabled': True, 'grad': 'all', 'training_max_recycles': 4}, ['recycle_remaining'], 4),
+        ({'enabled': True, 'conditioning_dim': 3}, ['recycle_remaining'], 3),
     ],
 )
-def test_rfd4p_manifest_modes_and_recycle_dim(recycle_cfg, expected_dim):
+def test_rfd4p_manifest_modes_and_recycle_dim(recycle_cfg, feats_cond, expected_dim):
   cfg = {
       'nn': {
           'token_dim': 64,
@@ -162,6 +163,7 @@ def test_rfd4p_manifest_modes_and_recycle_dim(recycle_cfg, expected_dim):
           'dim_cond': 16,
           'update_pair_repr': True,
           'use_tri_mult': True,
+          'feats_cond_seq': feats_cond,
           'recycle': recycle_cfg,
       },
       'autoencoder_config': {
@@ -194,27 +196,123 @@ def test_rfd4p_manifest_modes_and_recycle_dim(recycle_cfg, expected_dim):
   assert meta['abs_coors'] is True
 
 
-def test_rfd4p_validate_shapes_checks_pair_cond_and_wrapped_transition():
+@pytest.mark.parametrize('bad_dim', [-1, 0, True])
+def test_rfd4p_rejects_invalid_recycle_conditioning_dim(bad_dim):
   cfg = {
       'nn': {
-          'token_dim': 8,
-          'nheads': 2,
+          'token_dim': 16,
+          'nheads': 4,
           'nlayers': 1,
-          'pair_repr_dim': 4,
-          'dim_cond': 6,
+          'pair_repr_dim': 8,
+          'dim_cond': 8,
+          'feats_cond_seq': ['recycle_remaining'],
+          'recycle': {'enabled': True, 'conditioning_dim': bad_dim},
       }
   }
-  bad_tree = {
-      'nn.pair_repr_builder.cond_factory.linear_out': {'weight': np.zeros((5, 3))},
-      'nn.transformer_layers.0.transition.transition.swish_linear.0': {'weight': np.zeros((16, 8))},
+  with pytest.raises(ValueError, match='conditioning_dim'):
+    rfd4p_conv.build_manifest(cfg)
+  with pytest.raises(ValueError, match='conditioning_dim'):
+    rfd4p_conv.validate_shapes({}, cfg)
+
+
+@pytest.mark.parametrize(
+    'bad_param',
+    [
+        'x_1',
+        None,
+        {'bb_ca': None, 'local_latents': 'v'},
+        {'bb_ca': 'eps', 'local_latents': 'v'},
+    ],
+)
+def test_rfd4p_rejects_invalid_output_parameterization(bad_param):
+  cfg = {
+      'nn': {
+          'token_dim': 16,
+          'nheads': 4,
+          'nlayers': 1,
+          'pair_repr_dim': 8,
+          'dim_cond': 8,
+          'output_parameterization': bad_param,
+      }
+  }
+  with pytest.raises(ValueError, match='output_parameterization'):
+    rfd4p_conv.build_manifest(cfg)
+  with pytest.raises(ValueError, match='output_parameterization'):
+    rfd4p_conv.validate_shapes({}, cfg)
+
+
+@pytest.mark.parametrize('tpre', ['nn.transformer_layers.0.transition.transition', 'nn.transformer_layers.0.transition'])
+def test_rfd4p_validate_shapes_checks_pair_cond_and_swiglu_transitions(tpre):
+  cfg = {
+      'nn': {
+          'token_dim': 768,
+          'nheads': 12,
+          'nlayers': 1,
+          'pair_repr_dim': 256,
+          'dim_cond': 256,
+          't_emb_dim': 256,
+          'feats_pair_cond': ['time_emb_bb_ca', 'time_emb_local_latents'],
+      }
+  }
+  good_tree = {
+      'nn.pair_repr_builder.cond_factory.linear_out': {'weight': np.zeros((256, 512), np.float32)},
+      f'{tpre}.swish_linear.0': {'weight': np.zeros((6144, 768), np.float32)},
+      f'{tpre}.linear_out': {'weight': np.zeros((768, 3072), np.float32)},
+  }
+  rfd4p_conv.validate_shapes(good_tree, cfg)
+
+  bad_pair_cond = {
+      'nn.pair_repr_builder.cond_factory.linear_out': {'weight': np.zeros((256, 511), np.float32)},
   }
   with pytest.raises(ValueError, match='cond_factory'):
-    rfd4p_conv.validate_shapes(bad_tree, cfg)
-  bad_trans = {
-      'nn.transformer_layers.0.transition.transition.linear_out': {'weight': np.zeros((7, 16))},
+    rfd4p_conv.validate_shapes(bad_pair_cond, cfg)
+
+  bad_swiglu_inner = {
+      f'{tpre}.swish_linear.0': {'weight': np.zeros((6144, 768), np.float32)},
+      f'{tpre}.linear_out': {'weight': np.zeros((768, 3071), np.float32)},
   }
   with pytest.raises(ValueError, match='transition'):
-    rfd4p_conv.validate_shapes(bad_trans, cfg)
+    rfd4p_conv.validate_shapes(bad_swiglu_inner, cfg)
+
+
+@pytest.mark.parametrize('explicit_tri_bias', [None, False])
+def test_rfd4p_rejects_inconsistent_to_bias_and_stray_tri_mult_bias(explicit_tri_bias):
+  nn_cfg = {
+      'token_dim': 16,
+      'nheads': 4,
+      'nlayers': 2,
+      'pair_repr_dim': 8,
+      'dim_cond': 8,
+      'update_pair_repr': True,
+      'use_tri_mult': True,
+      'tri_mult_c': 8,
+  }
+  if explicit_tri_bias is not None:
+    nn_cfg['tri_mult_bias'] = explicit_tri_bias
+  cfg = {'nn': nn_cfg}
+
+  missing_layer0_bias = {
+      'nn.transformer_layers.0.mhba.mha.to_qkv': {'weight': np.zeros((48, 16), np.float32)},
+      'nn.transformer_layers.1.mhba.mha.to_qkv': {'weight': np.zeros((48, 16), np.float32)},
+      'nn.transformer_layers.1.mhba.mha.to_bias': {'weight': np.zeros((4, 8), np.float32)},
+  }
+  with pytest.raises(ValueError, match='to_bias'):
+    rfd4p_conv.validate_shapes(missing_layer0_bias, cfg)
+  with pytest.raises(ValueError, match='to_bias'):
+    rfd4p_conv.build_manifest(cfg, missing_layer0_bias)
+
+  stray_tri_bias = {
+      'nn.pair_update_layers.0.tri_mult_out.linear_a_p': {
+          'weight': np.zeros((8, 8), np.float32),
+          'bias': np.zeros((8,), np.float32),
+      },
+      'nn.pair_update_layers.0.tri_mult_out.linear_a_g': {'weight': np.zeros((8, 8), np.float32)},
+      'nn.pair_update_layers.1.tri_mult_out.linear_a_p': {'weight': np.zeros((8, 8), np.float32)},
+  }
+  with pytest.raises(ValueError, match='tri_mult_bias'):
+    rfd4p_conv.validate_shapes(stray_tri_bias, cfg)
+  with pytest.raises(ValueError, match='tri_mult_bias'):
+    rfd4p_conv.build_manifest(cfg, stray_tri_bias)
 
 
 def test_protenix2_converter_delegates_to_protenix2_family():
@@ -224,7 +322,7 @@ def test_protenix2_converter_delegates_to_protenix2_family():
 
 
 # ---------------------------------------------------------------------------
-# 2. BioEmu-2 (BE2-01, BE2-04, BE2-08, BE2-09)
+# 2. BioEmu-2 steering, geometry graph, and paired MSA validation
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('bad_tol', [-0.1, float('nan'), float('inf'), True, '1.0'])
@@ -285,7 +383,7 @@ def test_bioemu2_graph_uses_model_residue_idx_and_paired_msa_validates_query():
 
 
 # ---------------------------------------------------------------------------
-# 3. AlphaFold 2 (BUG-01, BUG-02, BUG-03, BUG-04, BUG-10)
+# 3. AlphaFold 2 template masking, design gradients, MSA clustering, and dedup
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -385,7 +483,7 @@ def test_af2_from_af3_batch_deduplicates_homolog_rows():
 
 
 # ---------------------------------------------------------------------------
-# 4. Boltz-2 / IntelliFold-2 (#2, #4, #5, #8)
+# 4. Boltz-2 & IntelliFold-2 cyclic periods, templates, and unclipped deletions
 # ---------------------------------------------------------------------------
 
 def test_boltz2_cyclic_period_and_template_mapped_without_frame():
@@ -438,7 +536,7 @@ def test_intellifold2_preserves_unclipped_int32_msa_deletions():
 
 
 # ---------------------------------------------------------------------------
-# 5. RF3 / OF3 / OB0 (#01, #08, #09)
+# 5. RoseTTAFold3 / OpenFold3 / OpenBind0 chirality and target_feat DN columns
 # ---------------------------------------------------------------------------
 
 def test_rf3_smiles_chiral_centres_perceived_for_unspecified_tetrahedral():
@@ -461,7 +559,7 @@ def test_of3_rf3_target_feat_449_row_preservation(keep_dn, expected_rows):
 
 
 # ---------------------------------------------------------------------------
-# 6. Chai-1 (#1, #2, #4, #8) & ESMFold2 (F3, C1' fallback, int32 deletions)
+# 6. Chai-1 & ESMFold2 clash thresholds, MSA features, and global confidence
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -596,13 +694,60 @@ def test_monomer_global_iptm_and_ranking_score(model_name, exp_iptm, exp_rank_is
   assert float(meta['ranking_score']) == pytest.approx(expected_rank, abs=1e-5)
 
 
+@pytest.mark.parametrize(
+    'model_name,mask_mode,exp_iptm',
+    [
+        ('chai1', 'valid', 0.75),
+        ('chai1', 'chain_b_unframed', 0.75),
+        ('chai1', 'all_unframed', 0.0),
+        ('rosettafold3', 'valid', 0.75),
+        ('esmfold2_lm600m', 'valid', 0.75),
+        ('alphafold3', 'valid', 0.75),
+    ],
+)
+def test_global_interface_empty_check_multichain_and_masked_frames(model_name, mask_mode, exp_iptm):
+  job = {
+      'name': 'dimer_conf',
+      'modelSeeds': [1],
+      'sequences': [
+          {'protein': {'id': 'A', 'sequence': 'ACDE', 'unpairedMsa': '', 'pairedMsa': '', 'templates': []}},
+          {'protein': {'id': 'B', 'sequence': 'FGHI', 'unpairedMsa': '', 'pairedMsa': '', 'templates': []}},
+      ],
+  }
+  raw = _featurise(job, model_name, buckets=None)
+  if mask_mode == 'chain_b_unframed':
+    fm = np.asarray(raw['frames_mask']).copy()
+    fm[4:] = 0
+    raw['frames_mask'] = fm
+  elif mask_mode == 'all_unframed':
+    raw['frames_mask'] = np.zeros_like(raw['frames_mask'])
+  pad = np.asarray(raw['seq_mask']).shape[0]
+  atoms = np.asarray(raw['pred_dense_atom_mask']).shape
+  pos = np.zeros((1, *atoms, 3), np.float32)
+  pos[0, ..., 0] = np.arange(int(np.prod(atoms)), dtype=np.float32).reshape(atoms) * 5.0
+  res = {
+      'diffusion_samples': {'atom_positions': pos},
+      'predicted_lddt': np.full((1, *atoms), 80.0, np.float32),
+      'full_pae': np.full((1, pad, pad), 2.0, np.float32),
+      'full_pde': np.full((1, pad, pad), 2.0, np.float32),
+      'tmscore_adjusted_pae_global': np.full((1, pad, pad), 0.75, np.float32),
+      'tmscore_adjusted_pae_interface': np.full((1, pad, pad), 0.75, np.float32),
+      'tmscore_adjusted_pae_others': np.full((1, pad, pad), 0.75, np.float32),
+      'distogram': {'contact_probs': np.zeros((pad, pad), np.float32)},
+      '__identifier__': model_name.encode(),
+  }
+  with mock.patch.object(confidences, 'fraction_disordered', return_value=0.0):
+    (out,) = af3_model.Model.get_inference_result(batch=raw, result=res, model_name=model_name)
+  assert float(out.metadata['iptm']) == pytest.approx(exp_iptm, abs=1e-6)
+
+
 # ---------------------------------------------------------------------------
-# 7. Protenix v1/v2 & Mol-1 (R6 #7, #10; R7 #1, #2, #3, #4, #7, #8, #9, #10, #11)
+# 7. Protenix v1/v2 & Mol-1 featurization, MSA, conformer, and template policy
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('model_name', ['protenix1', 'protenix2', 'mol1'])
 def test_protenix_rna_dedup_unknown_chains_free_residues_bonded_cys_and_ligonly(model_name):
-  # R6 #7: RNA unpaired MSA deduplication
+  # RNA unpaired MSA deduplication.
   rna_job = {
       'name': 'px_rna',
       'modelSeeds': [1],
@@ -612,7 +757,7 @@ def test_protenix_rna_dedup_unknown_chains_free_residues_bonded_cys_and_ligonly(
   real = b_rna['seq_mask'].astype(bool)
   assert int(b_rna['msa_mask'][:, real].any(-1).sum()) == 3  # query + paired-dup + 1 unique hit
 
-  # R7 #1 & #3: unknown-only chain retained, free UNK/N/DN and bonded CYS stay 1 token
+  # Unknown-only chain retained; free UNK/N/DN and bonded CYS stay single tokens.
   mix_job = {
       'name': 'px_mix',
       'modelSeeds': [1],
@@ -631,7 +776,7 @@ def test_protenix_rna_dedup_unknown_chains_free_residues_bonded_cys_and_ligonly(
   bonds = np.asarray(evoformer.token_bond_matrix(typed, symmetrize=True))
   assert bonds[1, 11] == 1 and bonds[11, 1] == 1
 
-  # R7 #8: Query MSE becomes MET/SD while MSA/profile preserves authored 'X'
+  # Query MSE becomes MET/SD while MSA/profile preserves authored 'X'.
   mse_job = {
       'name': 'px_mse',
       'modelSeeds': [1],
@@ -651,7 +796,7 @@ def test_protenix_rna_dedup_unknown_chains_free_residues_bonded_cys_and_ligonly(
   assert int(b_mse['aatype'][real][1]) == 12  # MET
   assert int(b_mse['msa'][0, real][1]) == 20  # authored X preserved in MSA
 
-  # R7 #10: NME retains non-OXT heavy atoms; NH2 has no backbone link
+  # NME retains non-OXT heavy atoms; NH2 has no backbone peptide bond.
   nme_job = {
       'name': 'px_nme',
       'modelSeeds': [1],
@@ -687,7 +832,7 @@ def test_protenix_rna_dedup_unknown_chains_free_residues_bonded_cys_and_ligonly(
   typed_nh2 = feat_batch.Batch.from_data_dict(remove_invalidly_typed_feats(b_nh2))
   assert int(np.asarray(evoformer.token_bond_matrix(typed_nh2, symmetrize=True)).sum()) == 0
 
-  # R7 #11: Ligand-only job gets 2 identical UNK rows with zero deletions
+  # Ligand-only job gets 2 identical UNK rows with zero deletions.
   lig_job = {
       'name': 'px_lig',
       'modelSeeds': [1],
@@ -702,19 +847,24 @@ def test_protenix_rna_dedup_unknown_chains_free_residues_bonded_cys_and_ligonly(
 
 
 def test_protenix_uniref_species_conformer_cache_rotation_and_template_policy():
-  # R7 #4: UniRef100 species extraction distinguishes organisms
+  # UniRef100 species extraction stops before '/' or whitespace descriptions.
   msa_obj = msa_module.Msa.from_a3m(
       query_sequence='ACDE',
       chain_poly_type=mmcif_names.PROTEIN_CHAIN,
-      a3m='>query\nACDE\n>UniRef100_A0A001_9606/1-4\nACDF\n>UniRef100_A0A002_10090/1-4\nACDG\n',
+      a3m=(
+          '>query\nACDE\n'
+          '>UniRef100_A0A001_9606 protein A\nACDF\n'
+          '>UniRef100_A0A002_9606 protein B\nACDG\n'
+          '>UniRef100_A0A003_10090/1-4 mouse hit\nACDH\n'
+      ),
       deduplicate=False,
   )
   without_ur = msa_obj.featurize(include_uniref_species=False)['msa_species_identifiers'].tolist()
   with_ur = msa_obj.featurize(include_uniref_species=True)['msa_species_identifiers'].tolist()
-  assert without_ur == [b'', b'', b'']
-  assert with_ur == [b'', b'9606', b'10090']
+  assert without_ur == [b'', b'', b'', b'']
+  assert with_ur == [b'', b'9606', b'9606', b'10090']
 
-  # R7 #9: Cached conformer by res_name + rotated translation `(centered + shift) @ R.T`
+  # Cached conformer per res_name with rotated translation `(centered + shift) @ R.T`.
   rot_job = {
       'name': 'px_rot',
       'modelSeeds': [1],
@@ -732,7 +882,7 @@ def test_protenix_uniref_species_conformer_cache_rotation_and_template_policy():
   d_all = np.array([np.linalg.norm(pos[uid == u][0] - pos[uid == u][1]) for u in np.unique(uid)])
   assert float(d_all.max() - d_all.min()) < 1e-5 and d0 > 1.0
 
-  # R6 #10 & R7 #2/#7: Template <5 atom37 dropped, >=5 kept, MSE -> UNK, kalign fallback works
+  # Template filtering (<5 atom37 dropped, >=5 kept), MSE -> UNK, and kalign fallback.
   four_atoms = [('N', (0, 0, 0)), ('CA', (1.4, 0, 0)), ('C', (2.0, 1.4, 0)), ('O', (1.5, 2.5, 0))]
   five_atoms = four_atoms + [('CB', (1.9, -0.5, 1.2))]
   res_list = [('ALA', four_atoms)] + [('MSE', [])] + [(c, []) for c in ('CYS', 'ASP', 'GLU', 'PHE', 'GLY', 'HIS', 'ILE', 'LYS')]

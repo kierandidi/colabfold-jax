@@ -1623,10 +1623,21 @@ class Model(hk.Module):
         pae_single_mask=global_pae_mask,
         interface=True,
     )
-    empty_global_interface = not (
-        np.asarray(global_pae_mask[:num_tokens, :num_tokens], dtype=bool)
-        & (global_asym_ids[:, None] != global_asym_ids[None, :])
-    ).any()
+    empty_global_interface = False
+    if rf3 or ef2 or chai1:
+      # Check in O(N) whether any valid (row, col) token pair spans two distinct units.
+      row_mask = (
+          live_mask[:num_tokens]
+          if (rf3 or ef2)
+          else np.asarray(batch.frames.mask[:num_tokens], dtype=bool)
+      )
+      row_ids = global_asym_ids[row_mask]
+      col_ids = global_asym_ids[live_mask[:num_tokens]] if (rf3 or ef2) else global_asym_ids
+      empty_global_interface = bool(
+          row_ids.size == 0
+          or col_ids.size == 0
+          or (row_ids.min() == row_ids.max() == col_ids.min() == col_ids.max())
+      )
     if hf3:
       # no interface pair with weight (a monomer, or only frameless partners): 0, not NaN
       iptm = np.nan_to_num(iptm, nan=0.0)

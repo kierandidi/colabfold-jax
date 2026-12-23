@@ -35,7 +35,7 @@ from alphafold3.data.tools import nhmmer
 import numpy as np
 
 
-_UNIREF100_SPECIES_RE = re.compile(r'^UniRef100_[^_]+_([^_/]+)')
+_UNIREF100_SPECIES_RE = re.compile(r'^UniRef100_[^_\s]+_([^_/\s]+)')
 
 
 class Error(Exception):
