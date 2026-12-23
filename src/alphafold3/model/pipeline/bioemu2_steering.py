@@ -165,9 +165,9 @@ class Graph:
     # O3'-P between adjacent nucleotides of a nucleic-acid chain; C-N between
     # adjacent protein residues (whatever their template)
     nucleic_chains = {chain[lo] for lo, _ in residues if mol[lo] in (DNA, RNA)}
+    positions = topo.get('model_residue_idx', res)
     prev = None
     for lo, hi in residues:
-      positions = topo.get('model_residue_idx', res)
       if (prev is not None and chain[prev[0]] == chain[lo]
           and positions[lo] == positions[prev[0]] + 1):
         pa = dict((names[i], i) for i in range(*prev))
@@ -179,7 +179,8 @@ class Graph:
       prev = (lo, hi)
     self.bonds = sorted(bonds)
     # atom labels: (reference residue name, atom name)
-    self.labels, self.residue, self.mol = {}, {}, dict(enumerate(mol.tolist()))
+    self.labels, self.residue, self.model_residue = {}, {}, {}
+    self.mol = dict(enumerate(mol.tolist()))
     self.ordinary_x = set()
     for lo, hi in residues:
       token = int(rtype[lo]) if mol[lo] == PROTEIN else None
@@ -188,6 +189,7 @@ class Graph:
       for i in range(lo, hi):
         self.labels[i] = (TOKEN_NAMES[token] if is_x else name, names[i])
         self.residue[i] = (int(chain[lo]), int(res[lo]))
+        self.model_residue[i] = (int(chain[lo]), int(positions[lo]))
         if is_x:
           self.ordinary_x.add(i)
     nb = collections.defaultdict(set)
@@ -202,7 +204,7 @@ class Graph:
         if self.residue[i] != self.residue[j] and self.residue[i][0] == self.residue[j][0]
         and self.mol[i] == self.mol[j] == PROTEIN
         and {self.labels[i][1], self.labels[j][1]} == {'C', 'N'}
-        and abs(self.residue[i][1] - self.residue[j][1]) == 1}
+        and abs(self.model_residue[i][1] - self.model_residue[j][1]) == 1}
 
   def peptide_following_residue(self, i, j):
     if (min(i, j), max(i, j)) not in self.peptide_edges:
@@ -223,7 +225,7 @@ class Graph:
             and self.mol[i] in (DNA, RNA)
             and {self.labels[i][1], self.labels[j][1]} == {"O3'", 'P'}
             and self.residue[i][0] == self.residue[j][0]
-            and abs(self.residue[i][1] - self.residue[j][1]) == 1)
+            and abs(self.model_residue[i][1] - self.model_residue[j][1]) == 1)
 
   def is_disulfide(self, i, j):
     return self.labels[i] == self.labels[j] == ('CYS', 'SG') and self.mol[i] == self.mol[j] == PROTEIN
@@ -334,6 +336,8 @@ def angle_reference(g, oi, c, ok, tables, pooled):
 
 def geometry_bounds(reference, tolerance, angle=False):
   """compute_geometry_bounds, in float32 as the vendor's torch arithmetic."""
+  if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not math.isfinite(tolerance) or tolerance < 0:
+    raise ValueError(f'sigma_tolerance must be finite and nonnegative, got {tolerance!r}')
   lo, hi, sigma = (tuple(math.radians(v) for v in reference) if angle else reference)
   width = np.float32(sigma) * np.float32(tolerance)
   lower = float(np.float32(lo) - width)

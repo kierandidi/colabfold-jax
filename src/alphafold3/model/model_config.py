@@ -1133,11 +1133,12 @@ MSA_STACK_OUTER_RESIDUAL = ('helixfold3',)
 # starting-node attention reads corr 0.999998 against stock on one block.
 BF16_TRI_ATT_PAIR_BIAS = ('helixfold3',)
 
-# Whose target_feat carries HelixFold3's DNA unknown as two extra trailing
+# Whose target_feat carries a separate DNA unknown as two extra trailing
 # columns (model.hf3_dn_columns): 449 wide, not 447.
 HF3_DN_CLASS = ('helixfold3',)
-# Protenix and both OpenDDE releases use these channels for class 30 (DN).
-PROTENIX_DN_CLASS = PROTENIX_FAMILY + ('opendde',)
+# Protenix, OpenDDE, OpenFold3, OpenBind0 and RoseTTAFold3 carry class 30 (DN)
+# at slot 31 of their remapped MSA table and in trailing target_feat columns.
+PROTENIX_DN_CLASS = PROTENIX_FAMILY + ('opendde', 'openfold3', 'openbind0', 'rosettafold3')
 TARGET_DN_CLASS = HF3_DN_CLASS + PROTENIX_DN_CLASS
 
 # gamma_0 forced to 0 above this many tokens (HelixFold3 diffusion.py:241).

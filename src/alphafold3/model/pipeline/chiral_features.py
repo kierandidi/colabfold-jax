@@ -233,10 +233,11 @@ def _unsanitised_mol(ccd_cif, heavy_only):
 
 @functools.lru_cache(maxsize=64)
 def _smiles_centres(smiles: str):
-  '''_component_centres for a SMILES ligand: its @/@@ centres, named as the featuriser names a SMILES molecule's
-  atoms (features._reference_mol: AddHs, then assign_atom_names_from_graph). RF3's pipeline marks a SMILES ligand's
-  stereocentres as it does a CCD component's (rc-foundry rf3/data/pipelines.py:435; colabfold-cpp 198ac57).'''
+  '''_component_centres for a SMILES ligand: 3D-perceived tetrahedral centres, named as the featuriser names a SMILES
+  molecule's atoms (features._reference_mol: AddHs, then assign_atom_names_from_graph). Explicit @/@@ tags are preserved
+  while unspecified tetrahedral centres are perceived from an embedded 3D conformer, rejecting planar sp2 atoms.'''
   from rdkit import Chem as rd_chem
+  from rdkit.Chem import AllChem as rd_allchem
 
   from alphafold3.data.tools import rdkit_utils
 
@@ -244,7 +245,16 @@ def _smiles_centres(smiles: str):
   if mol is None:
     return ()
   mol = rdkit_utils.assign_atom_names_from_graph(rd_chem.AddHs(mol))
-  return _mol_centres(rd_chem.RemoveHs(mol))
+  embed_params = rd_allchem.ETKDGv3()
+  embed_params.randomSeed = 0
+  cid = rd_allchem.EmbedMolecule(mol, embed_params)
+  if cid < 0:
+    embed_params.useRandomCoords = True
+    cid = rd_allchem.EmbedMolecule(mol, embed_params)
+  if cid >= 0:
+    rd_chem.AssignStereochemistryFrom3D(mol, confId=cid, replaceExistingTags=False)
+    return _mol_centres(rd_chem.RemoveHs(mol))
+  return _mol_centres(rd_chem.RemoveHs(mol), include_unassigned=True)
 
 
 def _mol_centres(mol, include_unassigned=False, aromatic=None):

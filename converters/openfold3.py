@@ -123,22 +123,31 @@ def _pad_element_weights(w: np.ndarray) -> np.ndarray:
     return np.concatenate([w, np.zeros((9,) + w.shape[1:], dtype=w.dtype)], axis=0)
 
 
-def _reorder_target_feat_weights(w: np.ndarray) -> np.ndarray:
-    """Transform target_feat input weights from OF3 layout (449 rows) to AF3 (447 rows).
+def _reorder_target_feat_weights(w: np.ndarray, *, keep_dn: bool = True) -> np.ndarray:
+    """Transform target_feat input weights from OF3 layout (449 rows) to AF3 order.
 
     OF3 input order: [atom_cross_att(384), OF3_aatype(32), OF3_profile(32), del_mean(1)]
     AF3 input order: [AF3_aatype(31),      AF3_profile(31), del_mean(1),    atom_cross_att(384)]
+    When keep_dn=True (default for OF3/OB0), appends the two unknown-DNA rows
+    [restype DN, profile DN] to produce 449 rows matching model.hf3_dn_columns.
 
     For AF3 type a the weight row is taken from OF3 type _AF3_TO_OF3_AATYPE[a].
     Works for 2-D weight matrices (shape 449 × c_out).
     """
     remap = _AF3_TO_OF3_AATYPE
-    return np.concatenate([
+    parts = [
         w[384 + remap],   # aatype  (31 rows from OF3 aatype block at row 384)
         w[416 + remap],   # profile (31 rows from OF3 profile block at row 416)
         w[448:449],       # del_mean (row 448)
         w[0:384],         # atom_cross_att (rows 0-383)
-    ], axis=0)
+    ]
+    if keep_dn:
+        dn = _OF3_UNK_DNA_AATYPE
+        parts.extend([
+            w[384 + dn:385 + dn],  # restype DN
+            w[416 + dn:417 + dn],  # profile DN
+        ])
+    return np.concatenate(parts, axis=0)
 
 
 def _reorder_aatype_weights(w: np.ndarray) -> np.ndarray:

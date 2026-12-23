@@ -490,10 +490,13 @@ class ConfidenceHead(hk.Module):
         pair_act = masked_global_norm(
             pair_act, seq_mask_bool[:, None] & seq_mask_bool[None, :])
         single_act = masked_global_norm(single_act, seq_mask_bool)
-        # RF3's s_inputs is 449 wide where our target_feat is 447; see
-        # masked_global_norm on why the width is passed and what it buys.
-        target_feat, target_feat_absent = masked_global_norm(
-            target_feat, seq_mask_bool, width=449, return_absent=True)
+        # RF3's s_inputs is 449 wide (now carried directly by TARGET_DN_CLASS);
+        # fall back to masked_global_norm absent columns only for 447-wide callers.
+        if target_feat.shape[-1] == 449:
+          target_feat = masked_global_norm(target_feat, seq_mask_bool)
+        else:
+          target_feat, target_feat_absent = masked_global_norm(
+              target_feat, seq_mask_bool, width=449, return_absent=True)
 
       num_residues = seq_mask.shape[0]
       num_pair_channels = pair_act.shape[2]

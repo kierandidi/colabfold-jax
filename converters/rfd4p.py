@@ -223,6 +223,7 @@ def _validate_transformer_block(
   _check_shape(flat, f"{prefix}.cond_factory.linear_out.weight", (c, None))
   if p > 0:
     _check_shape(flat, f"{prefix}.pair_repr_builder.init_repr_factory.linear_out.weight", (p, None))
+    _check_shape(flat, f"{prefix}.pair_repr_builder.cond_factory.linear_out.weight", (c, None))
     _check_shape(flat, f"{prefix}.pair_repr_builder.linear_out.weight", (p, None))
 
   for key in flat:
@@ -256,8 +257,9 @@ def _validate_transformer_block(
       _check_shape(flat, f"{lp}.{sub}.adaln.to_gamma.0.weight", (d, c))
       _check_shape(flat, f"{lp}.{sub}.adaln.to_beta.weight", (d, c))
       _check_shape(flat, f"{lp}.{sub}.scale_output.to_adaln_zero_gamma.0.weight", (d, c))
-    _check_shape(flat, f"{lp}.transition.swish_linear.0.weight", (None, d))
-    _check_shape(flat, f"{lp}.transition.linear_out.weight", (d, None))
+    for tpre in (f"{lp}.transition.transition", f"{lp}.transition"):
+      _check_shape(flat, f"{tpre}.swish_linear.0.weight", (None, d))
+      _check_shape(flat, f"{tpre}.linear_out.weight", (d, None))
     up = f"{prefix}.pair_update_layers.{i}"
     if p > 0:
       _check_shape(flat, f"{up}.layer_norm_in.weight", (d,))
@@ -318,12 +320,25 @@ def validate_shapes(tree: dict[str, dict[str, np.ndarray]], config: dict[str, An
     _check_shape(flat, "autoencoder.decoder.atom_presence_linear.1.weight", (37, dec_d))
 
 
+def _recycle_conditioning_dim(recycle_cfg: dict[str, Any] | None) -> int:
+  if not isinstance(recycle_cfg, dict) or not recycle_cfg.get("enabled", False):
+    return 0
+  if recycle_cfg.get("conditioning_dim") is not None:
+    return int(recycle_cfg["conditioning_dim"])
+  grad = str(recycle_cfg.get("grad", "last"))
+  if grad == "last2":
+    return 2
+  if grad == "all":
+    return int(recycle_cfg.get("training_max_recycles", 1))
+  return 1
+
+
 def _block_manifest(
     block_cfg: dict[str, Any],
     prefix: str,
     flat: dict[str, tuple[int, ...]] | None,
     *,
-    default_norm: str,
+    default_norm: str = "layernorm",
 ) -> dict[str, Any]:
   d = int(block_cfg["token_dim"])
   h = int(block_cfg["nheads"])
@@ -339,6 +354,32 @@ def _block_manifest(
     tri_mult_gate = "sigmoid"
   else:
     tri_mult_gate = "none"
+  raw_pair_write = block_cfg.get("pair_write")
+  pair_write = (
+      str(raw_pair_write)
+      if raw_pair_write is not None
+      else ("sum" if block_cfg.get("update_pair_repr", False) else "none")
+  )
+  raw_tri_bias = block_cfg.get("tri_mult_bias")
+  if raw_tri_bias is not None:
+    tri_mult_bias = bool(raw_tri_bias)
+  elif flat is not None and any(
+      k.startswith(f"{prefix}.pair_update_layers.") and k.endswith(".linear_a_p.weight") for k in flat
+  ):
+    tri_mult_bias = any(
+        k.startswith(f"{prefix}.pair_update_layers.") and k.endswith(".linear_a_p.bias") for k in flat
+    )
+  else:
+    tri_mult_bias = use_tri_mult
+  raw_attn_pair_bias = block_cfg.get("use_attn_pair_bias")
+  if raw_attn_pair_bias is not None:
+    attn_pair_bias = bool(raw_attn_pair_bias)
+  elif flat is not None and any(k.startswith(f"{prefix}.transformer_layers.") for k in flat):
+    attn_pair_bias = any(
+        k.startswith(f"{prefix}.transformer_layers.") and k.endswith(".mhba.mha.to_bias.weight") for k in flat
+    )
+  else:
+    attn_pair_bias = True
   return {
       "dims": {
           "token": d,
@@ -354,12 +395,12 @@ def _block_manifest(
           "norm": _normalise_norm_mode(block_cfg.get("norm_type"), default=default_norm),
           "gate": "sigmoid" if has_gate else "none",
           "tri_mult_gate": tri_mult_gate,
-          "pair_write": str(block_cfg.get("pair_write", "none")),
+          "pair_write": pair_write,
           "qk_norm": bool(block_cfg.get("use_qkln", False)),
-          "attn_pair_bias": bool(block_cfg.get("use_attn_pair_bias", prefix == "nn")),
+          "attn_pair_bias": attn_pair_bias,
           "parallel_mha_transition": bool(block_cfg.get("parallel_mha_transition", False)),
           "use_tri_mult": use_tri_mult,
-          "tri_mult_bias": bool(block_cfg.get("tri_mult_bias", False)),
+          "tri_mult_bias": tri_mult_bias,
           "recycle": bool((block_cfg.get("recycle") or {}).get("enabled", False)),
       },
   }
@@ -385,9 +426,15 @@ def build_manifest(
   meta: dict[str, Any] = {}
 
   if nn_cfg:
-    trunk = _block_manifest(nn_cfg, "nn", flat, default_norm="rmsnorm")
+    trunk = _block_manifest(nn_cfg, "nn", flat, default_norm="layernorm")
     trunk["dims"]["ca"] = int((pf.get("bb_ca") or {}).get("dim", 3))
     trunk["dims"]["latent"] = int((pf.get("local_latents") or {}).get("dim", 32))
+    raw_out_param = nn_cfg.get("output_parameterization")
+    out_param = dict(raw_out_param) if isinstance(raw_out_param, dict) else {}
+    out_param.setdefault("bb_ca", "v")
+    out_param.setdefault("local_latents", "v")
+    trunk["modes"]["output_parameterization"] = out_param
+    trunk["modes"]["recycle_conditioning_dim"] = _recycle_conditioning_dim(nn_cfg.get("recycle"))
     seq_cfg = nn_cfg.get("sequence_readout") or {}
     has_insertion = (
         any(k.startswith("nn.insertion_") for k in flat) if flat is not None else False
@@ -410,7 +457,11 @@ def build_manifest(
         "norm_mode": trunk["modes"]["norm"],
         "gate_mode": trunk["modes"]["gate"],
         "tri_mult_gate": trunk["modes"]["tri_mult_gate"],
+        "tri_mult_bias": trunk["modes"]["tri_mult_bias"],
         "pair_write": trunk["modes"]["pair_write"],
+        "bb_ca_param": out_param["bb_ca"],
+        "local_latents_param": out_param["local_latents"],
+        "recycle_cond_dim": trunk["modes"]["recycle_conditioning_dim"],
     })
 
   ae_manifest: dict[str, Any] = {}
@@ -431,6 +482,8 @@ def build_manifest(
   if dec_cfg:
     dec = _block_manifest(dec_cfg, "autoencoder.decoder", flat, default_norm="layernorm")
     dec["dims"]["n_residue_types"] = int(dec_cfg.get("n_residue_types", ae_root.get("n_residue_types", 147)))
+    raw_abs_coors = dec_cfg.get("abs_coors")
+    dec["modes"]["abs_coors"] = True if raw_abs_coors is None else bool(raw_abs_coors)
     has_atom_presence = (
         any(k.startswith("autoencoder.decoder.atom_presence_linear") for k in flat)
         if flat is not None else True
@@ -449,6 +502,7 @@ def build_manifest(
         "dec_gate_mode": dec["modes"]["gate"],
         "dec_tri_mult_gate": dec["modes"]["tri_mult_gate"],
         "dec_pair_write": dec["modes"]["pair_write"],
+        "abs_coors": dec["modes"]["abs_coors"],
     })
   if ae_manifest:
     manifest["autoencoder"] = ae_manifest

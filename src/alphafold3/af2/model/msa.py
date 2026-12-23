@@ -142,7 +142,7 @@ def st_one_hot(x, axis=-1):
     dtype=x.dtype)
   return jax.lax.stop_gradient(y - x) + x
 
-def nearest_neighbor_clusters(batch, gap_agreement_weight=0.):
+def nearest_neighbor_clusters(batch, gap_agreement_weight=0., is_multimer=True):
   """Assign each extra MSA sequence to its nearest neighbor in sampled MSA."""
 
   # Determine how much weight we assign to each agreement.  In theory, we could
@@ -164,8 +164,16 @@ def nearest_neighbor_clusters(batch, gap_agreement_weight=0.):
   agreement = jnp.einsum('mrc, nrc->nm', extra_one_hot_masked,
                          weights * msa_one_hot_masked)
 
-  cluster_assignment = jax.nn.softmax(1e3 * agreement, axis=0)
-  cluster_assignment *= jnp.einsum('mr, nr->mn', msa_mask, extra_mask)
+  if is_multimer:
+    cluster_assignment = jax.nn.softmax(1e3 * agreement, axis=0)
+    cluster_assignment *= jnp.einsum('mr, nr->mn', msa_mask, extra_mask)
+  else:
+    msa_row_active = jnp.any(msa_mask > 0, axis=-1)
+    masked_agreement = jnp.where(msa_row_active[:, None], agreement, -1e9)
+    assignment_idx = jnp.argmax(masked_agreement, axis=0)
+    extra_row_active = jnp.any(extra_mask > 0, axis=-1).astype(jnp.float32)
+    cluster_assignment = jax.nn.one_hot(assignment_idx, msa_one_hot.shape[0], axis=0)
+    cluster_assignment = cluster_assignment * extra_row_active[None, :]
 
   cluster_count = jnp.sum(cluster_assignment, axis=-1)
   cluster_count += 1.  # We always include the sequence itself.
@@ -286,11 +294,12 @@ def pad_msa_A(batch, alphabet=23):
       A = alphabet - batch[k].shape[-1]
       batch[k] = jnp.pad(batch[k],[[0,0],[0,0],[0,A]])
 
-def make_msa_feats(batch, key, 
+def make_msa_feats(batch, key,
                    num_msa=512, 
                    num_extra_msa=1024,
                    use_mlm=False, mlm_opt=None,
-                   use_cluster_profile=False):
+                   use_cluster_profile=False,
+                   is_multimer=True):
 
   key, sample_key, mask_key = jax.random.split(key,3)
 
@@ -317,7 +326,7 @@ def make_msa_feats(batch, key,
   pad_msa_A(batch)
   # ([extra_]msa) → ([extra_]msa)
 
-  if use_cluster_profile: nearest_neighbor_clusters(batch)
+  if use_cluster_profile: nearest_neighbor_clusters(batch, is_multimer=is_multimer)
   # ([extra_]msa, [extra_]msa_mask, [extra_]deletion_matrix) → (cluster_profile, cluster_deletion_mean)
 
   create_msa_feat(batch)

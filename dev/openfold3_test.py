@@ -177,7 +177,7 @@ class TargetFeatRemapTest(parameterized.TestCase):
   )
   def test_restype_and_profile_rows_are_remapped(self, scope):
     rows = _converted_source_rows(scope)
-    self.assertLen(rows, _AF3_TARGET_FEAT_DIM)
+    self.assertLen(rows, _S_INPUT_DIM)
 
     restype_block = rows[:_NUM_AF3_RESTYPES]
     profile_block = rows[_NUM_AF3_RESTYPES : 2 * _NUM_AF3_RESTYPES]
@@ -189,13 +189,18 @@ class TargetFeatRemapTest(parameterized.TestCase):
         )
         self.assertEqual(_OF3_ALPHABET[restype_src], af3_name)
         self.assertEqual(_OF3_ALPHABET[profile_src], af3_name)
+    # Trailing two rows carry OF3's unknown-DNA ('DN') restype and profile.
+    self.assertEqual(_OF3_ALPHABET[int(rows[-2]) - _ATOM_COND_DIM], 'DN')
+    self.assertEqual(
+        _OF3_ALPHABET[int(rows[-1]) - _ATOM_COND_DIM - _NUM_OF3_RESTYPES], 'DN'
+    )
 
   def test_non_residue_blocks_are_reordered_but_not_permuted(self):
     rows = _converted_source_rows('diffuser/evoformer/single_activations')
     # deletion_mean is the last OF3 row; atom conditioning is OF3 rows 0-383.
     self.assertEqual(rows[2 * _NUM_AF3_RESTYPES], _S_INPUT_DIM - 1)
     np.testing.assert_array_equal(
-        rows[2 * _NUM_AF3_RESTYPES + 1 :], np.arange(_ATOM_COND_DIM)
+        rows[2 * _NUM_AF3_RESTYPES + 1 : -2], np.arange(_ATOM_COND_DIM)
     )
 
 
@@ -334,11 +339,15 @@ class OtherResidueIndexedWeightsTest(parameterized.TestCase):
       rows = params[f'diffuser/confidence_head/~_embed_features/{name}'][
           'weights'
       ][:, 0]
-      self.assertLen(rows, _AF3_TARGET_FEAT_DIM)
+      self.assertLen(rows, _S_INPUT_DIM)
       for af3_idx, af3_name in enumerate(_AF3_ALPHABET):
         with self.subTest(param=name, residue=af3_name):
           src = int(rows[af3_idx]) - _ATOM_COND_DIM
           self.assertEqual(_OF3_ALPHABET[src], af3_name)
+      self.assertEqual(_OF3_ALPHABET[int(rows[-2]) - _ATOM_COND_DIM], 'DN')
+      self.assertEqual(
+          _OF3_ALPHABET[int(rows[-1]) - _ATOM_COND_DIM - _NUM_OF3_RESTYPES], 'DN'
+      )
 
   def test_diffusion_conditioning_features_1d_is_remapped(self):
     """features_1d = [single(384), target_feat(449)] in OF3 order."""
@@ -421,10 +430,10 @@ class PairEmbeddingIndexConventionTest(parameterized.TestCase):
     return s
 
   def _af3_target_feat(self, s: np.ndarray) -> np.ndarray:
-    """The same features in AF3's target_feat block order."""
-    tf = np.zeros((self._NUM_TOKENS, _AF3_TARGET_FEAT_DIM), dtype=np.float32)
+    """The same features in AF3's 449-wide target_feat block order (trailing DN)."""
+    tf = np.zeros((self._NUM_TOKENS, _S_INPUT_DIM), dtype=np.float32)
     atom_cond_start = 2 * _NUM_AF3_RESTYPES + 1
-    tf[:, atom_cond_start:] = s[:, :_ATOM_COND_DIM]
+    tf[:, atom_cond_start : atom_cond_start + _ATOM_COND_DIM] = s[:, :_ATOM_COND_DIM]
     return tf
 
   def _of3_weights(self, c_out: int = 2) -> tuple[np.ndarray, np.ndarray]:

@@ -114,7 +114,7 @@ def blank_features(L: int, N: int = 1, T: int = 1, eN: int = 1) -> dict:
   '''
   return {
       'aatype': np.zeros(L, int),
-      'target_feat': np.zeros((L, 20)),
+      'target_feat': np.zeros((L, 21)),
       'msa_feat': np.zeros((N, L, MSA_FEAT_DIM)),
 
       'seq_mask': np.ones(L),
@@ -301,6 +301,7 @@ def from_af3_batch(batch, num_seq: int = 1, num_templates: int = 1,
   inputs['entity_id'] = np.asarray(tok.entity_id)[:L].astype(float)
 
   aatype = AF3_TO_AF2_AATYPE[np.asarray(tok.aatype)[:L].astype(int)]
+  inputs['unk_mask'] = (aatype == rc.restype_num)
   seq = ''.join(rc.restypes_with_x_and_gap[i] for i in aatype)
 
   tmpl = template_features(batch, L, alphabet=template_alphabet)
@@ -317,23 +318,20 @@ def from_af3_batch(batch, num_seq: int = 1, num_templates: int = 1,
     rows = np.asarray(batch.msa.rows)[:n, :L].astype(int)
     dels = np.asarray(batch.msa.deletion_matrix)[:n, :L].astype(np.float32)
 
-    # Row 0 is the query AF3 inserts, and row 1 is the alignment's OWN query
-    # line when it has one, so the query can appear twice. Both are dropped:
-    # the runner writes the query itself from params['seq'], which is what keeps
-    # prediction and design on one code path.
-    #
-    # This is NOT a general dedupe. A real alignment legitimately contains
-    # further rows identical to the query (1STP has one at index 1403) and they
-    # stay, because they are homologs that happen to match, and dropping them
-    # would quietly reweight the profile. Only the leading duplicate goes.
-    drop = 1
-    if len(rows) > 1 and np.array_equal(rows[1], rows[0]):
-      drop = 2
-    rows, dels = rows[drop:], dels[drop:]
-
+    # Stock AF2 deduplicates identical MSA rows (seen_sequences) while keeping
+    # first-occurrence order; row 0 is the query the runner writes from
+    # params['seq'], so seed `seen` with row 0 and keep unique extra rows.
     if len(rows):
-      inputs['msa_extra'] = AF3_TO_AF2_AATYPE[rows]
-      inputs['deletion_matrix_extra'] = dels
+      seen = {rows[0].tobytes()}
+      keep = []
+      for i in range(1, len(rows)):
+        key_bytes = rows[i].tobytes()
+        if key_bytes not in seen:
+          seen.add(key_bytes)
+          keep.append(i)
+      if keep:
+        inputs['msa_extra'] = AF3_TO_AF2_AATYPE[rows[keep]]
+        inputs['deletion_matrix_extra'] = dels[keep]
 
   return inputs, seq
 

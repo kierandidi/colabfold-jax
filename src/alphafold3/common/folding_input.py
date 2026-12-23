@@ -1165,6 +1165,7 @@ class Input:
   # restraints. Chai/Boltz restraint projections may omit intrinsic peptides.
   bonds_are_topology: bool = False
   residue_type_aliases: tuple[tuple[str, str], ...] = ()
+  authored_msa_sequences: Mapping[str, str] | None = dataclasses.field(default=None, hash=False)
   # Authored labels for host-side addressing/output; model positions may differ.
   residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)
   model_residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(default=None, hash=False)

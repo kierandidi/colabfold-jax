@@ -577,22 +577,44 @@ def get_iptm_xchain(chain_pair_iptm: np.ndarray) -> np.ndarray:
   return iptm_xchain
 
 
+def _has_polymer_pair_clash(struc, *, inclusive: bool) -> float:
+  polymer = ~np.isin(struc.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))
+  coords = np.asarray(struc.coords)[polymer]
+  chains = np.asarray(struc.chain_id)[polymer]
+  valid = np.isfinite(coords).all(axis=-1)
+  coords = coords[valid]
+  chains = chains[valid]
+  ids = list(dict.fromkeys(chains.tolist()))
+  for i, a in enumerate(ids[:-1]):
+    pa = coords[chains == a]
+    if not len(pa):
+      continue
+    for b in ids[i + 1:]:
+      pb = coords[chains == b]
+      if not len(pb):
+        continue
+      n_clash = float((np.linalg.norm(pa[None] - pb[:, None], axis=-1) < 1.1).sum())
+      ratio = n_clash / min(len(pa), len(pb))
+      if inclusive:
+        if n_clash >= 100 or ratio >= 0.5:
+          return 1.0
+      elif n_clash > 100 or ratio > 0.5:
+        return 1.0
+  return 0.0
+
+
 def has_clash_helixfold3(struc) -> float:
   """HelixFold3's clash test (helixfold/model/utils.py get_has_clash): over POLYMER atoms only,
   a pair of chains clashes when more than 100 atom PAIRS sit closer than 1.1 A, or more than
   half of the smaller chain's atom count; one polymer chain never clashes."""
-  polymer = ~np.isin(struc.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))
-  coords = np.asarray(struc.coords)[polymer]
-  chains = np.asarray(struc.chain_id)[polymer]
-  ids = list(dict.fromkeys(chains.tolist()))
-  for i, a in enumerate(ids[:-1]):
-    pa = coords[chains == a]
-    for b in ids[i + 1:]:
-      pb = coords[chains == b]
-      n_clash = float((np.linalg.norm(pa[None] - pb[:, None], axis=-1) < 1.1).sum())
-      if n_clash > 100 or n_clash / min(len(pa), len(pb)) > 0.5:
-        return 1.0
-  return 0.0
+  return _has_polymer_pair_clash(struc, inclusive=False)
+
+
+def has_clash_chai1(struc) -> float:
+  """Chai-1's clash test (chai_lab/ranking/clashes.py): over POLYMER atoms only,
+  a pair of chains clashes when at least 100 atom PAIRS sit closer than 1.1 A, or at least
+  half of the smaller chain's atom count; one polymer chain never clashes."""
+  return _has_polymer_pair_clash(struc, inclusive=True)
 
 
 def predicted_tm_score(

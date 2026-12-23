@@ -271,6 +271,11 @@ class WholePdbPipeline:
     keep_modified_nucleotide_op3: bool = False
     augment_ref_pos: bool = True
     pair_homomer_msa: bool = False
+    clip_msa_deletions: bool = True
+    nucleic_c1_prime_fallback: bool = False
+    keep_unknown_sequence_chains: bool = False
+    uniref_species_ids: bool = False
+    cache_conformer_by_res_name: bool = False
 
   def __init__(self, *, config: Config):
     """Initializes WholePdb data pipeline.
@@ -336,7 +341,7 @@ class WholePdbPipeline:
         struct,
         ccd=ccd,
         drop_non_standard_atoms=True,
-        drop_missing_sequence=True,
+        drop_missing_sequence=not self._config.keep_unknown_sequence_chains,
         filter_waters=True,
         filter_hydrogens=True,
         filter_leaving_atoms=self._config.drop_ligand_leaving_atoms,
@@ -502,6 +507,8 @@ class WholePdbPipeline:
         query_sequence_by_chain_id=query_sequence_by_chain_id,
         msa_pairing_chain_ids=msa_pairing_chain_ids,
         pair_homomer_msa=self._config.pair_homomer_msa,
+        clip_deletions=self._config.clip_msa_deletions,
+        uniref_species_ids=self._config.uniref_species_ids,
     )
 
     # Create template features
@@ -528,6 +535,7 @@ class WholePdbPipeline:
             conformer_max_iterations=conformer_max_iterations,
             ligand_ligand_bonds=ligand_ligand_bonds,
             augment_ref_pos=self._config.augment_ref_pos,
+            cache_conformer_by_res_name=self._config.cache_conformer_by_res_name,
         )
     )
     deterministic_ref_structure = None
@@ -575,6 +583,7 @@ class WholePdbPipeline:
         ccd=ccd,
         padding_shapes=padding_shapes,
         logging_name=logging_name,
+        nucleic_c1_prime_fallback=self._config.nucleic_c1_prime_fallback,
     )
 
     # Frame construction.
@@ -684,6 +693,11 @@ class WholePdbPipeline:
       for chain in set(chains.tolist()):
         sel = chains == chain
         ids = sorted(set(res_ids[sel].tolist()))
+        if INNER_TERMINAL_ATOMS == 'protenix' and len(ids) >= 2 and bool(protein[sel].any()):
+          last_names = set(res_names[sel & (res_ids == ids[-1])].tolist())
+          if last_names == {'NME'}:
+            # Protenix adds the NME cap link after polymer_bonds leaving-atom removal, so the preceding residue keeps OXT.
+            ccd_leaving[(chain, ids[-2])] = ccd_leaving.get((chain, ids[-2]), set()) | {'!OXT'}
         for r, name, prot in set(zip(res_ids[sel].tolist(), res_names[sel].tolist(), protein[sel].tolist())):
           if INNER_TERMINAL_ATOMS is True:
             # a polymer residue keeps OXT only at its chain's end and OP3 only at its start, modified ones too
@@ -736,8 +750,11 @@ class WholePdbPipeline:
         random_seed=random_seed,
         ccd_leaving=ccd_leaving,
         bond_leaving_atoms=bond_leaving_atoms,
-        query_sequence_by_chain_id={c.id: c._sequence for c in fold_input.protein_chains}
-            if fold_input.residue_type_aliases else None,
+        query_sequence_by_chain_id=(
+            ({c.id: c._sequence for c in fold_input.protein_chains}
+             if fold_input.residue_type_aliases else {})
+            | dict(fold_input.authored_msa_sequences or {})
+        ) or None,
         # a chain the model's own featuriser reads as a ligand does not decide pairing
         msa_pairing_chain_ids=[c.id for c in fold_input.protein_chains if getattr(c, 'decides_msa_pairing', True)],
         entity_aliases=features.equivalent_residue_aliases(fold_input.residue_type_aliases, ccd),

@@ -134,8 +134,12 @@ def load_potentials(path):
     for need in REQUIRED.get(kind, ()):
       if need not in params:
         raise ValueError(f'{path}: {kind} needs parameters[{need!r}]')
-    if kind in ('BondLengthPotential', 'BondAnglePotential') and 'sigma_tolerance' not in entry:
-      raise ValueError(f'{path}: {kind} needs sigma_tolerance')
+    if kind in ('BondLengthPotential', 'BondAnglePotential'):
+      if 'sigma_tolerance' not in entry:
+        raise ValueError(f'{path}: {kind} needs sigma_tolerance')
+      tol = entry['sigma_tolerance']
+      if isinstance(tol, bool) or not isinstance(tol, (int, float)) or not math.isfinite(tol) or tol < 0:
+        raise ValueError(f'{path}: {kind} sigma_tolerance must be finite and nonnegative, got {tol!r}')
     if set(entry) - {'sigma_tolerance'}:
       raise ValueError(f'{path}: {kind} takes no {sorted(set(entry) - {"sigma_tolerance"})}')
     specs.append((kind, params, entry))
@@ -418,17 +422,30 @@ def _random_rotations(key, n):
 
 
 def grouped_softmax(logw, group):
-  g = logw.reshape(-1, group)
-  return jax.nn.softmax(g, axis=-1).reshape(-1)
+  p = logw.shape[0]
+  n_groups = (p + group - 1) // group
+  pad = n_groups * group - p
+  if pad:
+    logw = jnp.pad(logw, (0, pad), constant_values=-jnp.inf)
+  g = logw.reshape(n_groups, group)
+  return jax.nn.softmax(g, axis=-1).reshape(-1)[:p]
 
 
 def systematic_resample(w, group, u):
   """systematic_resample with one uniform per group (`u`, shape (groups,))."""
-  g = w.reshape(-1, group)
-  pos = (jnp.arange(group)[None] + u[:, None]) / group
+  p = w.shape[0]
+  n_groups = (p + group - 1) // group
+  pad = n_groups * group - p
+  if pad:
+    w = jnp.pad(w, (0, pad), constant_values=0.0)
+  g = w.reshape(n_groups, group)
+  sizes = jnp.full((n_groups, 1), group, dtype=jnp.int32)
+  if pad:
+    sizes = sizes.at[-1, 0].set(group - pad)
+  pos = (jnp.arange(group)[None] + u[:, None]) / sizes
   idx = jax.vmap(jnp.searchsorted)(jnp.cumsum(g, -1), pos)
-  idx = jnp.minimum(idx, group - 1)
-  return (idx + jnp.arange(g.shape[0])[:, None] * group).reshape(-1)
+  idx = jnp.minimum(idx, sizes - 1)
+  return (idx + jnp.arange(n_groups)[:, None] * group).reshape(-1)[:p]
 
 
 def _step_draws(key, inj, k, n, shape):
@@ -547,7 +564,7 @@ def steered_sample(denoise, tables, mask, num_particles, key, *, num_steps=200, 
       return x0 + upd, upd * (-step_scale * (x_['s_t'] - x_['t_hat']) / jnp.maximum(x_['t_hat'], 1e-12))
     x0, sgu = jax.lax.cond(x_['gd'], guide, lambda _: (x0, sgu), None)
 
-    u = _uniform(key, x_.get('inj'), x_['uniform_index'], P // group)
+    u = _uniform(key, x_.get('inj'), x_['uniform_index'], (P + group - 1) // group)
     idx = jnp.where(x_['resample'], systematic_resample(w, group, u), jnp.arange(P))
     if TRACE is not None:
       jax.debug.callback(lambda *a: TRACE.append([np.asarray(v) for v in a]),
@@ -681,12 +698,18 @@ def fkc_sample(denoise, tables, mask, num_particles, key, *, num_steps=200, gamm
     finite = finite & jnp.isfinite(logw).all()
     bad = jnp.where((bad < 0) & ~finite, x_['k'], bad)
     w = grouped_softmax(logw, group)
+    n_groups = (P + group - 1) // group
     if ess_threshold is not None:
-      g = w.reshape(-1, group)
-      do = (jnp.min(1.0 / (group * jnp.square(g).sum(-1))) < ess_threshold) | (x_['last'] > 0)
+      pad = n_groups * group - P
+      w_pad = jnp.pad(w, (0, pad), constant_values=0.0) if pad else w
+      g = w_pad.reshape(n_groups, group)
+      sizes = jnp.full((n_groups,), group, dtype=w.dtype)
+      if pad:
+        sizes = sizes.at[-1].set(group - pad)
+      do = (jnp.min(1.0 / (sizes * jnp.square(g).sum(-1))) < ess_threshold) | (x_['last'] > 0)
     else:
       do = x_['fixed'] > 0
-    u_ = _uniform(key, x_.get('inj'), x_['k'], P // group)
+    u_ = _uniform(key, x_.get('inj'), x_['k'], n_groups)
     idx = jnp.where(do, systematic_resample(w, group, u_), jnp.arange(P))
     nxt = nxt[idx]
     if comp is not None:

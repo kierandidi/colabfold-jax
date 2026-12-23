@@ -472,12 +472,7 @@ def _upgrade_esmfold2_class_rows(model_dir, params) -> None:
 # Scopes a model's graph builds that an OLDER blob of it lacks. Without this a
 # stale cached blob fails deep inside haiku ("Unable to retrieve parameter")
 # with nothing saying the fix is to fetch the blob again.
-_REQUIRED_SCOPES = {
-    # 2026-10-19: RF3's confidence pair needs the two s_inputs rows our 447-wide
-    # target_feat drops (confidence_head.masked_global_norm).
-    'rosettafold3': ('diffuser/confidence_head/~_embed_features/'
-                     'left_target_feat_project_absent',),
-}
+_REQUIRED_SCOPES = {}
 
 
 def _check_required_scopes(model_dir, params) -> None:

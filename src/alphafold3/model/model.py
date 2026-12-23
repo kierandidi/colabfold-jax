@@ -1595,20 +1595,38 @@ class Model(hk.Module):
           result, pred_structure, num_tokens, chain_ids, res_ids)
       return
 
+    rf3 = model_name == 'rosettafold3'
+    ef2 = model_name in model_config.ESMFOLD2_FAMILY
+    chai1 = model_name == 'chai1'
+    live_mask = np.asarray(batch.token_features.mask, dtype=bool)
+    # RF3 and ESMFold2 retain every real token as an anchor for global pTM/ipTM
+    # (ignoring frame validity while preserving padding exclusion); RF3's global
+    # ipTM also uses its model unit partition (asym_id), keeping output_asym_ids
+    # for labeled per-chain tables below.
+    global_pae_mask = (
+        live_mask[:, None] & live_mask[None, :] if (rf3 or ef2) else pae_single_mask
+    )
+    global_asym_ids = (
+        np.asarray(batch.token_features.asym_id)[:num_tokens] if rf3 else output_asym_ids
+    )
     ptm = _compute_ptm(
         result=result,
         num_tokens=num_tokens,
-        asym_id=output_asym_ids,
-        pae_single_mask=pae_single_mask,
+        asym_id=global_asym_ids,
+        pae_single_mask=global_pae_mask,
         interface=False,
     )
     iptm = _compute_ptm(
         result=result,
         num_tokens=num_tokens,
-        asym_id=output_asym_ids,
-        pae_single_mask=pae_single_mask,
+        asym_id=global_asym_ids,
+        pae_single_mask=global_pae_mask,
         interface=True,
     )
+    empty_global_interface = not (
+        np.asarray(global_pae_mask[:num_tokens, :num_tokens], dtype=bool)
+        & (global_asym_ids[:, None] != global_asym_ids[None, :])
+    ).any()
     if hf3:
       # no interface pair with weight (a monomer, or only frameless partners): 0, not NaN
       iptm = np.nan_to_num(iptm, nan=0.0)
@@ -1623,21 +1641,25 @@ class Model(hk.Module):
           np.asarray(result['tmscore_adjusted_pae_global'])[:, :num_tokens, :num_tokens],
           np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
           np.asarray(output_asym_ids))
-    if model_name == 'chai1' and 'tmscore_adjusted_pae_others' in result and len(np.unique(output_asym_ids)) > 1:
+    if chai1 and 'tmscore_adjusted_pae_others' in result and not empty_global_interface:
       # chai-lab's ipTM (ranking/ptm.py interface_ptm): d0 from the tokens outside the anchor's chain; the chain-level
       # scores below keep AF3's definition
       iptm = confidences.chai_iptm(
           np.asarray(result['tmscore_adjusted_pae_others'])[:, :num_tokens, :num_tokens],
           np.asarray(batch.frames.mask)[:num_tokens],  # pyrefly: ignore[missing-attribute]
           np.asarray(output_asym_ids))
+    if (rf3 or ef2 or chai1) and empty_global_interface:
+      # Stock RF3, ESMFold2, and Chai-1 define 0.0 for an empty global interface
+      # selection while keeping non-finite values visible on nonempty selections.
+      iptm = np.zeros_like(iptm)
     ptm_iptm_average = 0.8 * iptm + 0.2 * ptm
 
-    if len(np.unique(output_asym_ids)) > 1:
-      # There is more than one chain, hence interface pTM (i.e. ipTM) defined,
-      # so use it.
+    if chai1 or len(np.unique(global_asym_ids)) > 1:
+      # Chai-1 always weights 0.8 * ipTM + 0.2 * pTM (even for monomers, where ipTM=0).
+      # Other models use the weighted average when more than one chain/unit exists.
       ranking_confidence = ptm_iptm_average
     else:
-      # There is only one chain, hence ipTM=NaN, so use just pTM.
+      # There is only one chain, hence no interface, so use just pTM.
       ranking_confidence = ptm
 
     contact_probs = result['distogram']['contact_probs']
@@ -1709,9 +1731,14 @@ class Model(hk.Module):
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=min(len(pred_structures), 32)
     ) as executor:
-      # helixfold3 and the protenix family flag a clash the same way: polymer chain pairs only
-      has_clash = list(executor.map(
-          confidences.has_clash_helixfold3 if hf3 or px else confidences.has_clash, pred_structures))
+      # helixfold3, protenix, and chai-1 flag clashes over polymer chain pairs only
+      # (chai-1 uses inclusive >= 100 / >= 0.5 thresholds)
+      clash_fn = (
+          confidences.has_clash_chai1 if chai1 else
+          confidences.has_clash_helixfold3 if hf3 or px else
+          confidences.has_clash
+      )
+      has_clash = list(executor.map(clash_fn, pred_structures))
       fraction_disordered = list(
           executor.map(confidences.fraction_disordered, pred_structures)
       )
@@ -1728,11 +1755,11 @@ class Model(hk.Module):
       ranking_score = (
           # helixfold3's ranking_confidence (helixfold/model/utils.py)
           0.8 * iptm[idx] + 0.2 * ptm[idx] - 1.0 * has_clash[idx] if hf3 else
-          # the protenix family's: its disorder term is hard-coded 0
-          0.8 * iptm[idx] + 0.2 * ptm[idx] - 100.0 * has_clash[idx] if px else
+          # protenix family and chai-1: 0.8 * ipTM + 0.2 * pTM - 100 * has_clash (no disorder bonus)
+          0.8 * iptm[idx] + 0.2 * ptm[idx] - 100.0 * has_clash[idx] if (px or chai1) else
           confidences.get_ranking_score(
               ptm=ptm[idx],
-              iptm=iptm[idx],
+              iptm=np.nan if ((rf3 or ef2) and empty_global_interface) else iptm[idx],
               fraction_disordered_=fraction_disordered[idx],
               has_clash_=has_clash[idx],
           ))
