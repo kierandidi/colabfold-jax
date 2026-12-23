@@ -169,7 +169,9 @@ class AF2ModelRunner:
       key = jax.random.PRNGKey(0)
     return self._runner.apply(
         params, {**inputs, 'opt': full_opt}, key, model_params=model_params,
-        on_recycle=on_recycle)
+        on_recycle=on_recycle,
+        native_multimer_rng=(self._spec.name == 'af2_multimer' and
+                             soft_seq is None and not self._use_dropout))
 
   @property
   def num_param_sets(self) -> int:

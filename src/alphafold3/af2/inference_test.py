@@ -1,11 +1,57 @@
-"""AF2 confidence output retains chain axes without fabricating pair scores."""
+"""AF2 inference, seeded MSA features and per-chain confidence outputs."""
 from types import SimpleNamespace
 
+import jax
 import numpy as np
 import pytest
 
-from alphafold3.af2 import inference
+from alphafold3.af2 import inference, runner
+from alphafold3.af2.model import msa
 from alphafold3.model import confidences, model_registry
+
+
+@pytest.mark.parametrize(('num_recycles', 'sampling_keys', 'masked_indices'), [
+    (0, [(2960338688, 3619941692)], [(8, 20, 22, 26, 30)]),
+    (3, [(2780117661, 950772651), (194216165, 3880610208),
+         (593775746, 2435627973), (3662210842, 4140919803)],
+     [(8, 20, 21, 25, 29), (2, 11, 19, 22, 30, 36),
+      (15, 20, 24, 25, 27, 39), (4, 6)]),
+])
+def test_multimer_inference_uses_native_msa_draws(
+    monkeypatch, num_recycles, sampling_keys, masked_indices):
+  """Captured from DeepMind c77e5d2 modules_multimer.AlphaFold at seed 1.
+
+  The final pass uses the key remaining after recycling. Comparing just the
+  last pass, or supplying identical keys to both MSA builders, misses a
+  different random draw in the first three passes.
+  """
+  sequence = 'NLYIQWLKDGGPSSGRPPPS' * 2  # linear_protein_dimer
+  inputs = inference.af2_features.blank_features(len(sequence))
+  monkeypatch.setattr(inference.af2_features, 'from_af3_batch',
+                      lambda *args, **kwargs: (inputs, sequence))
+  monkeypatch.setattr(runner, 'load_params', lambda *args, **kwargs: [{}])
+  monkeypatch.delenv('AF2_MLM', raising=False)
+  predictor = inference.AF2ModelRunner(
+      model_registry.get('af2_multimer'), device=None, model_dir='/unused',
+      num_recycles=num_recycles, use_bfloat16=False)
+  observed_keys, observed_masks = [], []
+  sample = msa.sample_msa
+
+  def sample_msa(key, batch, max_seq):
+    observed_keys.append(tuple(np.asarray(key)))
+    return sample(key, batch, max_seq)
+
+  def observe(params, key, batch):
+    del params, key
+    observed_masks.append(tuple(np.flatnonzero(batch['bert_mask'][0])))
+    return {'prev': batch['prev']}
+
+  monkeypatch.setattr(msa, 'sample_msa', sample_msa)
+  monkeypatch.setattr(predictor._runner._runner, 'apply', observe)
+  with jax.threefry_partitionable(True):
+    predictor.forward(None, key=jax.random.PRNGKey(1))
+  assert observed_keys == sampling_keys
+  assert observed_masks == masked_indices
 
 
 @pytest.mark.parametrize('model', ['af2_ptm', 'af2_multimer'])
