@@ -126,8 +126,9 @@ OPENDDE_SETTINGS = (
 # 12 -> 16 heads (dims stay 32); the MSA module's pair-weighted averaging stays 8 heads, the template stack 2. The
 # constraint embedder (one more tensor) adds nothing to a fold without distance constraints.
 OPENDDE_V2_SETTINGS = (
-    # Keep default chunks through 2048 tokens; bound wide FP32 structural tensors above it.
-    ('global_config.pair_transition_shard_spec', ((2048, None), (None, 512))),
+    # At 1927 residues the unsharded confidence transition needs a single
+    # 56.66 GiB FP32 intermediate (N x N x 4096), before structural expansion.
+    ('global_config.pair_transition_shard_spec', ((1024, None), (None, 128))),
     ('global_config.pair_attention_chunk_size', ((1536, 128), (2048, 32), (None, 8))),
     ('evoformer.pair_channel', 512),
     ('evoformer.seq_channel', 512),

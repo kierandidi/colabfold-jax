@@ -18,6 +18,7 @@ The role ids follow OpenDDE's STRUCTURAL_TOKEN_ROLES:
 
 from . import featurization  # noqa: F401  (kept for parity with sibling modules)
 from ..components import haiku_modules as hm
+from ..components import mapping
 import haiku as hk
 import jax
 import jax.numpy as jnp
@@ -29,12 +30,49 @@ _SIDECHAIN_ROLE = 2           # protein_sc
 _BASE_ROLES = (4, 6)          # dna_base, rna_base
 
 
-def _embed(table_name, n, c, idx):
+def _embed(table_name, n, c, idx, dtype=None):
   """Learned embedding lookup: a (n, c) table indexed by integer idx."""
   table = hk.get_parameter(
       table_name, shape=[n, c], dtype=jnp.float32,
       init=hk.initializers.Constant(0.0))
+  if dtype is not None:
+    table = table.astype(dtype)
   return table[idx]
+
+
+def _projection_rows(tokens, channels):
+  # OpenDDE v2, 3456 tokens: each unsharded activation is 11.39 GiB (bf16) / 22.78 GiB (fp32).
+  return 64 if tokens * tokens * channels > 1024 * 1024 * 512 else None
+
+
+def _project_pairs(z_res, parent, role, weights, shard_size, biases=None):
+  """Gather only the parent rows needed for this part of the role projection."""
+  dtype = z_res.dtype
+  weights = weights.astype(dtype)
+  tables, feats = biases if biases is not None else ((), ())
+  tables = tuple(t.astype(dtype) for t in tables)
+
+  def project_rows(parents, roles, *feat_rows):
+    z = z_res[parents][:, parent]
+    idx = roles[:, None] * N_ROLES + role[None, :]
+    present = jnp.zeros((N_ROLES * N_ROLES,), bool).at[idx].set(True)
+    zero = jnp.zeros((), dtype)
+
+    def accumulate(k, delta):
+      # The masks are disjoint. Masking before the linear keeps the compiler
+      # from materialising every role pair's projection simultaneously.
+      def project(d):
+        zk = jnp.where((idx == k)[..., None], z, zero)
+        return d + jnp.einsum('ijc,cd->ijd', zk, weights[k])
+      return jax.lax.cond(present[k], project, lambda d: d, delta)
+
+    out = z + jax.lax.fori_loop(
+        0, N_ROLES * N_ROLES, accumulate, jnp.zeros_like(z))
+    for tab, feat in zip(tables, feat_rows):
+      out = out + tab[feat.astype(jnp.int32)]
+    return out
+
+  return mapping.sharded_apply(project_rows, shard_size)(parent, role, *feats)
 
 
 class StructuralTokenExpander(hk.Module):
@@ -55,7 +93,8 @@ class StructuralTokenExpander(hk.Module):
   def _single(self, s_inputs_res, s_res, parent, role):
     # s_inputs_struct = s_inputs_res[parent] + role_emb(role)
     s_inputs_struct = s_inputs_res[parent] + _embed(
-        'single_input_role_embedding', N_ROLES, self.c_s_inputs, role)
+        'single_input_role_embedding', N_ROLES, self.c_s_inputs, role,
+        dtype=s_inputs_res.dtype)
     # s_struct = s_parent + split_mlp(s_parent) + role_emb(role)
     s_parent = s_res[parent]
     h = hm.LayerNorm(name='single_split_norm')(s_parent)
@@ -63,7 +102,8 @@ class StructuralTokenExpander(hk.Module):
     h = jax.nn.silu(h)
     h = hm.Linear(self.c_s, initializer=self.global_config.final_init,
                   name='single_split_2')(h)
-    s_struct = s_parent + h + _embed('single_role_embedding', N_ROLES, self.c_s, role)
+    s_struct = s_parent + h + _embed(
+        'single_role_embedding', N_ROLES, self.c_s, role, dtype=s_parent.dtype)
     return s_inputs_struct, s_struct
 
   def _pair_features(self, batch_struct, parent, role):
@@ -103,40 +143,32 @@ class StructuralTokenExpander(hk.Module):
             'next_bb': next_bb, 'role_pair_type': rpt}
 
   def _pair(self, z_res, parent, role, pf):
-    z_parent = z_res[parent][:, parent]                      # (S, S, c_z)
-
-    # Per-(role_i, role_j) linear projection: 49 matrices selected by role pair.
-    # delta[i,j] = z[i,j] @ W[role_pair(i,j)]. Computed as a rolled fori_loop that
-    # masks z to the k-th role pair BEFORE projecting and accumulates -- identical to
-    # the select form (disjoint masks; a zeroed row projects to zero) but keeps only ONE
-    # (S,S,c_z) projection live at a time. The naive unrolled `where(role==k, z@W[k], .)`
-    # let XLA fuse all 49 projections into one select_n, blowing up peak memory ~49x
-    # (the opendde structural-token OOM at S~512).
-    W = hk.get_parameter(
+    weights = hk.get_parameter(
         'pair_block_proj', shape=[N_ROLES * N_ROLES, self.c_z, self.c_z],
         dtype=jnp.float32, init=hk.initializers.Constant(0.0))
-    role_pair_idx = role[:, None] * N_ROLES + role[None, :]  # (S, S)
-
-    # a protein uses 4 of the 49 role pairs; the absent ones would only add exact zeros
-    present = jnp.zeros((N_ROLES * N_ROLES,), bool).at[role_pair_idx].set(True)
-
-    def _accum(k, delta):
-      def project(delta):
-        zk = jnp.where((role_pair_idx == k)[..., None], z_parent, 0.0)
-        return delta + jnp.einsum('ijc,cd->ijd', zk, W[k])
-      return jax.lax.cond(present[k], project, lambda d: d, delta)
-
-    delta = jax.lax.fori_loop(
-        0, N_ROLES * N_ROLES, _accum, jnp.zeros_like(z_parent))
-    z_struct = z_parent + delta
-
-    # Learned pair init bias from structural relationships.
-    z_struct = z_struct + _embed('same_parent_embedding', 2, self.c_z, pf['same_parent'].astype(jnp.int32))
-    z_struct = z_struct + _embed('same_residue_twin_embedding', 2, self.c_z, pf['twin'].astype(jnp.int32))
-    z_struct = z_struct + _embed('prev_bb_chain_embedding', 2, self.c_z, pf['prev_bb'].astype(jnp.int32))
-    z_struct = z_struct + _embed('next_bb_chain_embedding', 2, self.c_z, pf['next_bb'].astype(jnp.int32))
-    z_struct = z_struct + _embed('role_pair_type_embedding', 8, self.c_z, pf['role_pair_type'])
-    return z_struct
+    # Fetch the 5 learned structural-pair bias tables once and sum them inside
+    # the sharded row loop so five unsharded (S, S, c_z) tables are never live.
+    tables = tuple(
+        hk.get_parameter(nm, shape=[n, self.c_z], dtype=jnp.float32,
+                         init=hk.initializers.Constant(0.0))
+        for nm, n in (
+            ('same_parent_embedding', 2),
+            ('same_residue_twin_embedding', 2),
+            ('prev_bb_chain_embedding', 2),
+            ('next_bb_chain_embedding', 2),
+            ('role_pair_type_embedding', 8),
+        )
+    )
+    feats = (
+        pf['same_parent'],
+        pf['twin'],
+        pf['prev_bb'],
+        pf['next_bb'],
+        pf['role_pair_type'],
+    )
+    return _project_pairs(
+        z_res, parent, role, weights, _projection_rows(parent.shape[0], self.c_z),
+        biases=(tables, feats))
 
   def _attn_bias(self, pf):
     def scalar(nm):
