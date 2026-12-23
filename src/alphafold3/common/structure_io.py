@@ -130,12 +130,18 @@ def _validate_coordinate_categories(block):
     category = block.get(name)
     if category is None:
       continue
-    indices = category['idx0'].as_array(int)
+    # Biotite fills masked numeric fields with zero by default. Atom 0,
+    # group 0 and coordinate 0 are all meaningful in these categories.
+    indices = category['idx0'].as_array(int, masked_value=-1)
     if ((indices < 0).any() or (indices >= sites.row_count).any()
         or len(np.unique(indices)) != len(indices)):
       raise ValueError('Ambiguous atom indices in coordinate annotation')
-    if name == 'condition_coordinate_1_atom':
-      values = np.column_stack([category[f'val{i}'].as_array(float) for i in range(3)])
+    if name == 'condition_CoordinateGroup_1_atom':
+      if (category['val'].as_array(int, masked_value=-2) < -1).any():
+        raise ValueError('Missing or invalid coordinate group')
+    elif name == 'condition_coordinate_1_atom':
+      values = np.column_stack([
+          category[f'val{i}'].as_array(float, masked_value=np.nan) for i in range(3)])
       finite = np.isfinite(values).all(axis=1)
       if not np.all(finite | np.isnan(values).all(axis=1)):
         raise ValueError('Partially defined coordinate annotation')

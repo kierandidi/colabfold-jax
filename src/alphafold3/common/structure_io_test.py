@@ -277,6 +277,48 @@ def test_published_references_and_complete_ccd(tmp_path, suffix):
   assert 'NAG' in parsed.cif_block['chem_comp_atom']['comp_id'].as_array(str)
 
 
+@pytest.mark.parametrize('suffix', ['.cif', '.bcif'])
+@pytest.mark.parametrize('mask', [1, 2], ids=['inapplicable', 'unknown'])
+@pytest.mark.parametrize('field', [
+    'index', 'group', 'partial', 'unset', 'internal', 'fallback', 'origin',
+])
+def test_masked_template_fields(tmp_path, suffix, mask, field):
+  _, path = _source(tmp_path, suffix)
+  cif = read_any(path)
+  category = type(cif.block['atom_site'])
+  column = type(cif.block['atom_site']['id'])
+
+  def scalar(value, missing=False):
+    return column([value], mask=[mask if missing else 0])
+
+  # Atom 0 and (0, 0, 0) are valid. A missing value must not select either.
+  internal = field in ('internal', 'fallback')
+  if internal or field == 'group':
+    cif.block['condition_CoordinateGroup_1_atom'] = category({
+        'idx0': [0], 'val': scalar(7 if internal else 0, field == 'group')})
+  kind = 'InternalCoordinate' if internal else 'coordinate'
+  cif.block[f'condition_{kind}_1_atom'] = category({
+      'idx0': scalar(0, field == 'index'),
+      **{f'val{i}': scalar(0., field in ('unset', 'fallback') or
+                           (i == 1 and field in ('partial', 'internal')))
+         for i in range(3)}})
+  cif.write(path)
+  if field in ('index', 'group', 'partial', 'internal'):
+    with pytest.raises(ValueError, match='indices|group|Partially|incomplete'):
+      annotated_cif.annotated_cif_to_input(path)
+    return
+  templates = annotated_cif.annotated_cif_to_input(path).protein_chains[0].templates
+  if field == 'unset':
+    assert not templates
+    return
+  template, = templates
+  sites = CIFFile.deserialize(template.mmcif).block['atom_site']
+  xyz = [sites[f'Cartn_{axis}'].as_array(float)[0] for axis in 'xyz']
+  expected = [0., 0., 0.] if field == 'origin' else [
+      cif.block['atom_site'][f'Cartn_{axis}'].as_array(float)[0] for axis in 'xyz']
+  np.testing.assert_allclose(xyz, expected, atol=.001)
+
+
 @pytest.mark.parametrize('payload', ['saved', 'fallback', 'partial', 'mixed'])
 def test_raw_internal_coordinate_normalization(tmp_path, payload):
   atoms, path = _source(tmp_path)
