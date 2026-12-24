@@ -867,7 +867,7 @@ def test_coordination_alias_reference_authority(monkeypatch, code, change):
       mol = original_reader(*args, **kwargs)
       atom = next(a for a in mol.GetAtoms() if a.HasProp('_CIPCode')
                   and a.GetProp('_CIPCode') in ('R', 'S'))
-      atom.SetProp('_CIPCode', 'S' if atom.GetProp('_CIPCode') == 'R' else 'R')
+      atom.InvertChirality()  # (the labels are re-derived from the tags)
       return mol
     monkeypatch.setattr(annotated_cif.rdkit_utils, 'mol_from_ccd_cif', conflicting_stereo)
     with pytest.raises(ValueError, match='Cannot preserve authored CCD stereochemistry'):

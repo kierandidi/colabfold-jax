@@ -21,6 +21,7 @@ from alphafold3.common import folding_input, input_controls
 from alphafold3.common.structure_io import AnnotatedStructure as AnnotatedStructure
 from alphafold3.common.structure_io import (
     atom_array_to_rdkit_with_dative,
+    cip_labels,
     component_stereochemistry,
     read_annotated_structure,
 )
@@ -903,13 +904,13 @@ def _build_user_ccd_string(
                     encoded = rdkit_utils.mol_from_ccd_cif(
                         cif_dict.from_string(CIFFile({name: block}).serialize()))
                     by_name = {atom.GetProp("atom_name"): atom for atom in encoded.GetAtoms()}
+                    atom_labels, bond_labels = cip_labels(encoded)
                     for key, value in expected.items():
                         if key[0] == "atom":
-                            atom = by_name[key[1]]
-                            actual = atom.GetProp("_CIPCode") if atom.HasProp("_CIPCode") else None
+                            actual = atom_labels.get(by_name[key[1]].GetIdx())
                         else:
                             bond = encoded.GetBondBetweenAtoms(by_name[key[1]].GetIdx(), by_name[key[2]].GetIdx())
-                            actual = str(bond.GetStereo()).removeprefix("STEREO")
+                            actual = bond_labels.get(bond.GetIdx())
                         if actual != value:
                             raise ValueError(
                                 f"Cannot preserve authored CCD stereochemistry for {parent}:{key[1:]} "

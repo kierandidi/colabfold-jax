@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 import io
+import logging
 from pathlib import Path
 
 from alphafold3.common import ccd_coordination
@@ -36,6 +37,7 @@ from atomworks.io.utils.io_utils import read_any
 from biotite.structure import AtomArray, BondList, BondType, get_all_residue_positions
 from biotite.structure.io.pdbx import BinaryCIFBlock, CIFBlock
 from rdkit import Chem
+from rdkit.Chem import rdCIPLabeler
 
 _BOND_TYPES = ('covale', 'disulf', 'metalc')
 _CHAIN_REFERENCES = ('msa_paths_by_chain_id', 'template_hits_by_chain_id')
@@ -292,6 +294,36 @@ def atom_array_to_rdkit_with_dative(
   return mol
 
 
+def cip_labels(mol: Chem.Mol) -> tuple[dict[int, str], dict[int, str]]:
+  """CIP labels of a molecule whose stereo is assigned, by atom and by bond index.
+
+  RDKit's legacy ranking (what AssignStereochemistryFrom3D leaves in _CIPCode)
+  is an approximation: SAM's sulfonium SD, three neighbours and a lone pair,
+  comes out R from the wwPDB ideal coordinates where the dictionary and the
+  full CIP rules say S. The new labeler ranks the lone pair lowest, as the CIP
+  rules do. Pseudoasymmetric r/s are reported as R/S, the dictionary's
+  vocabulary and what the legacy ranking gave.
+  """
+  for atom in mol.GetAtoms():
+    atom.ClearProp("_CIPCode")
+  for bond in mol.GetBonds():
+    bond.ClearProp("_CIPCode")
+  rdCIPLabeler.AssignCIPLabels(mol)
+  atoms = {
+    atom.GetIdx(): atom.GetProp("_CIPCode").upper()
+    for atom in mol.GetAtoms()
+    if atom.HasProp("_CIPCode") and atom.GetChiralTag() in (
+      Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+    )
+  }
+  bonds = {
+    bond.GetIdx(): bond.GetProp("_CIPCode").upper()
+    for bond in mol.GetBonds()
+    if bond.GetStereo() != Chem.BondStereo.STEREONONE and bond.HasProp("_CIPCode")
+  }
+  return atoms, bonds
+
+
 def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | None:
   """Read named-atom reference stereochemistry, or None when no coordinates were supplied."""
   if array.bonds is None or not len(array.bonds.as_array()):
@@ -311,30 +343,52 @@ def component_stereochemistry(array: AtomArray) -> dict[tuple[str, ...], str] | 
   conformer.SetPositions(np.asarray(array.coord, dtype=np.float64))
   mol.AddConformer(conformer)
   Chem.AssignStereochemistryFrom3D(mol)
-  result = {
-    ("atom", str(array.atom_name[atom.GetIdx()])): atom.GetProp("_CIPCode")
-    for atom in mol.GetAtoms()
-    # RDKit can attach incidental R/S properties to square-planar metal centers.
-    if atom.HasProp("_CIPCode") and atom.GetChiralTag() in (
-      Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW
-    )
-  }
-  result.update(
-    {
-      (
-        "bond",
-        *sorted((str(array.atom_name[bond.GetBeginAtomIdx()]), str(array.atom_name[bond.GetEndAtomIdx()]))),
-      ): str(bond.GetStereo()).removeprefix("STEREO")
-      for bond in mol.GetBonds()
-      if bond.GetStereo() != Chem.BondStereo.STEREONONE
-    }
-  )
+  # (cip_labels keeps tetrahedral centers only: RDKit can attach incidental
+  # R/S properties to square-planar metal centers.)
+  atom_labels, bond_labels = cip_labels(mol)
+  result = {("atom", str(array.atom_name[index])): label for index, label in atom_labels.items()}
+  for index, label in bond_labels.items():
+    bond = mol.GetBondWithIdx(index)
+    names = (str(array.atom_name[bond.GetBeginAtomIdx()]), str(array.atom_name[bond.GetEndAtomIdx()]))
+    result[("bond", *sorted(names))] = label
   if centers is not None:
     expected = {("atom", str(array.atom_name[index])) for index in centers}
     assigned = {atom.GetIdx() for atom in mol.GetAtoms() if atom.HasProp("_CIPCode")}
     if assigned != centers or set(result) != expected or any(value not in ("R", "S", "r", "s") for value in result.values()):
       raise ValueError("Cannot validate authored component stereochemistry: partial reference has unverified stereo assignments")
   return result
+
+
+def _enforceable_stereo(
+  component: AtomArray, code: str, declared: dict[tuple[str, ...], str] | None
+) -> dict[tuple[str, ...], str] | None:
+  """Drop declared R/S at a P, S or As carrying two or more terminal oxygens.
+
+  Such a centre (a phosphate or phosphodiester P, a sulfate S) is not a
+  stereocentre: its terminal oxygens, =O and OH/O-, are one by resonance and
+  proton exchange, so its label depends on how the structure was drawn (G1G
+  PB, GTA P2). A sulfoxide S (one terminal O) and a sulfonium are still checked.
+  """
+  if not declared or component.bonds is None:
+    return declared
+  heavy = ~np.isin(np.char.upper(component.element.astype(str)), ('H', 'D', 'T'))
+  index = {str(name): i for i, name in enumerate(component.atom_name)}
+  kept = {}
+  for key, value in declared.items():
+    center = index.get(key[1]) if key[0] == 'atom' else None
+    if center is not None and str(component.element[center]).upper() in ('P', 'S', 'AS'):
+      terminal = 0
+      for neighbor in component.bonds.get_bonds(center)[0]:
+        if str(component.element[neighbor]).upper() != 'O':
+          continue
+        if sum(1 for other in component.bonds.get_bonds(neighbor)[0] if heavy[other]) == 1:
+          terminal += 1
+      if terminal >= 2:
+        logging.warning('Not enforcing declared %s at %s:%s: two terminal oxygens make it no stereocentre',
+                        value, code, key[1])
+        continue
+    kept[key] = value
+  return kept
 
 
 def _matches_catalogue(
@@ -492,7 +546,8 @@ def _validate_structure_chemistry(array, block, charges):
   for code, component in ccd_entries.items():
     if code not in codes:
       continue
-    if declared_stereo := ccd_stereochemistry.get(code):
+    declared_stereo = _enforceable_stereo(component, code, ccd_stereochemistry.get(code))
+    if declared_stereo:
       reference_stereo = component_stereochemistry(component)
       if reference_stereo is None:
         # Absent charges use the existing catalogue fallback; explicit unknowns
@@ -517,7 +572,7 @@ def _validate_structure_chemistry(array, block, charges):
     if not _matches_catalogue(
       component,
       code,
-      declared_stereo=ccd_stereochemistry.get(code),
+      declared_stereo=declared_stereo,
     ):
       raise ValueError(
         f"{code} has authored chemistry that differs from the supported CCD definition"
