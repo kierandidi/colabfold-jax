@@ -1159,6 +1159,20 @@ def _template_targets(atoms: AtomArray, block: CIFBlock) -> np.ndarray:
     return targets
 
 
+def _drop_waters(atoms: AtomArray) -> AtomArray:
+    """A structure given as input folds without its waters, as AF3's from_mmcif (include_water=False)."""
+    water = np.isin(atoms.res_name, residue_names.WATER_TYPES)
+    if not water.any():
+        return atoms
+    count = struc.get_residue_count(atoms[water])
+    logging.warning("dropped %d water%s, as AlphaFold 3 does", count, "" if count == 1 else "s")
+    registry = getattr(atoms, "_custom_ccd_registry", None)
+    atoms = atoms[~water]
+    if registry is not None:
+        atoms._custom_ccd_registry = registry
+    return atoms
+
+
 def annotated_cif_to_input(
     path: str | Path,
     *,
@@ -1227,6 +1241,8 @@ def annotated_cif_to_input(
         if annotation in atoms.get_annotation_categories():
             atoms.del_annotation(annotation)
     atoms.set_annotation("condition_coordinate_1_atom", targets)
+    atoms = _drop_waters(atoms)
+    targets = atoms.condition_coordinate_1_atom
     selected = np.isfinite(targets).all(axis=1)
     if selected.any() and not spec.supports_templates:
         raise ValueError(f"{model} has no encoder for a coordinate template")

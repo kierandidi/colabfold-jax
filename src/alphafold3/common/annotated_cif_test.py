@@ -1217,3 +1217,34 @@ def test_aromatic_kekule_guard_rolls_back_partial_or_invalid_orders(monkeypatch)
   rolled_back = annotated_cif._build_user_ccd_string(phe, {'ZPH': 'PHE'})
   assert 'data_ZPH' in rolled_back
   assert len(calls) >= 1
+
+
+def _water_fixture(tmp_path, waters):
+  """ALA-GLY with HOH and DOD on their own water chains, as an RCSB entry carries them."""
+  parts = [_residues(['ALA', 'GLY'])]
+  for number, (chain, code) in enumerate(waters, 101):
+    water = residue('HOH')
+    water = water[water.element != 'H']
+    water.res_name[:] = code
+    water.chain_id[:] = chain
+    water.res_id[:] = number
+    water.hetero[:] = True
+    water.coord += [number % 100 * 3, 9, 9]
+    parts.append(water)
+  path = tmp_path / f'water{len(waters)}.cif'
+  atom_array_to_file(concatenate(parts), path, config=CIFWriteConfig(include_entity_categories=True))
+  return path
+
+
+@pytest.mark.parametrize('model', ['alphafold3', 'boltz2'])
+def test_structure_input_drops_waters_and_says_so(tmp_path, caplog, model):
+  # 1UBQ.cif folded its 58 waters as a ligand chain (134 tokens, not 76); stock AF3 reads
+  # structures with include_water=False. A JSON job naming a water is not filtered here.
+  plain = annotated_cif_to_input(_water_fixture(tmp_path, []), name='x', model=model)
+  caplog.clear()
+  with caplog.at_level('WARNING'):
+    wet = annotated_cif_to_input(
+        _water_fixture(tmp_path, [('W', 'HOH'), ('W', 'HOH'), ('V', 'DOD')]), name='x', model=model)
+  assert [type(c).__name__ for c in wet.chains] == ['ProteinChain']
+  assert wet.chains == plain.chains
+  assert 'dropped 3 waters, as AlphaFold 3 does' in caplog.text
