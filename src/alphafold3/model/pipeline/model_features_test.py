@@ -531,6 +531,49 @@ class ContinuousPolymerBondTest(absltest.TestCase):
 
 
 
+class MetalTokenBondTest(absltest.TestCase):
+  """A declared bond to a metal is no token bond in OpenFold3 (openbind0), and is one in AlphaFold 3, Boltz and Protenix.
+
+  OpenFold3 0.5.0 never reads a query's covalent_bonds at inference, and its token bonds join atomised tokens alone
+  (cleanup.py filter_fully_atomized_bonds); a residue bonded to a metal stays one token. Kept, the bond collapsed a
+  calcium-bonded Asp onto itself in the fold (colabfold-cpp e5c5b92).
+  """
+
+  @staticmethod
+  def _token_bonds(model):
+    import json
+    from alphafold3.common import folding_input as fi
+    from alphafold3.constants import decoded_ccd
+    from alphafold3.data import featurisation
+    inp = fi.Input.from_json(json.dumps({
+        'name': 'asp_calcium', 'dialect': 'alphafold3', 'version': 4, 'modelSeeds': [7],
+        'sequences': [{'protein': {'id': 'A', 'sequence': 'GWDTE', 'unpairedMsa': '', 'pairedMsa': '',
+                                   'templates': []}},
+                      {'ligand': {'id': 'B', 'ccdCodes': ['CA']}}],
+        'bondedAtomPairs': [[['A', 3, 'OD1'], ['B', 1, 'CA']]]}))
+    spec = model_registry.get(model)
+    prepared = model_features.prepare_input(inp, spec)
+    ccd = decoded_ccd.get_ccd(user_ccd=prepared.user_ccd)
+    (batch,) = featurisation.featurise_input(prepared, ccd, buckets=None, **model_registry.featurise_kwargs(spec))
+    batch = model_features.apply(batch, spec, fold_input=prepared, has_msa=False, seed=7)
+    bonds = set()
+    for key in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
+      live = np.asarray(batch[f'{key}:gather_mask']).all(axis=1)
+      bonds |= {tuple(int(t) for t in pair) for pair in np.asarray(batch[f'{key}:gather_idxs'])[live]}
+    return np.asarray(batch['aatype']).shape[0], bonds
+
+  def test_openbind0_carries_no_token_bond_to_a_metal(self):
+    tokens, bonds = self._token_bonds('openbind0')
+    self.assertEqual(tokens, 6)                    # the Asp stays one token
+    self.assertEmpty({b for b in bonds if 5 in b})
+
+  def test_other_families_keep_the_bond(self):
+    for model in ('alphafold3', 'boltz2', 'protenix2'):
+      tokens, bonds = self._token_bonds(model)
+      self.assertEqual(tokens, 6, model)
+      self.assertIn((2, 5), bonds, model)
+
+
 class DnaUnknownRestypeTest(absltest.TestCase):
 
   def test_ccd_restype_unknown_dna_uses_nucleic_unknown_not_protein_unk(self):

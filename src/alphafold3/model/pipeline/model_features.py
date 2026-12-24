@@ -2989,6 +2989,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _ligand_bonded_units(batch, fold_input)        # atomworks' pn_unit move; OpenFold3 keeps the residue in its chain
   if knobs.get('atomized_backbone_bonds'):
     _atomized_backbone_bonds(batch, fold_input, mode=knobs['atomized_backbone_bonds'])
+    if knobs['atomized_backbone_bonds'] == 'both_atomized':
+      _drop_metal_token_bonds(batch, fold_input)
   if knobs.get('declared_polymer_bonds'):
     _declared_polymer_bonds(batch, fold_input, rule=knobs['declared_polymer_bonds'])
   if knobs.get('declared_bond_feature'):
@@ -3893,6 +3895,48 @@ def _ligand_bonded_units(batch, fold_input):
     entity[t] = tok_entity[t]
     sym[t] = sym_rank[(tok_entity[t], tok_iid[t])]
   batch['asym_id'], batch['entity_id'], batch['sym_id'] = asym, entity, sym
+  return batch
+
+
+def _drop_metal_token_bonds(batch, fold_input):
+  """of3: a declared bond to a metal atom is no token bond.
+
+  OpenFold3 0.5.0 drops a bond to a metal before tokenising, and its token bonds join atomised tokens alone
+  (cleanup.py create_token_bonds -> filter_fully_atomized_bonds); the residue it names stays one token
+  (_ligand_bonded_residues 'of3'). AF3's featurisation still gathers the bond, which joined that residue's token to the
+  metal (calmodulin Asp21 OD1 - Ca: (20, 149) both ways), and the residue collapsed onto itself in the fold. Masked out
+  of both bond gathers; native's featurise.h does the same.
+  """
+  from alphafold3.common import folding_input as fi
+  from alphafold3.constants import chemical_components
+  layout = batch.get('token_atoms_layout')
+  pairs_in = getattr(fold_input, 'bonded_atom_pairs', None) if fold_input is not None else None
+  if layout is None or not pairs_in:
+    return batch
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  ligands = {c.id for c in fold_input.chains if isinstance(c, fi.Ligand)}
+  ccd = chemical_components.Ccd(user_ccd=getattr(fold_input, 'user_ccd', None))
+  metal = lambda end: end[0] in ligands and _ligand_atom_element(fold_input, ccd, end) not in _OF3_NONMETALS
+  ref_mask = np.asarray(batch['ref_mask']).astype(bool)
+  token_of = {}
+  for t, s in zip(*np.nonzero(ref_mask)):
+    token_of.setdefault((str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])), int(t))
+  drop = set()
+  for a, b in pairs_in:
+    a, b = (str(a[0]), int(a[1]), str(a[2])), (str(b[0]), int(b[1]), str(b[2]))
+    if (metal(a) or metal(b)) and a in token_of and b in token_of:
+      drop |= {(token_of[a], token_of[b]), (token_of[b], token_of[a])}
+  if not drop:
+    return batch
+  for key in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
+    if f'{key}:gather_idxs' not in batch:
+      continue
+    idxs = np.asarray(batch[f'{key}:gather_idxs'])
+    hit = np.array([(int(x), int(y)) in drop for x, y in idxs], bool).reshape(-1)
+    if hit.any():
+      mask = np.array(batch[f'{key}:gather_mask'])
+      mask[hit] = False
+      batch[f'{key}:gather_mask'] = mask
   return batch
 
 
