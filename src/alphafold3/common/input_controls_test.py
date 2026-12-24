@@ -272,3 +272,90 @@ def test_coordinate_targets_can_request_template_search(tmp_path):
   with pytest.raises(ValueError, match='search is pending'):
     validate_fold_input(inp)
   assert ac.annotated_cif_to_input(prepared).template_search_chains == ('A',)
+
+
+@pytest.mark.parametrize('model', [*model_registry.MODEL_SPECS])
+def test_internal_crop_preserves_source_positions(tmp_path, model):
+  path, prepared = tmp_path / 'crop.cif', tmp_path / 'prepared.cif'
+  full = _atoms(offset=100)
+  keep = [1, 2, 3, 7, 8, 9]
+  atoms = full[np.isin(full.res_id, 101 + np.array(keep))]
+  codes = [residue_names.PROTEIN_COMMON_ONE_TO_THREE[a] for a in SEQUENCE]
+  context = dict(residues=codes, indices=keep)
+  ac.write_annotated_cif(atoms, path, folding_controls={
+      'chains': {'A': {'proteinContext': context}}})
+  inp = ac.annotated_cif_to_input(path, model=model, prepared_path=prepared)
+  assert list(inp.residue_numbering['A']) == [102, 103, 104, 108, 109, 110]
+  assert list(inp.model_residue_numbering['A']) == [1, 2, 3, 7, 8, 9]
+  assert inp.protein_chains[0].sequence == ''.join(SEQUENCE[i] for i in keep)
+  assert inp.protein_context == {'A': (tuple(codes), tuple(keep))}
+  assert ac.annotated_cif_to_input(prepared, model=model).protein_context == inp.protein_context
+  batch = _features(inp, model)
+  assert np.count_nonzero(batch['seq_mask']) == len(keep)
+  np.testing.assert_array_equal(batch['model_residue_index'][:6], [1, 2, 3, 7, 8, 9])
+
+
+@pytest.mark.parametrize('context', [
+    None, {}, {'residues': ['ALA', 'GLY'], 'indices': [0, 1], 'extra': 1},
+    *[dict(residues=['ALA', 'GLY', 'ALA'], indices=indices) for indices in
+      ([0], [0, 3], [-1, 1], [False, 1], [0, 0], [2, 1], [0, 2])],
+    dict(residues=['ALA', 'GLY', 'bad'], indices=[0, 1]),
+])
+def test_invalid_crop_mapping_fails_before_tower(context, tmp_path):
+  inp = fi.Input(name='crop', rng_seeds=[1], chains=[fi.ProteinChain(id='A', sequence='AG', ptms=[])])
+  with pytest.raises(ValueError, match='proteinContext'):
+    input_controls.apply(inp, {'chains': {'A': {'proteinContext': context}}}, path=tmp_path / 'input.cif')
+
+
+def test_json_round_trip_keeps_distinct_contexts_for_identical_visible_chains(tmp_path):
+  inp = fi.Input(name='crop', rng_seeds=[1], chains=[
+      fi.ProteinChain(id=label, sequence='AG', ptms=[]) for label in 'ABCD'])
+  common = dict(residues=['ALA', 'LYS', 'GLY'], indices=[0, 2])
+  different = dict(residues=['ALA', 'SER', 'GLY'], indices=[0, 2])
+  inp = input_controls.apply(inp, {'chains': {
+      'A': {'proteinContext': common}, 'B': {'proteinContext': common},
+      'C': {'proteinContext': different}}}, path=tmp_path / 'in.cif')
+  serialized = json.loads(inp.to_json())
+  assert [entry['protein']['id'] for entry in serialized['sequences']] == [['A', 'B'], 'C', 'D']
+  assert fi.Input.from_json(inp.to_json()).protein_context == inp.protein_context
+  serialized['sequences'][0]['protein']['proteinContext']['indices'] = [0, 1]
+  with pytest.raises(ValueError, match='proteinContext'):
+    fi.Input.from_json(json.dumps(serialized))
+
+
+def test_crop_checks_source_identities_before_linked_residue_aliases(tmp_path):
+  atoms = _atoms('CAC')
+  atoms.bonds.add_bond(*np.flatnonzero(atoms.atom_name == 'SG'), BondType.SINGLE)
+  context = dict(residues=['GLY', 'CYS', 'ALA', 'CYS'], indices=[1, 2, 3])
+  path, prepared = tmp_path / 'input.cif', tmp_path / 'prepared.cif'
+  ac.write_annotated_cif(atoms, path, folding_controls={
+      'chains': {'A': {'proteinContext': context}}})
+  inp = ac.annotated_cif_to_input(path, model='openbind0', prepared_path=prepared)
+  assert inp.residue_type_aliases
+  assert ac.annotated_cif_to_input(prepared, model='openbind0').protein_context == inp.protein_context
+  assert fi.Input.from_json(inp.to_json()).protein_context == inp.protein_context
+
+
+@pytest.mark.parametrize('model', ['esmfold2_1_fast', 'chai1'])
+def test_asymmetric_homomer_crops_share_entity_id(tmp_path, model):
+  codes = [residue_names.PROTEIN_COMMON_ONE_TO_THREE[a] for a in SEQUENCE]
+  keep_a, keep_b = [0, 1, 2, 3], [2, 3, 4, 5, 6]
+  full_a = _atoms()
+  crop_a = full_a[np.isin(full_a.res_id, 1 + np.array(keep_a))]
+  full_b = _atoms()
+  full_b.chain_id[:] = 'B'
+  full_b.coord += [0, 12, 0]
+  crop_b = full_b[np.isin(full_b.res_id, 1 + np.array(keep_b))]
+  chain_c = _atoms('GGG')
+  chain_c.chain_id[:] = 'C'
+  chain_c.coord += [0, 24, 0]
+  path = tmp_path / 'homomer.cif'
+  ac.write_annotated_cif(concatenate([crop_a, crop_b, chain_c]), path, folding_controls={'chains': {
+      'A': {'proteinContext': dict(residues=codes, indices=keep_a)},
+      'B': {'proteinContext': dict(residues=codes, indices=keep_b)},
+  }})
+  inp = ac.annotated_cif_to_input(path, model=model)
+  batch = _features(inp, model)
+  n = len(keep_a) + len(keep_b) + 3
+  np.testing.assert_array_equal(batch['entity_id'][:n], [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2])
+  np.testing.assert_array_equal(batch['sym_id'][:n], [1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 1])

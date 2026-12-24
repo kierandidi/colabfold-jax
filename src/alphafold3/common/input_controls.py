@@ -63,6 +63,7 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
   if missing := by_chain.keys() - {c.id for c in fold_input.chains}:
     raise ValueError(f'folding_input refers to absent chains: {sorted(missing)}')
   chains = []
+  contexts = dict(fold_input.protein_context)
   template_search = set(fold_input.template_search_chains)
   for chain in fold_input.chains:
     fields = by_chain.get(chain.id, {})
@@ -70,7 +71,7 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
     if isinstance(chain, (fi.ProteinChain, fi.RnaChain)):
       allowed |= {'unpairedMsa', 'unpairedMsaPath'}
     if isinstance(chain, fi.ProteinChain):
-      allowed |= {'pairedMsa', 'pairedMsaPath', 'templates'}
+      allowed |= {'pairedMsa', 'pairedMsaPath', 'templates', 'proteinContext'}
     fi._validate_keys(fields, allowed)
     if chain.id in legacy_msa and {'unpairedMsa', 'unpairedMsaPath'} & fields.keys():
       raise ValueError(f'Chain {chain.id}: unpaired MSA specified in two categories')
@@ -82,6 +83,8 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
     entry = chain.to_dict()
     kind, body = next(iter(entry.items()))
     body.update(fields)
+    if 'proteinContext' in fields:
+      contexts[chain.id] = fi.parse_protein_context(chain, body.pop('proteinContext'))
     for inline, ref in [('unpairedMsa', 'unpairedMsaPath'), ('pairedMsa', 'pairedMsaPath')]:
       if ref in fields:
         body.pop(inline, None)
@@ -111,6 +114,7 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
       constraints=tuple(fi._parse_constraint(c, i) for i, c in enumerate(controls.get('constraints') or ())),
       crosslinks=tuple(crosslinks.flat(controls.get('crosslinks') or ())),
       template_search_chains=tuple(sorted(template_search)),
+      protein_context=contexts,
   )
   validate_msas(result)
   return result
@@ -146,6 +150,9 @@ def resolved(fold_input):
                              if not original.coordinate_target]
       if chain.id in fold_input.template_search_chains:
         fields['templates'] = None
+    if chain.id in fold_input.protein_context:
+      residues, indices = fold_input.protein_context[chain.id]
+      fields['proteinContext'] = dict(residues=list(residues), indices=list(indices))
     chains[chain.id] = fields
   return dict(chains=chains, name=fold_input.name, modelSeeds=list(fold_input.rng_seeds),
               constraints=[c.to_dict() for c in fold_input.constraints],
