@@ -20,6 +20,7 @@
 """Functions for getting MSA and calculating alignment features."""
 
 from collections.abc import MutableMapping, Sequence
+import re
 import string
 from typing import Self
 
@@ -32,6 +33,9 @@ from alphafold3.data.tools import jackhmmer
 from alphafold3.data.tools import msa_tool
 from alphafold3.data.tools import nhmmer
 import numpy as np
+
+
+_UNIREF100_SPECIES_RE = re.compile(r'^UniRef100_[^_\s]+_([^_/\s]+)')
 
 
 class Error(Exception):
@@ -260,8 +264,16 @@ class Msa:
       a3m_lines.append(seq)
     return '\n'.join(a3m_lines) + '\n'
 
-  def featurize(self) -> MutableMapping[str, np.ndarray]:
+  def featurize(
+      self,
+      *,
+      include_uniref_species: bool = False,
+  ) -> MutableMapping[str, np.ndarray]:
     """Featurises the MSA and returns a map of feature names to features.
+
+    Args:
+      include_uniref_species: Also parse `UniRef100_<acc>_<species>` headers
+        when UniProt species extraction finds no species identifier.
 
     Returns:
       A dictionary mapping feature names to values.
@@ -284,6 +296,15 @@ class Msa:
       raise Error(f'Empty MSA feature for {self}')
 
     species_ids = msa_features.extract_species_ids(self.descriptions)
+    if include_uniref_species:
+      species_ids = [
+          sid if sid else (
+              m.group(1).encode('utf-8')
+              if (m := _UNIREF100_SPECIES_RE.match(desc.strip()))
+              else b''
+          )
+          for sid, desc in zip(species_ids, self.descriptions)
+      ]
 
     return {
         'msa_species_identifiers': np.array(species_ids, dtype=object),

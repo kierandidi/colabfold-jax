@@ -167,7 +167,7 @@ def _set_target_projection(params, scope, weights, *, keep_dn):
   Independent rows are needed even for the two composed pair projections.
   """
   from .openfold3 import _OF3_UNK_DNA_AATYPE, _reorder_target_feat_weights
-  _set(params, scope, 'weights', _reorder_target_feat_weights(weights))
+  _set(params, scope, 'weights', _reorder_target_feat_weights(weights, keep_dn=False))
   if keep_dn:
     _set(params, scope, 'protenix_dn', weights[np.array([384, 416]) + _OF3_UNK_DNA_AATYPE])
 
@@ -490,10 +490,7 @@ def convert_protenix1_weights(checkpoint, output_dir):
 
 def convert_protenix2_weights(checkpoint, output_dir):
   """Convert protenix-v2.pt to a loadable AF3-haiku blob dir."""
-  sd = load_protenix_checkpoint(checkpoint)
-  params = map_protenix2_to_af3(sd)
-  return Path(C.write_params_blob(output_dir, 'protenix2.bin.zst',
-                                  params, add_meta=True))
+  return _convert_protenix(checkpoint, output_dir, 'protenix2')
 
 
 # ─── diffusion module ────────────────────────────────────────────────────────

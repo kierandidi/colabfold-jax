@@ -128,7 +128,8 @@ def test_free_residue_policy_ignores_coordination(model, kind):
       bonded_atom_types=(kind,), bonds_are_topology=True)
   batch, _, tokens, matrix = _features(inp, model)
   residue_tokens = {t for (c, _, _), t in tokens.items() if c == 'L'}
-  assert (len(residue_tokens) == 1) == (kind == 'metalc')
+  single_token = kind == 'metalc' or model in ('protenix2', 'mol1')
+  assert (len(residue_tokens) == 1) == single_token
   left, right = tokens['L', 1, 'OE1'], tokens['Z', 1, 'ZN']
   assert bool(matrix[left, right] or matrix[right, left]) == (kind == 'covale')
 

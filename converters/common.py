@@ -49,7 +49,7 @@ BLOB_CONVENTION = 4
 
 def write_params_blob(output_dir, filename, params, *, add_meta=True,
                       level=10, dtype=np.float32,
-                      convention=BLOB_CONVENTION):
+                      convention=BLOB_CONVENTION, extra_meta=None):
   """Write a nested {scope: {name: array}} tree to output_dir/filename (.bin.zst).
 
   Records are scope/name-sorted for a stable byte layout. add_meta prepends the
@@ -80,6 +80,9 @@ def write_params_blob(output_dir, filename, params, *, add_meta=True,
       # weights, so widening it would change output files too.
       comp.write(encode_record('__meta__', '__convention__',
                                np.asarray([convention], np.int32)))
+    if extra_meta:
+      for meta_name in sorted(extra_meta):
+        comp.write(encode_record('__meta__', meta_name, np.asarray(extra_meta[meta_name])))
     for scope in sorted(params):
       for name in sorted(params[scope]):
         comp.write(encode_record(scope, name, np.asarray(params[scope][name], dtype=dtype)))

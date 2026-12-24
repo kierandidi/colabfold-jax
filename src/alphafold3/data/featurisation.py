@@ -62,6 +62,11 @@ def featurise_input(
     verbose: bool = False,
     template_padding_restype: int = 0,
     pair_homomer_msa: bool = False,
+    clip_msa_deletions: bool = True,
+    nucleic_c1_prime_fallback: bool = False,
+    keep_unknown_sequence_chains: bool = False,
+    uniref_species_ids: bool = False,
+    cache_conformer_by_res_name: bool = False,
 ) -> Sequence[features.BatchDict]:
   """Featurise the folding input.
 
@@ -124,6 +129,11 @@ def featurise_input(
           augment_ref_pos=augment_ref_pos,
           template_padding_restype=template_padding_restype,
           pair_homomer_msa=pair_homomer_msa,
+          clip_msa_deletions=clip_msa_deletions,
+          nucleic_c1_prime_fallback=nucleic_c1_prime_fallback,
+          keep_unknown_sequence_chains=keep_unknown_sequence_chains,
+          uniref_species_ids=uniref_species_ids,
+          cache_conformer_by_res_name=cache_conformer_by_res_name,
       ),
   )
 

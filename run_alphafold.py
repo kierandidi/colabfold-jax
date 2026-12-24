@@ -1160,7 +1160,9 @@ def make_model_runner(
     return af2_inference.AF2ModelRunner(
         spec, device=device, model_dir=model_dir,
         num_recycles=3 if num_recycles is None else num_recycles,
-        use_templates=use_templates, use_dropout=use_dropout, **kwargs)
+        use_templates=use_templates, use_dropout=use_dropout,
+        return_embeddings=return_embeddings, return_distogram=return_distogram,
+        **kwargs)
   if flash_attention_implementation == 'auto':
     device_platform = getattr(device, 'platform', None)
     if device_platform in ('cpu', 'mps'):
@@ -1550,12 +1552,14 @@ def run_prepared_structure(
       part = model_runner.extract_inference_results(
           batch=example, result=result, target_name=fold_input.name)
       inference_results.extend(part)
-      if embeddings is None:
+      if model_index == 0:
         num_tokens = len(part[0].metadata['token_chain_ids'])
-        embeddings = model_runner.extract_embeddings(
-            result=result, num_tokens=num_tokens)
-        distogram = model_runner.extract_distogram(
-            result=result, num_tokens=num_tokens)
+        if getattr(model_runner, 'return_embeddings', True):
+          embeddings = model_runner.extract_embeddings(
+              result=result, num_tokens=num_tokens)
+        if getattr(model_runner, 'return_distogram', True):
+          distogram = model_runner.extract_distogram(
+              result=result, num_tokens=num_tokens)
     if model_runner.model_name == 'bioemu2':
       from alphafold3.model.pipeline import bioemu2_physicality
       bioemu2_physicality.annotate(inference_results, fold_input)

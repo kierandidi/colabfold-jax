@@ -425,6 +425,7 @@ class ConfidenceHead(hk.Module):
       seq_mask: jnp.ndarray,
       token_atoms_to_pseudo_beta: atom_layout.GatherInfo,
       asym_id: jnp.ndarray,
+      output_asym_id: jnp.ndarray | None = None,
       token_features=None,
       bond_matrix: jnp.ndarray | None = None,
       bond_type_matrix: jnp.ndarray | None = None,
@@ -489,10 +490,13 @@ class ConfidenceHead(hk.Module):
         pair_act = masked_global_norm(
             pair_act, seq_mask_bool[:, None] & seq_mask_bool[None, :])
         single_act = masked_global_norm(single_act, seq_mask_bool)
-        # RF3's s_inputs is 449 wide where our target_feat is 447; see
-        # masked_global_norm on why the width is passed and what it buys.
-        target_feat, target_feat_absent = masked_global_norm(
-            target_feat, seq_mask_bool, width=449, return_absent=True)
+        # RF3's s_inputs is 449 wide (now carried directly by TARGET_DN_CLASS);
+        # fall back to masked_global_norm absent columns only for 447-wide callers.
+        if target_feat.shape[-1] == 449:
+          target_feat = masked_global_norm(target_feat, seq_mask_bool)
+        else:
+          target_feat, target_feat_absent = masked_global_norm(
+              target_feat, seq_mask_bool, width=449, return_absent=True)
 
       num_residues = seq_mask.shape[0]
       num_pair_channels = pair_act.shape[2]
@@ -674,10 +678,17 @@ class ConfidenceHead(hk.Module):
           'full_pae': pae,
       })
 
-    # The pTM is computed outside of bfloat16 context.
+    # The pTM is computed outside of bfloat16 context. Use original job-chain
+    # output_asym_id when a model family merges/renumbers asym_id for network
+    # features (e.g. RF3 bonded pn_units).
+    tm_asym_id = output_asym_id
+    if tm_asym_id is None and token_features is not None:
+      tm_asym_id = getattr(token_features, 'output_asym_id', None)
+    if tm_asym_id is None:
+      tm_asym_id = asym_id
     tmscore_adjusted_pae_global, tmscore_adjusted_pae_interface = (
         self._get_tmscore_adjusted_pae(
-            asym_id=asym_id,
+            asym_id=tm_asym_id,
             # helixfold3 weights pTM by the FRAME mask: an ion or a collinear ligand
             # counts toward neither d0 nor any pair (helixfold/common/confidence.py)
             seq_mask=(seq_mask_bool & batch.frames.mask.astype(bool)) if hf3 else seq_mask,
@@ -696,7 +707,7 @@ class ConfidenceHead(hk.Module):
       # chai-lab's ipTM takes d0 from the tokens OUTSIDE the anchor row's chain (chai_lab 0.6.1 ranking/ptm.py:
       # interface_ptm -> _compute_ptm, key_res_mask = ~query chain), where AF3's global term takes it from all
       # tokens: the TM term of row i at d0(number of real tokens not on i's chain)
-      other_chain = (asym_id[:, None] != asym_id[None, :]) & pair_mask_bool
+      other_chain = (tm_asym_id[:, None] != tm_asym_id[None, :]) & pair_mask_bool
       num_other = jnp.maximum(jnp.sum(other_chain, axis=-1), 19).astype(jnp.float32)
       d0 = 1.24 * (num_other - 15) ** (1.0 / 3) - 1.8
       pae_outputs['tmscore_adjusted_pae_others'] = jnp.sum(

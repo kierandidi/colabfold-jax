@@ -180,16 +180,24 @@ def _unsanitised_mol(ccd_cif, heavy_only):
   mol = rd_chem.RWMol()
   rdkit_utils._populate_atoms_in_mol(
       mol=mol, atom_names=names, atom_types=types, atom_charges=charges,
-      implicit_hydrogens=False, ligand_name=ccd_cif['_chem_comp.id'][0].rjust(3),
+      implicit_hydrogens=False,
+      ligand_name=(ccd_cif.get('_chem_comp.id') or ['LIG'])[0].rjust(3),
       atom_leaving_flags=leaving)
   rdkit_utils._populate_bonds_in_mol(mol, names, begins, ends, orders, [False] * len(orders))
   if heavy_only:
     for atom in mol.GetAtoms():
-      valences = _IMPLICIT_VALENCES.get(atom.GetSymbol().upper())
+      sym = atom.GetSymbol().upper()
+      valences = _IMPLICIT_VALENCES.get(sym)
       if not valences:
         continue
       bonded = sum(int(b.GetBondTypeAsDouble()) for b in atom.GetBonds())
-      shift = -atom.GetFormalCharge() if atom.GetSymbol().upper() == 'B' else atom.GetFormalCharge()
+      charge = atom.GetFormalCharge()
+      if sym == 'B':
+        shift = -charge
+      elif sym == 'C':
+        shift = -abs(charge)
+      else:
+        shift = charge
       for v in valences:
         if v + shift >= bonded:
           atom.SetNumExplicitHs(v + shift - bonded)
@@ -225,10 +233,11 @@ def _unsanitised_mol(ccd_cif, heavy_only):
 
 @functools.lru_cache(maxsize=64)
 def _smiles_centres(smiles: str):
-  '''_component_centres for a SMILES ligand: its @/@@ centres, named as the featuriser names a SMILES molecule's
-  atoms (features._reference_mol: AddHs, then assign_atom_names_from_graph). RF3's pipeline marks a SMILES ligand's
-  stereocentres as it does a CCD component's (rc-foundry rf3/data/pipelines.py:435; colabfold-cpp 198ac57).'''
+  '''_component_centres for a SMILES ligand: 3D-perceived tetrahedral centres, named as the featuriser names a SMILES
+  molecule's atoms (features._reference_mol: AddHs, then assign_atom_names_from_graph). Explicit @/@@ tags are preserved
+  while unspecified tetrahedral centres are perceived from an embedded 3D conformer, rejecting planar sp2 atoms.'''
   from rdkit import Chem as rd_chem
+  from rdkit.Chem import AllChem as rd_allchem
 
   from alphafold3.data.tools import rdkit_utils
 
@@ -236,7 +245,16 @@ def _smiles_centres(smiles: str):
   if mol is None:
     return ()
   mol = rdkit_utils.assign_atom_names_from_graph(rd_chem.AddHs(mol))
-  return _mol_centres(rd_chem.RemoveHs(mol))
+  embed_params = rd_allchem.ETKDGv3()
+  embed_params.randomSeed = 0
+  cid = rd_allchem.EmbedMolecule(mol, embed_params)
+  if cid < 0:
+    embed_params.useRandomCoords = True
+    cid = rd_allchem.EmbedMolecule(mol, embed_params)
+  if cid >= 0:
+    rd_chem.AssignStereochemistryFrom3D(mol, confId=cid, replaceExistingTags=False)
+    return _mol_centres(rd_chem.RemoveHs(mol))
+  return _mol_centres(rd_chem.RemoveHs(mol), include_unassigned=True)
 
 
 def _mol_centres(mol, include_unassigned=False, aromatic=None):
@@ -737,26 +755,37 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
   return batch
 
 
-def apply_query_letter_on_atomized(batch, fold_input, *, nucleic=False):
-  """An atomised residue's MSA query row and profile take the INPUT sequence letter, as of3 / protenix build their
-  query row from the typed sequence: PXZ written as G reads G there (AF3 reads the CCD parent: UNK), and when
-  nucleic=True a modified base like OMC written as G reads G (AF3 reads its CCD parent C)."""
+def apply_query_letter_on_atomized(batch, fold_input, *, nucleic=True):
+  """An atomised polymer residue's MSA query row and profile take the INPUT sequence letter, as of3 / protenix build
+  their query row from the sequence: PXZ written as G reads G there, and when nucleic=True a modified RNA/DNA residue
+  keeps its typed base letter where AF3 reads its CCD parent."""
+  from alphafold3.common import folding_input as fi
   from alphafold3.constants import residue_names
 
   layout = batch.get('token_atoms_layout')
   if layout is None or fold_input is None or batch.get('msa') is None:
     return batch
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
-  # the sequence as typed: Chain.sequence already swaps a modified position for its CCD parent (X for PXZ, C for OMC)
+  # the sequence as typed: Chain.sequence already swaps a modified position for its CCD parent (X for PXZ)
   numbering = fold_input.residue_numbering or {}
-  chains = list(fold_input.protein_chains)
-  if nucleic:
-    chains += list(fold_input.rna_chains) + list(fold_input.dna_chains)
-  letters = {
-      (c.id, int(residue)): letter
-      for c in chains
-      for residue, letter in zip(numbering.get(c.id, range(1, len(c._sequence) + 1)), c._sequence, strict=True)
-  }
+  chains = getattr(fold_input, 'chains', None)
+  if chains is None:
+    chains = list(getattr(fold_input, 'protein_chains', ()))
+    if nucleic:
+      chains += list(getattr(fold_input, 'rna_chains', ())) + list(getattr(fold_input, 'dna_chains', ()))
+  letters = {}
+  for c in chains:
+    if isinstance(c, fi.ProteinChain):
+      kind = 'protein'
+    elif nucleic and isinstance(c, fi.RnaChain):
+      kind = 'rna'
+    elif nucleic and isinstance(c, fi.DnaChain):
+      kind = 'dna'
+    else:
+      continue
+    typed = getattr(c, '_sequence', c.sequence)
+    for residue, letter in zip(numbering.get(c.id, range(1, len(typed) + 1)), typed, strict=True):
+      letters[(str(c.id), int(residue))] = (kind, letter.upper())
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
   gap = vocab.index(residue_names.GAP)
   standard = _standard_residues()
@@ -764,48 +793,52 @@ def apply_query_letter_on_atomized(batch, fold_input, *, nucleic=False):
   msa = np.array(batch['msa'], copy=True)
   profile = np.array(batch['profile'], copy=True)
   rows = np.asarray(batch['msa_mask']).astype(bool) if batch.get('msa_mask') is not None else np.ones(msa.shape, bool)
-  asym = np.asarray(batch['asym_id']).reshape(-1) if batch.get('asym_id') is not None else None
-  is_prot = np.asarray(batch['is_protein']).astype(bool).reshape(-1)
-  is_rna = np.asarray(batch['is_rna']).astype(bool).reshape(-1) if nucleic and 'is_rna' in batch else np.zeros_like(is_prot)
-  is_dna = np.asarray(batch['is_dna']).astype(bool).reshape(-1) if nucleic and 'is_dna' in batch else np.zeros_like(is_prot)
-  targets = is_prot | is_rna | is_dna
-  chain_rows = {}
-  for t in np.flatnonzero(targets):
+  n_tok = msa.shape[1]
+  poly = np.zeros(n_tok, dtype=bool)
+  flags = ('is_protein', 'is_rna', 'is_dna') if nucleic else ('is_protein',)
+  for flag in flags:
+    if batch.get(flag) is not None:
+      poly |= np.asarray(batch[flag]).astype(bool).reshape(-1)
+  tok_chain = np.array(
+      [str(layout.chain_id[t, s[0]]) if (s := np.flatnonzero(mask[t])).size else ''
+       for t in range(n_tok)],
+      dtype=object,
+  )
+  chain_live_cache: dict[str, np.ndarray] = {}
+  for t in np.flatnonzero(poly):
     s = np.flatnonzero(mask[t])
     if not s.size or str(layout.res_name[t, s[0]]) in standard:
       continue
-    letter = letters.get((str(layout.chain_id[t, s[0]]), int(layout.res_id[t, s[0]])))
-    if letter is None:
+    cid = str(layout.chain_id[t, s[0]])
+    entry = letters.get((cid, int(layout.res_id[t, s[0]])))
+    if entry is None:
       continue
-    if is_prot[t]:
-      res = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
-    elif is_rna[t]:
-      res = letter if letter in ('A', 'G', 'C', 'U') else residue_names.UNK_NUCLEIC_ONE_LETTER
+    kind, letter = entry
+    if kind == 'protein':
+      three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(letter, residue_names.UNK)
+      fallback = residue_names.UNK
+    elif kind == 'rna':
+      three = letter if letter in residue_names.RNA_TYPES else residue_names.UNK_NUCLEIC_ONE_LETTER
+      fallback = residue_names.UNK_NUCLEIC_ONE_LETTER
     else:
-      res = 'D' + letter if ('D' + letter) in vocab else residue_names.UNK_NUCLEIC_ONE_LETTER
-    cls = vocab.index(res) if res in vocab else vocab.index(residue_names.UNK)
+      dna_code = 'D' + letter
+      three = dna_code if dna_code in residue_names.DNA_TYPES else residue_names.UNK_NUCLEIC_ONE_LETTER
+      fallback = residue_names.UNK_NUCLEIC_ONE_LETTER
+    cls = vocab.index(three) if three in vocab else vocab.index(fallback)
     old = int(msa[0, t])
     if old == cls:
       continue
-    # the query and its copies (AF3 adds the query again to an empty MSA) carry the old class;
-    # scope both query-row matching and profile denominator to this chain's own non-gap rows so
-    # an unmodified homolog or another chain's deeper unpaired MSA does not distort the update
-    if asym is not None:
-      a = int(asym[t])
-      if a not in chain_rows:
-        cols = np.flatnonzero(asym == a)
-        live = rows[:, cols].any(-1)
-        non_gap = live & ~(msa[:, cols] == gap).all(-1)
-        query_rows = non_gap & (msa[:, cols] == msa[0, cols]).all(-1)
-        chain_rows[a] = (non_gap, query_rows)
-      non_gap, query_rows = chain_rows[a]
-      hit = query_rows & (msa[:, t] == old)
-      n = max(int(non_gap.sum()), 1)
-    else:
-      hit = rows[:, t] & (msa[:, t] == old)
-      n = max(int(rows[:, t].sum()), 1)
-    profile[t, old] -= hit.sum() / n
-    profile[t, cls] += hit.sum() / n
+    chain_live = chain_live_cache.get(cid)
+    if chain_live is None:
+      cols = np.flatnonzero(tok_chain == cid)
+      chain_live = (rows[:, cols] & (msa[:, cols] != gap)).any(axis=1)
+      chain_live[0] = True
+      chain_live_cache[cid] = chain_live
+    hit = chain_live & rows[:, t] & (msa[:, t] == old)
+    n = max(int(chain_live.sum()), 1)
+    delta = min(hit.sum() / n, max(float(profile[t, old]), 0.0), max(1.0 - float(profile[t, cls]), 0.0))
+    profile[t, old] -= delta
+    profile[t, cls] += delta
     msa[hit, t] = cls
   batch['msa'], batch['profile'] = msa, np.clip(profile, 0.0, 1.0)
   return batch

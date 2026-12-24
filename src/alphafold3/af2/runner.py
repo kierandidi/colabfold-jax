@@ -160,6 +160,8 @@ def make_config(model_type='alphafold2_ptm', use_templates=False,
       if name not in keep and 'weight' in cfg.model.heads[name]:
         cfg.model.heads[name].weight = 0.0
 
+  if num_recycle < 0:
+    raise ValueError(f'num_recycle must be >= 0, got {num_recycle}')
   cfg.model.num_recycle = num_recycle
   gc = cfg.model.global_config
   gc.use_remat = use_remat
@@ -372,6 +374,18 @@ class AF2Runner:
   # not contain -- so the two branches have genuinely different input contracts.
   use_msa_pipeline = True
 
+  def _unk_mask(self, pseudo, inputs):
+    """Explicit unknown ('X') mask, or fallback for direct binary one-hot callers."""
+    if 'unk_mask' in inputs:
+      return jnp.broadcast_to(jnp.asarray(inputs['unk_mask'], dtype=bool), pseudo.shape[:-1])
+    has_nonzero = jnp.any(pseudo != 0, axis=-1)
+    is_binary_onehot = (
+        jnp.any(has_nonzero)
+        & jnp.all((pseudo == 0) | (pseudo == 1))
+        & jnp.all(jnp.where(has_nonzero, pseudo.sum(-1) == 1, True))
+    )
+    return is_binary_onehot & ~has_nonzero
+
   def update_seq_gamma(self, seq, inputs, pssm=None):
     '''gamma's contract: hand the model an MSA, not a pre-baked msa_feat
 
@@ -379,10 +393,19 @@ class AF2Runner:
     aatype / deletion_matrix / msa_mask, and model.py then calls make_msa_feats
     to turn them into msa_feat and extra_msa_feat.
     '''
+    is_unk = self._unk_mask(seq['pseudo'], inputs)
     one_hot = jnp.pad(seq['pseudo'], [[0, 0], [0, 0],
                                       [0, 22 - seq['pseudo'].shape[-1]]])
-    prf = one_hot if pssm is None else jnp.pad(
-        pssm, [[0, 0], [0, 0], [0, 22 - pssm.shape[-1]]])
+    unk = jnp.zeros(one_hot.shape[-1], one_hot.dtype).at[ALPHABET_SIZE].set(1.0)
+    # Populate unknown residue channel 20 ('X') on explicit unknown positions so
+    # make_msa_feats / target_feat / st_one_hot preserve channel 20 without
+    # masking zero-initialized continuous design logits.
+    one_hot = jnp.where(is_unk[..., None], unk, one_hot)
+    if pssm is None:
+      prf = one_hot
+    else:
+      prf = jnp.pad(pssm, [[0, 0], [0, 0], [0, 22 - pssm.shape[-1]]])
+      prf = jnp.where(is_unk[..., None], unk.astype(prf.dtype), prf)
 
     # opt['profile_gap'] blends the profile channels toward the GAP token -- the
     # profile is meant to carry real MSA statistics, and during single-sequence
@@ -397,7 +420,7 @@ class AF2Runner:
     out = {
         'msa': one_hot,
         'cluster_profile': prf,
-        'target_feat': one_hot[0, :, :20],
+        'target_feat': one_hot[0, :, :21],
         'aatype': one_hot[0].argmax(-1),
         'deletion_matrix': jnp.zeros(one_hot.shape[:2]),
         'msa_mask': jnp.ones(one_hot.shape[:2]),
@@ -448,9 +471,13 @@ class AF2Runner:
     '''
     one_hot = seq['pseudo']
     pssm = seq['pseudo'] if pssm is None else pssm
-    target_feat = one_hot[0, :, :20]
+    is_unk = self._unk_mask(one_hot, inputs)
     pad = lambda x: jnp.pad(x, [[0, 0], [0, 0], [0, 22 - x.shape[-1]]])
     one_hot, pssm = pad(one_hot), pad(pssm)
+    unk = jnp.zeros(one_hot.shape[-1], one_hot.dtype).at[ALPHABET_SIZE].set(1.0)
+    one_hot = jnp.where(is_unk[..., None], unk, one_hot)
+    pssm = jnp.where(is_unk[..., None], unk.astype(pssm.dtype), pssm)
+    target_feat = one_hot[0, :, :21]
     msa_feat = (jnp.zeros_like(inputs['msa_feat'])
                 .at[..., 0:22].set(one_hot)
                 .at[..., 25:47].set(pssm))
@@ -543,26 +570,32 @@ class AF2Runner:
       from .model.msa import make_msa_feats
       inputs.update(self.update_seq_gamma(seq, inputs, pssm=pssm))
       inputs['seq_mask'] = jnp.asarray(inputs['seq_mask'])
+    # BERT MASKING. Stock AlphaFold 2 applies it at INFERENCE too
+    # (modules_multimer calls make_masked_msa unconditionally,
+    # replace_fraction 0.15), so PREDICTION sets this True -- and it is
+    # what makes a prediction depend on its seed, because the masking and
+    # the subsampling are both drawn from `key`. DESIGN leaves it False:
+    # mutating the sequence under optimisation is a different thing.
+      mlm_env = os.environ.get('AF2_MLM')
+      use_mlm = (mlm_env.strip().lower() not in ('', '0', 'false', 'no', 'off')
+                 if mlm_env is not None else self.use_mlm)
       inputs = make_msa_feats(
           inputs, key if key is not None else jax.random.PRNGKey(0),
           num_msa=self.num_msa, num_extra_msa=self.num_extra_msa,
-          # BERT MASKING. Stock AlphaFold 2 applies it at INFERENCE too
-          # (modules_multimer calls make_masked_msa unconditionally,
-          # replace_fraction 0.15), so PREDICTION sets this True -- and it is
-          # what makes a prediction depend on its seed, because the masking and
-          # the subsampling are both drawn from `key`. DESIGN leaves it False:
-          # mutating the sequence under optimisation is a different thing.
-          use_mlm=(bool(os.environ['AF2_MLM'])
-                   if os.environ.get('AF2_MLM') is not None else self.use_mlm),
+          use_mlm=use_mlm,
           mlm_opt=opt.get('mlm'),
-          use_cluster_profile=self.use_cluster_profile)
+          use_cluster_profile=self.use_cluster_profile,
+          is_multimer=('multimer' in self.model_type))
     else:
       inputs.update(self.update_seq(seq, inputs, pssm=pssm))
-    inputs.update(self.update_aatype(seq['pseudo'][0].argmax(-1), inputs))
+    pseudo = seq['pseudo'][0]
+    is_unk_row0 = self._unk_mask(seq['pseudo'], inputs)[0]
+    aatype = jnp.where(is_unk_row0, ALPHABET_SIZE, pseudo.argmax(-1))
+    inputs.update(self.update_aatype(aatype, inputs))
     inputs['msa_mask'] = jnp.where(inputs['seq_mask'], inputs['msa_mask'], 0)
     inputs['seq'] = seq
     inputs['use_dropout'] = opt.get('dropout', False)
-    inputs['mask_template_interchain'] = opt.get('template', {}).get('rm_ic', False)
+    inputs['mask_template_interchain'] = opt.get('template', {}).get('rm_ic', 'multimer' in self.model_type)
     # position_scale as a TRACED runtime scalar rather than a baked config float,
     # so one compiled graph serves both regimes (monomer 10, multimer 20) with no
     # recompile on switch. The structure module reads batch['position_scale'].
@@ -608,6 +641,8 @@ class AF2Runner:
     # model when the caller does not sample (single-model or a plain predict).
     mp = model_params if model_params is not None else self.model_params[0]
     n = int(getattr(self.cfg.model, 'num_recycle', 0) or 0)
+    if n < 0:
+      raise ValueError(f'num_recycle must be >= 0, got {n}')
 
     def one_pass(params, inputs, key):
       feature_key, model_key = jax.random.split(key)
@@ -688,14 +723,17 @@ class AF2Runner:
           f'seq length {len(seq)} != featurised length {L}; predict() expects the '
           'whole complex sequence (target + binder)')
     x = np.zeros((self.num_seq, L, ALPHABET_SIZE), np.float32)
+    unk_mask = np.zeros(L, bool)
     for i, a in enumerate(seq):
       j = order.get(a)
       if j is not None:
-        x[:, i, j] = 20.0                          # peaked: argmax and softmax give `a`
-    o = {'weights': {}, 'alpha': 2.0, 'temp': 1.0, 'soft': 1.0, 'hard': 1.0}
+        x[:, i, j] = 1.0                           # exact one-hot; unknown 'X' flagged via unk_mask -> aatype=20
+      else:
+        unk_mask[i] = True
+    o = {'weights': {}, 'alpha': 1.0, 'temp': 1.0, 'soft': 0.0, 'hard': 0.0}
     if opt:
       o.update(opt)
-    inp = {**inputs, 'opt': {**inputs.get('opt', {}), **o}}
+    inp = {**inputs, 'unk_mask': unk_mask, 'opt': {**inputs.get('opt', {}), **o}}
     if key is None:
       key = jax.random.PRNGKey(0)
     return self.apply({'seq': jnp.asarray(x)}, inp, key, model_params=model_params)

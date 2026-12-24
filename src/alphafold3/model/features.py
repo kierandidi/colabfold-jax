@@ -513,6 +513,8 @@ class MSA:
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
       msa_pairing_chain_ids: Collection[str] | None = None,
       pair_homomer_msa: bool = False,
+      clip_deletions: bool = True,
+      uniref_species_ids: bool = False,
   ) -> Self:
     """Compute the msa features.
 
@@ -602,7 +604,9 @@ class MSA:
               a3m=unpaired_a3m,
               deduplicate=False,
           )
-          msa_features = unpaired_msa.featurize()
+          msa_features = unpaired_msa.featurize(
+              include_uniref_species=uniref_species_ids
+          )
         except (ValueError, msa_module.Error) as e:
           raise ValueError(f'chain {b_chain_id}: unpairedMsa: {e}') from e
 
@@ -613,7 +617,9 @@ class MSA:
               a3m=paired_a3m,
               deduplicate=False,
           )
-          all_seqs_msa_features = paired_msa.featurize()
+          all_seqs_msa_features = paired_msa.featurize(
+              include_uniref_species=uniref_species_ids
+          )
         except (ValueError, msa_module.Error) as e:
           raise ValueError(f'chain {b_chain_id}: pairedMsa: {e}') from e
       else:
@@ -766,7 +772,9 @@ class MSA:
         # deletion_matrix may be out of int8 range, but we mostly care about
         # small values since we arctan it in the model.
         deletion_matrix=_pad_to(
-            safe_cast_int8(np_example['deletion_matrix']),
+            safe_cast_int8(np_example['deletion_matrix'])
+            if clip_deletions
+            else np.asarray(np_example['deletion_matrix'], dtype=np.int32),
             (msa_size, num_tokens),
         ),
         profile=_pad_to(np_example['profile'], (num_tokens, None)),  # pyrefly: ignore[bad-argument-type]
@@ -1085,6 +1093,12 @@ class TokenFeatures:
   # sets it (model_features._modified_self_bonds). LAST, defaulted to None.
   self_bond_type: xnp_ndarray | None = None
 
+  # (num_tokens,) original job-chain asym_id preserved when a model family
+  # merges/renumbers `asym_id` for network features (e.g. RF3's bonded
+  # pn_units). Confidence TM d0 normalization and interface selection use this
+  # while trunk/diffusion features keep `asym_id`. LAST, defaulted to None.
+  output_asym_id: xnp_ndarray | None = None
+
   @classmethod
   def compute_features(
       cls,
@@ -1184,10 +1198,11 @@ class TokenFeatures:
         cyclic_period=batch.get('cyclic_period'),
         is_modified=batch.get('is_modified'),
         self_bond_type=batch.get('self_bond_type'),
+        output_asym_id=batch.get('output_asym_id'),
     )
 
   def as_data_dict(self) -> BatchDict:
-    return {
+    out = {
         'residue_index': self.residue_index,
         'token_index': self.token_index,
         'aatype': self.aatype,
@@ -1203,6 +1218,9 @@ class TokenFeatures:
         'is_nonstandard_polymer_chain': self.is_nonstandard_polymer_chain,
         'is_water': self.is_water,
     }
+    if self.output_asym_id is not None:
+      out['output_asym_id'] = self.output_asym_id
+    return out
 
 
 jax.tree_util.register_dataclass(
@@ -1766,6 +1784,7 @@ class PseudoBetaInfo:
       ccd: chemical_components.Ccd,
       padding_shapes: PaddingShapes,
       logging_name: str,
+      nucleic_c1_prime_fallback: bool = False,
   ) -> Self:
     """Compute the PseudoBetaInfo features.
 
@@ -1806,9 +1825,15 @@ class PseudoBetaInfo:
         if res_name in {'A', 'G', 'DA', 'DG'}:
           if 'C4' in atom_names:
             atom_idx = atom_names.index('C4')
-        else:
+        elif res_name not in {'N', 'DN'} or not nucleic_c1_prime_fallback:
           if 'C2' in atom_names:
             atom_idx = atom_names.index('C2')
+        if (
+            atom_idx is None
+            and nucleic_c1_prime_fallback
+            and "C1'" in atom_names
+        ):
+          atom_idx = atom_names.index("C1'")
       elif chain_type in mmcif_names.NON_POLYMER_CHAIN_TYPES:
         # Ligands: there is only one atom per token
         atom_idx = 0
@@ -2124,7 +2149,8 @@ class Chirals:
 
 
 def _prefetch_conformers(layout, ccd, chemical_components_data, random_state,
-                         conformer_max_iterations, augment_ref_pos=True):
+                         conformer_max_iterations, augment_ref_pos=True,
+                         cache_conformer_by_res_name=False):
   """Embeds every residue's conformer on threads before the serial loop asks for it.
 
   The loop draws, per residue, a conformer seed (when a molecule exists) and then,
@@ -2133,7 +2159,7 @@ def _prefetch_conformers(layout, ccd, chemical_components_data, random_state,
   wrongly only misses the cache, so the flag must be get_reference's.
   """
   state = copy.deepcopy(random_state)
-  mols, jobs, seen = {}, [], set()
+  mols, jobs, seen, embedded = {}, [], set(), set()
   try:
     for idx in np.ndindex(layout.shape):
       key = (layout.chain_id[idx], layout.res_id[idx])
@@ -2143,7 +2169,8 @@ def _prefetch_conformers(layout, ccd, chemical_components_data, random_state,
       res_name = layout.res_name[idx]
       if res_name not in mols:
         mols[res_name] = _reference_mol(res_name, chemical_components_data, ccd, quiet=True)[0]
-      if mols[res_name] is not None:
+      if mols[res_name] is not None and (not cache_conformer_by_res_name or res_name not in embedded):
+        embedded.add(res_name)
         seed = int(state.randint(1, 1 << 31))
         jobs.append((Chem.Mol(mols[res_name]), seed, conformer_max_iterations, res_name))
       if augment_ref_pos:
@@ -2184,6 +2211,7 @@ class RefStructure:
       conformer_max_iterations: int | None,
       ligand_ligand_bonds: atom_layout.AtomLayout | None = None,
       augment_ref_pos: bool = True,
+      cache_conformer_by_res_name: bool = False,
   ) -> tuple[Self, Any]:
     """Reference structure information for each residue."""
 
@@ -2204,9 +2232,11 @@ class RefStructure:
 
     _prefetch_conformers(all_token_atoms_layout, ccd, chemical_components_data,
                          random_state, conformer_max_iterations,
-                         augment_ref_pos=augment_ref_pos)
+                         augment_ref_pos=augment_ref_pos,
+                         cache_conformer_by_res_name=cache_conformer_by_res_name)
     # Cache reference conformations for each residue.
     conformations = {}
+    base_by_res_name = {}
     ref_space_uids = {}
     for idx in np.ndindex(all_token_atoms_layout.shape):
       chain_id = all_token_atoms_layout.chain_id[idx]
@@ -2218,15 +2248,40 @@ class RefStructure:
         ref = _DEFAULT_BLANK_REF
       else:
         if (chain_id, res_id) not in conformations:
-          conf, from_atom, dest_atom = get_reference(
-              res_name=res_name,
-              chemical_components_data=chemical_components_data,
-              ccd=ccd,
-              random_state=random_state,
-              ref_max_modified_date=ref_max_modified_date,
-              conformer_max_iterations=conformer_max_iterations,
-              augment_ref_pos=augment_ref_pos,
-          )
+          if cache_conformer_by_res_name:
+            if res_name not in base_by_res_name:
+              base_by_res_name[res_name] = get_reference(
+                  res_name=res_name,
+                  chemical_components_data=chemical_components_data,
+                  ccd=ccd,
+                  random_state=random_state,
+                  ref_max_modified_date=ref_max_modified_date,
+                  conformer_max_iterations=conformer_max_iterations,
+                  augment_ref_pos=False,
+              )
+            base_conf, from_atom, dest_atom = base_by_res_name[res_name]
+            if augment_ref_pos and base_conf:
+              names = list(base_conf)
+              aug_pos = random_augmentation(
+                  np.stack([base_conf[n]['positions'] for n in names], axis=0),
+                  random_state,
+              )
+              conf = {
+                  n: {**base_conf[n], 'positions': aug_pos[i]}
+                  for i, n in enumerate(names)
+              }
+            else:
+              conf = base_conf
+          else:
+            conf, from_atom, dest_atom = get_reference(
+                res_name=res_name,
+                chemical_components_data=chemical_components_data,
+                ccd=ccd,
+                random_state=random_state,
+                ref_max_modified_date=ref_max_modified_date,
+                conformer_max_iterations=conformer_max_iterations,
+                augment_ref_pos=augment_ref_pos,
+            )
           conformations[(chain_id, res_id)] = conf
 
           if (

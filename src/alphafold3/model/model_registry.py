@@ -460,9 +460,11 @@ TEMPLATE_POLICIES = {
     # boltz: gemmi keeps the first altloc; a modified residue is atomised (its N stands for it); the YAML takes a whole
     # chain and boltz aligns the query to it
     'boltz2': dict(altloc='first', modified='unk_n', realign='boltz_offset'),
-    # protenix's template featuriser (OpenDDE copies it): prefilter, kalign to the whole SEQRES, a modified residue UNK
-    **{m: dict(modified='unk_n', realign='whole_chain', prefilter=True, hit_letter='X')
-       for m in ('protenix1', 'protenix2', 'mol1', 'opendde')},
+    # protenix's template featuriser: prefilter, kalign to whole SEQRES, modified/MSE -> UNK, drop <5 mapped atom37
+    **{m: dict(modified='unk_n', realign='kalign', prefilter=True, hit_letter='X',
+               mse_as_unk=True, min_mapped_atoms=5)
+       for m in ('protenix1', 'protenix2', 'mol1')},
+    'opendde': dict(modified='unk_n', realign='whole_chain', prefilter=True, hit_letter='X'),
     # HelixFold3 runs AlphaFold 2's template pipeline (TemplateHitFeaturizer): the same prefilter
     # (_assess_hit: a near-duplicate of the query is dropped -- 5K9P on itself never reaches it),
     # the hit's own alignment kept (AF2 realigns only on a sequence mismatch), a modified residue read as UNK
@@ -769,7 +771,8 @@ _FEATURISE = {
     # already use.
     # declared_polymer_bonds: boltz's `bond` constraint between two tokens is a token bond, polymer-polymer included
     # constraints: pocket/contact conditioning from the input's `constraints` (model_features._boltz2_constraints)
-    'boltz2': dict(modified_as_one_token=True, padded_keys=True, declared_polymer_bonds=True, constraints='boltz2',
+    'boltz2': dict(modified_as_one_token=True, padded_keys=True, declared_polymer_bonds=True,
+                   cyclic_from_terminal_bonds=True, constraints='boltz2', template_padding_restype=21,
                    templates=TEMPLATE_POLICIES['boltz2'],
                    **({} if os.environ.get('AF3_NO_BOLTZ2_DROP_OXT')
                       else dict(drop_atoms=('OXT', 'OP3', 'O3P'))),
@@ -886,6 +889,13 @@ _FEATURISE = {
                # tokenising (remove_leaving_atoms), an unflagged OXT stays (featurise_input ccd_leaving_atoms)
                ccd_leaving_atoms=not os.environ.get('AF3_NO_DECLARED_BONDS'),
                drop_inner_terminal_atoms='protenix',
+               keep_unknown_sequence_chains=True,
+               uniref_species_ids=True,
+               cache_conformer_by_res_name=True,
+               free_residue_include_unknown=True,
+               free_residue_include_bonded=True,
+               mse_keep_msa_sequence=True,
+               ligand_only_two_rows=True,
                # replay native's MC dropout and per-pass MSA subsets from the seed; the value is the pair width.
                # Mol-1 never applies MC dropout at inference (mc_dropout_apply_rate 0.0, configs inference.py),
                # though it still makes the draw
@@ -1652,7 +1662,13 @@ def featurise_kwargs(spec):
       # ESMFold2 passes raw unaugmented conformers (no random rotation / N(0,1)
       # translation), including for ions, ligands, and PTMs.
       augment_ref_pos=not knobs.get('esmfold2_ref_pos', False),
-      pair_homomer_msa=bool(knobs.get('pair_homomer_msa', False)))
+      pair_homomer_msa=bool(knobs.get('pair_homomer_msa', False)),
+      clip_msa_deletions=not bool(knobs.get('esm_deletion_mean', False)),
+      nucleic_c1_prime_fallback=(
+          getattr(spec, 'family', None) in model_config.ESMFOLD2_FAMILY),
+      keep_unknown_sequence_chains=bool(knobs.get('keep_unknown_sequence_chains', False)),
+      uniref_species_ids=bool(knobs.get('uniref_species_ids', False)),
+      cache_conformer_by_res_name=bool(knobs.get('cache_conformer_by_res_name', False)))
 
 
 def get(name):

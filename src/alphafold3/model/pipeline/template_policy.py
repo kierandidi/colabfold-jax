@@ -46,14 +46,34 @@ template features, not of its input -- template_modules.Boltz2TemplateEmbedding.
 """
 
 import dataclasses
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 
 import numpy as np
 
-DEFAULT = dict(altloc='occupancy', modified='parent', realign='given', prefilter=False, hit_letter='X', rank=False)
-_AXES = {'altloc': ('occupancy', 'first'), 'modified': ('parent', 'unk_n', 'drop_hit', 'unk_restype'),
-         'realign': ('given', 'whole_chain', 'boltz_offset'), 'prefilter': (False, True), 'hit_letter': ('X', 'parent'),
-         'rank': (False, True)}
+DEFAULT = dict(
+    altloc='occupancy',
+    modified='parent',
+    realign='given',
+    prefilter=False,
+    hit_letter='X',
+    rank=False,
+    mse_as_unk=False,
+    min_mapped_atoms=0,
+)
+_AXES = {
+    'altloc': ('occupancy', 'first'),
+    'modified': ('parent', 'unk_n', 'drop_hit', 'unk_restype'),
+    'realign': ('given', 'whole_chain', 'kalign', 'boltz_offset'),
+    'prefilter': (False, True),
+    'hit_letter': ('X', 'parent'),
+    'rank': (False, True),
+    'mse_as_unk': (False, True),
+    'min_mapped_atoms': (0, 5),
+}
 
 # OpenFold3 TemplatePreprocessorSettings.cif_direct_min_score
 RANK_MIN_SCORE = 0.1
@@ -105,7 +125,7 @@ def apply(fold_input, policy):
       qmap = dict(t.query_to_template_map)
       seqres = None
       if p['prefilter'] or p['realign'] != 'given' or p['rank']:
-        seqres, date = template_seqres(t.mmcif, p['hit_letter'])
+        seqres, date = template_seqres(t.mmcif, p['hit_letter'], mse_as_unk=p['mse_as_unk'])
       if p['prefilter']:
         hit = ''.join(seqres[j] for j in sorted(qmap.values()) if j < len(seqres))
         if date and date > PREFILTER_CUTOFF:
@@ -116,18 +136,29 @@ def apply(fold_input, policy):
           continue
       if p['realign'] == 'whole_chain':
         qmap = global_align(query, seqres)
+      elif p['realign'] == 'kalign':
+        qmap = kalign_align(query, seqres)
       elif p['realign'] == 'boltz_offset':
         qmap = boltz_offset_map(query, seqres)
         if not qmap:
           continue
+      processed = None
       if p['prefilter']:
         processed = ''.join(seqres[qmap[i]] for i in sorted(qmap))
         if processed in seen:
           continue
-        seen.add(processed)
       cif = t.mmcif
       if p['altloc'] == 'first' or p['modified'] == 'unk_n':
-        cif = rewrite_mmcif(cif, first_altloc=p['altloc'] == 'first', modified_unk_n=p['modified'] == 'unk_n')
+        cif = rewrite_mmcif(
+            cif,
+            first_altloc=p['altloc'] == 'first',
+            modified_unk_n=p['modified'] == 'unk_n',
+            mse_as_unk=p['mse_as_unk'],
+        )
+      if p['min_mapped_atoms'] and _mapped_atom37_count(cif, qmap) < p['min_mapped_atoms']:
+        continue
+      if processed is not None:
+        seen.add(processed)
       tpl = fi.Template(mmcif=cif, query_to_template_map=qmap)
       if p['rank']:
         # seq_id and q_cov are both over the query's length (compute_sequence_identity_and_coverage: every query
@@ -269,9 +300,9 @@ def _residue_names(cif):
   return set(struc.filter_to_entity_type(protein=True, rna=True, dna=True, dna_rna_hybrid=True).res_name)
 
 
-def template_seqres(cif, modified_letter='X'):
+def template_seqres(cif, modified_letter='X', mse_as_unk=False):
   """(one-letter SEQRES of the template's protein chain, its oldest revision date). A modified residue is 'X'
-  (protenix's parser) or its CCD parent's letter (IntelliFold's); MSE is M either way."""
+  (protenix's parser) or its CCD parent's letter (IntelliFold's); MSE is 'X' when mse_as_unk else 'M'."""
   from alphafold3 import structure
   from alphafold3.constants import residue_names
   struc = structure.from_mmcif(cif, fix_mse_residues=False, fix_arginines=False, include_bonds=False,
@@ -284,10 +315,105 @@ def template_seqres(cif, modified_letter='X'):
         include_missing_residues=True, fix_non_standard_polymer_res=True).values()))
     seq = ''.join(one.get(n, one.get(pn, 'X')) for n, pn in zip(names, parents))
   else:
-    seq = ''.join('M' if n == 'MSE' else one.get(n, 'X') for n in names)
+    seq = ''.join(('X' if mse_as_unk else 'M') if n == 'MSE' else one.get(n, 'X') for n in names)
   dates = (re.findall(r'(\d{4}-\d{2}-\d{2})', cif.split('_pdbx_audit_revision_history', 1)[1][:4000])
            if '_pdbx_audit_revision_history' in cif else [])
   return seq, (min(dates) if dates else '')
+
+
+def _mapped_atom37_count(cif, qmap):
+  """Count resolved atom37 entries mapped by `qmap` before padding or expansion."""
+  from alphafold3 import structure
+  from alphafold3.constants import atom_types
+  if not qmap:
+    return 0
+  struc = structure.from_mmcif(
+      cif, fix_mse_residues=True, fix_arginines=True,
+      include_bonds=False, include_water=False, include_other=True,
+  ).filter_to_entity_type(protein=True)
+  mask = struc.to_res_arrays(
+      include_missing_residues=True, atom_order=atom_types.ATOM37_ORDER,
+  ).atom_mask
+  idxs = [j for j in qmap.values() if 0 <= j < len(mask)]
+  return int(mask[idxs].sum()) if idxs else 0
+
+
+def _alignment_to_map(q_aln, t_aln):
+  q_idx = t_idx = -1
+  out = {}
+  for qa, ta in zip(q_aln, t_aln):
+    if qa != '-':
+      q_idx += 1
+    if ta != '-':
+      t_idx += 1
+    if qa != '-' and ta != '-':
+      out[q_idx] = t_idx
+  return out
+
+
+def _gonnet_align(query, template):
+  """Pairwise global alignment using Kalign's Gonnet 1992 parameters."""
+  from Bio import Align
+  from Bio.Align import substitution_matrices
+  mat = substitution_matrices.load('GONNET1992')
+  alpha = mat.alphabet
+  if 'X' not in alpha:
+    arr = np.zeros((len(alpha) + 1, len(alpha) + 1), dtype=float)
+    arr[:len(alpha), :len(alpha)] = np.asarray(mat)
+    mat = substitution_matrices.Array(alphabet=alpha + 'X', data=arr)
+  valid = set(mat.alphabet)
+  q_clean = ''.join(c if c in valid else 'X' for c in query.upper())
+  t_clean = ''.join(c if c in valid else 'X' for c in template.upper())
+  aligner = Align.PairwiseAligner()
+  aligner.mode = 'global'
+  aligner.substitution_matrix = mat
+  aligner.open_gap_score = -11.0
+  aligner.extend_gap_score = -0.85
+  aligner.end_gap_score = -0.45
+  hit = next(iter(aligner.align(q_clean, t_clean)))
+  out = {}
+  for (qs, qe), (ts, te) in zip(*hit.aligned):
+    for k in range(qe - qs):
+      out[int(qs + k)] = int(ts + k)
+  return out
+
+
+def kalign_align(query, template):
+  """Align `query` onto `template` using Kalign (package or binary), falling back to Kalign's Gonnet DP."""
+  if not query or not template:
+    return {}
+  if len(query) >= 6 and len(template) >= 6:
+    try:
+      import kalign as kalign_pkg  # pylint: disable=g-import-not-at-top
+      q_aln, t_aln = kalign_pkg.align([query, template])
+      return _alignment_to_map(q_aln, t_aln)
+    except ImportError:
+      pass
+    binary = os.environ.get('KALIGN_BINARY') or shutil.which('kalign')
+    if binary and os.access(binary, os.X_OK):
+      with tempfile.TemporaryDirectory() as tmpdir:
+        in_fa = os.path.join(tmpdir, 'in.fasta')
+        out_fa = os.path.join(tmpdir, 'out.fasta')
+        with open(in_fa, 'w', encoding='utf-8') as f:
+          f.write(f'>0\n{query}\n>1\n{template}\n')
+        proc = subprocess.run(
+            [binary, '-i', in_fa, '-o', out_fa, '-format', 'fasta'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+        )
+        if proc.returncode != 0:
+          raise RuntimeError(
+              f'kalign failed ({proc.returncode}): {proc.stderr.decode("utf-8", "replace")}'
+          )
+        seqs = []
+        with open(out_fa, encoding='utf-8') as f:
+          for line in f:
+            if line.startswith('>'):
+              seqs.append([])
+            else:
+              seqs[-1].append(line.strip())
+        if len(seqs) == 2:
+          return _alignment_to_map(''.join(seqs[0]), ''.join(seqs[1]))
+  return _gonnet_align(query, template)
 
 
 def boltz_offset_map(query, template):
@@ -304,8 +430,11 @@ def boltz_offset_map(query, template):
   aligner = Align.PairwiseAligner(scoring='blastp')
   aligner.mode = 'local'
   aligner.open_gap_score = aligner.extend_gap_score = -1000
+  alphabet = set(aligner.substitution_matrix.alphabet)
+  q_clean = ''.join(c if c in alphabet else 'X' for c in query.upper())
+  t_clean = ''.join(c if c in alphabet else 'X' for c in template.upper())
   mapping = {}
-  for hit in aligner.align(query, template):
+  for hit in aligner.align(q_clean, t_clean):
     i, j = hit.coordinates[:, 0]
     offset = int(j - i)
     for q in range(max(0, -offset), min(len(query), len(template) - offset)):
@@ -337,7 +466,7 @@ def global_align(a, b):
   return out
 
 
-def rewrite_mmcif(cif, first_altloc=False, modified_unk_n=False):
+def rewrite_mmcif(cif, first_altloc=False, modified_unk_n=False, mse_as_unk=False):
   """A template mmCIF with the policy's altloc and modified-residue rules applied, in a form AF3's template featuriser
   then reproduces. first_altloc: each residue keeps its FIRST altloc, where AF3 keeps the highest occupancy (5K9P: LYS
   29 and GLY 76 move 0.09 / 0.17 A). modified_unk_n: a modified amino acid (outside the 20 and MSE, which every vendor
@@ -371,8 +500,10 @@ def rewrite_mmcif(cif, first_altloc=False, modified_unk_n=False):
             continue
           r[c['label_alt_id']] = '.'
         comp = r[c['label_comp_id']]
-        if modified_unk_n and r[c['group_PDB']] == 'HETATM' and comp not in _STANDARD_AA \
-            and comp not in ('MSE', 'UNK') and r[c['label_seq_id']] not in ('.', '?'):
+        if (modified_unk_n and comp not in _STANDARD_AA and comp != 'UNK'
+            and (comp != 'MSE' or mse_as_unk)
+            and (r[c['group_PDB']] == 'HETATM' or (mse_as_unk and comp == 'MSE'))
+            and r[c['label_seq_id']] not in ('.', '?')):
           modified.add(comp)
           if r[c['label_atom_id']] != 'N' or key in seen_n:
             continue

@@ -458,13 +458,13 @@ def attach_structural_batch(batch_dict, refeaturise, *,
 
   def p_ref(cls, all_token_atoms_layout, ccd, padding_shapes, chemical_components_data,
             random_state, ref_max_modified_date, conformer_max_iterations,
-            ligand_ligand_bonds=None, augment_ref_pos=True):
+            ligand_ligand_bonds=None, augment_ref_pos=True, **kwargs):
     cap['ccd'], cap['ccd_data'] = ccd, chemical_components_data
     cap['refmax'], cap['confiter'] = ref_max_modified_date, conformer_max_iterations
     return o_ref(cls, all_token_atoms_layout, ccd, padding_shapes,
                  chemical_components_data, random_state, ref_max_modified_date,
                  conformer_max_iterations, ligand_ligand_bonds,
-                 augment_ref_pos=augment_ref_pos)
+                 augment_ref_pos=augment_ref_pos, **kwargs)
 
   MF.tokenizer = p_tok
   MF.AtomCrossAtt.compute_features = classmethod(p_aca)
