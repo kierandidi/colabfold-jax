@@ -35,6 +35,7 @@ import sys
 # this variable (opendde/model/layer_norm); an implementation choice, so the
 # stock torch LayerNorm is the reference. ("torch" is also OpenDDE's default.)
 os.environ.setdefault('LAYERNORM_TYPE', 'torch')
+os.environ.setdefault('OPENDDE_ROOT_DIR', dev_path('~'))
 
 import numpy as np
 

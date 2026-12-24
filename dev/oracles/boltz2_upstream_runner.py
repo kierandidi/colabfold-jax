@@ -44,9 +44,29 @@ def _boltz_csv(paired, unpaired):
                                         zip(keys + [-1] * len(ur), pr + ur)])
 
 
+def _check_asym_homomer_mods(j):
+  """Stock Boltz-2 schema.py groups polymer entities by (type, sequence) and broadcasts
+  items[0]'s modifications across all identical-sequence chains."""
+  seen = {}
+  for entry in j['sequences']:
+    (kind, e), = entry.items()
+    if kind not in ('protein', 'rna', 'dna'):
+      continue
+    key = (kind, e['sequence'])
+    mods = tuple(sorted(
+        (m.get('ptmPosition', m.get('basePosition')), m.get('ptmType', m.get('modificationType')))
+        for m in e.get('modifications', [])))
+    if key in seen and seen[key] != mods:
+      print('VENDOR_NA: stock Boltz-2 schema.py broadcasts modifications across identical-sequence '
+            f'{kind} chains', file=sys.stderr)
+      sys.exit(3)
+    seen[key] = mods
+
+
 def _yaml_from_af3(j, msa_dir):
   """AF3 fold-input JSON -> boltz YAML text (the schema boltz documents)."""
   import yaml
+  _check_asym_homomer_mods(j)
   seqs, templates = [], []
   for entry in j['sequences']:
     (kind, e), = entry.items()
