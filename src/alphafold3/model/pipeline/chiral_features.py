@@ -804,7 +804,7 @@ def apply_query_letter_on_atomized(batch, fold_input, *, nucleic=True):
        for t in range(n_tok)],
       dtype=object,
   )
-  chain_live_cache: dict[str, np.ndarray] = {}
+  chain_live_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
   for t in np.flatnonzero(poly):
     s = np.flatnonzero(mask[t])
     if not s.size or str(layout.res_name[t, s[0]]) in standard:
@@ -828,13 +828,16 @@ def apply_query_letter_on_atomized(batch, fold_input, *, nucleic=True):
     old = int(msa[0, t])
     if old == cls:
       continue
-    chain_live = chain_live_cache.get(cid)
-    if chain_live is None:
+    cached = chain_live_cache.get(cid)
+    if cached is None:
       cols = np.flatnonzero(tok_chain == cid)
       chain_live = (rows[:, cols] & (msa[:, cols] != gap)).any(axis=1)
       chain_live[0] = True
-      chain_live_cache[cid] = chain_live
-    hit = chain_live & rows[:, t] & (msa[:, t] == old)
+      query_rows = chain_live & (msa[:, cols] == msa[0, cols]).all(axis=1)
+      cached = (chain_live, query_rows)
+      chain_live_cache[cid] = cached
+    chain_live, query_rows = cached
+    hit = query_rows & rows[:, t] & (msa[:, t] == old)
     n = max(int(chain_live.sum()), 1)
     delta = min(hit.sum() / n, max(float(profile[t, old]), 0.0), max(1.0 - float(profile[t, cls]), 0.0))
     profile[t, old] -= delta
