@@ -334,3 +334,28 @@ def test_crop_checks_source_identities_before_linked_residue_aliases(tmp_path):
   assert inp.residue_type_aliases
   assert ac.annotated_cif_to_input(prepared, model='openbind0').protein_context == inp.protein_context
   assert fi.Input.from_json(inp.to_json()).protein_context == inp.protein_context
+
+
+@pytest.mark.parametrize('model', ['esmfold2_1_fast', 'chai1'])
+def test_asymmetric_homomer_crops_share_entity_id(tmp_path, model):
+  codes = [residue_names.PROTEIN_COMMON_ONE_TO_THREE[a] for a in SEQUENCE]
+  keep_a, keep_b = [0, 1, 2, 3], [2, 3, 4, 5, 6]
+  full_a = _atoms()
+  crop_a = full_a[np.isin(full_a.res_id, 1 + np.array(keep_a))]
+  full_b = _atoms()
+  full_b.chain_id[:] = 'B'
+  full_b.coord += [0, 12, 0]
+  crop_b = full_b[np.isin(full_b.res_id, 1 + np.array(keep_b))]
+  chain_c = _atoms('GGG')
+  chain_c.chain_id[:] = 'C'
+  chain_c.coord += [0, 24, 0]
+  path = tmp_path / 'homomer.cif'
+  ac.write_annotated_cif(concatenate([crop_a, crop_b, chain_c]), path, folding_controls={'chains': {
+      'A': {'proteinContext': dict(residues=codes, indices=keep_a)},
+      'B': {'proteinContext': dict(residues=codes, indices=keep_b)},
+  }})
+  inp = ac.annotated_cif_to_input(path, model=model)
+  batch = _features(inp, model)
+  n = len(keep_a) + len(keep_b) + 3
+  np.testing.assert_array_equal(batch['entity_id'][:n], [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2])
+  np.testing.assert_array_equal(batch['sym_id'][:n], [1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 1])

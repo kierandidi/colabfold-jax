@@ -2282,14 +2282,15 @@ def _entity_keys(fold_input, rule):
     'letters'  openfold3/openbind0 key an entity on the sequence string alone (openfold3 0.5.0
                core/data/primitives/structure/query.py:547).
   """
-  if not rule:
-    return {}
-  from alphafold3.common import folding_input as fi
   out = {}
-  for c in fold_input.chains:
-    if isinstance(c, (fi.ProteinChain, fi.RnaChain, fi.DnaChain)):
-      letters = getattr(c, '_sequence', None) or c.sequence
-      out[str(c.id)] = (f'{type(c).__name__}:' if rule == 'kind' else 'polymer:') + letters
+  if rule:
+    from alphafold3.common import folding_input as fi
+    for c in fold_input.chains:
+      if isinstance(c, (fi.ProteinChain, fi.RnaChain, fi.DnaChain)):
+        letters = getattr(c, '_sequence', None) or c.sequence
+        out[str(c.id)] = (f'{type(c).__name__}:' if rule == 'kind' else 'polymer:') + letters
+  for chain_id, (residues, _) in (getattr(fold_input, 'protein_context', None) or {}).items():
+    out.setdefault(str(chain_id), tuple(residues))
   return out
 
 
