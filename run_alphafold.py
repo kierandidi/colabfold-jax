@@ -487,8 +487,8 @@ _NUM_SAMPLING_STEPS = flags.DEFINE_integer(
     " default, which is what every released number was measured at. It is a"
     ' flag because step count is a REAL variable when something is placed'
     ' wrongly: a group that gets worse with more steps is being pushed by the'
-    ' loop, and one that is flat is not short of budget. ESMFold2 defaults to'
-    ' 15, AF3 to 200.',
+    ' loop, and one that is flat is not short of budget. ESMFold2 6B defaults'
+    ' to 200 (lm600m/lm300m to 15), AF3 to 200.',
     lower_bound=1,
 )
 _NUM_RECYCLES = flags.DEFINE_integer(

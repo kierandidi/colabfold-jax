@@ -321,6 +321,13 @@ def test_the_lm_tier_pair_are_served_from_the_repos_that_have_the_head():
 
   assert sources.SOURCES['esmfold2_lm600m']['repo'] == 'Synthyra/ESMFold2-600'
   assert sources.SOURCES['esmfold2_lm300m']['repo'] == 'Synthyra/ESMFold2-300'
+  assert (model_registry.get('esmfold2_lm600m').weights_source
+          == 'https://huggingface.co/Synthyra/ESMFold2-600')
+  assert (model_registry.get('esmfold2_lm300m').weights_source
+          == 'https://huggingface.co/Synthyra/ESMFold2-300')
+  for m in ('esmfold2', 'esmfold2_fast', 'esmfold2_1', 'esmfold2_1_fast'):
+    assert (model_registry.get(m).weights_source
+            == f'https://huggingface.co/biohub/{model_registry.ESMFOLD2_HUB_IDS[m]}')
 
 
 def test_esmfold2_released_and_lm_tier_defaults_match_stock():

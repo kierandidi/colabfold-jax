@@ -589,13 +589,13 @@ ESMFOLD2_VARIANTS = {
     # bit-identical to biohub's step1500k. These were the only members of
     # NO_CONFIDENCE_HEAD, which is why that tuple is now empty.
     'esmfold2_lm600m': dict(
-        hub='ESMFold2-600', trunk=24, msa=0,
+        org='Synthyra', hub='ESMFold2-600', trunk=24, msa=0,
         coda=0, lm_enc=0, msa_w=0, bins=128, conf_bins=128, esmc='esmc_600m'),
     # Identical to the row above in every field but the tower: the two configs
     # differ only in esmc_id, lm_d_model (960 vs 1152) and lm_num_layers (30 vs
     # 36), all of which live in the LM, not the folding trunk.
     'esmfold2_lm300m': dict(
-        hub='ESMFold2-300', trunk=24, msa=0,
+        org='Synthyra', hub='ESMFold2-300', trunk=24, msa=0,
         coda=0, lm_enc=0, msa_w=0, bins=128, conf_bins=128, esmc='esmc_300m'),
 }
 
@@ -1597,8 +1597,9 @@ MODEL_SPECS = {
     # redistributing these weights, which understated what the cards say.
     **{m: ModelSpec(m, trained_fourier=True,
                     weights_licence='the MIT License',
-                    weights_source='https://huggingface.co/biohub/%s' % hub)
-       for m, hub in ESMFOLD2_HUB_IDS.items()},
+                    weights_source='https://huggingface.co/%s/%s' % (
+                        v.get('org', 'biohub'), v['hub']))
+       for m, v in ESMFOLD2_VARIANTS.items()},
 }
 
 # Historical / abbreviated spellings, kept working.
