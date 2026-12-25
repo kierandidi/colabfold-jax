@@ -792,13 +792,22 @@ def _chai_msa(batch, fold_input):
   resi = np.asarray(batch['residue_index']).reshape(-1)
   profile = np.array(batch['profile'], np.float32)
   del_mean = np.array(batch['deletion_mean'], np.float32)
-  msa, mask, dele = np.array(batch['msa']), np.array(batch['msa_mask']), np.array(batch['deletion_matrix'])
+  msa = np.array(batch['msa'])
+  mask = np.array(batch['msa_mask'])
+  dele = np.array(batch['deletion_matrix'], dtype=np.uint8)
   # chai's colabfold reader: a UniRef* header is UNIREF90 (2), anything else BFD_UNICLUST (0); matched to our rows by
   # their residues on the chain's columns, first a3m occurrence wins
   source = np.full(msa.shape[0], 2, np.int32)
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
-  to_cls = {c: vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(c, residue_names.UNK)) for c in string.ascii_uppercase}
-  to_cls['-'] = vocab.index(residue_names.GAP)
+  af3_std = {'B': 'D', 'J': 'X', 'O': 'X', 'U': 'C', 'Z': 'E'}
+  af3_cls = {
+      c: vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(
+          af3_std.get(c, c), residue_names.UNK))
+      for c in string.ascii_uppercase
+  }
+  af3_cls['-'] = vocab.index(residue_names.GAP)
+  gap_cls = af3_cls['-']
+  pad_cls = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
   asym_of = _chain_asym_ids(batch, fold_input)
   for chain in fold_input.chains:
     group = asym_of.get(str(chain.id))
@@ -817,18 +826,51 @@ def _chai_msa(batch, fold_input):
       uniref = np.cumsum([h.startswith('UniRef') for h in heads[1:]])
       kept = [0] + [i + 1 for i, h in enumerate(heads[1:]) if not h.startswith('UniRef') or uniref[i] <= _CHAI_UNIREF_QUOTA]
       rows, heads = [rows[i] for i in kept], [heads[i] for i in kept]
-      cols = sel[np.sort(np.unique(resi[sel], return_index=True)[1])]   # first token of each residue
-      want = {}
-      for r, h in zip(rows[1:], heads[1:]):
-        key = bytes(to_cls.get(c, vocab.index(residue_names.UNK)) for c in r if not c.islower())
-        want.setdefault(key, 2 if h.startswith('UniRef') else 0)
+      raw_tok, raw_dl = _chai_tokenise(rows)
+      q_tok = _chai_tokenise([chain.sequence])[0][0]
+      msa[0, sel] = q_tok[col]
+      dele[0, sel] = 0
       n_paired = int(np.asarray(batch.get('num_paired_alignments', 0)))
-      for k in np.flatnonzero(mask[:, cols].any(-1))[1:]:
-        hit = want.get(bytes(msa[k, cols].astype(np.uint8)))
-        if hit is not None and (msa[k, cols] != to_cls['-']).any():
-          source[k] = hit
-        elif hit is None and k >= n_paired and len(kept) < len(uniref) + 1:
-          mask[k, cols] = False                     # a UniRef row past the quota
+      if len(chain.sequence) <= 4:
+        # AF3's short-chain gate (len <= 4) drops supplied alignments; rebuild
+        # Chai's rows directly from the original A3M records.
+        start = max(n_paired, 1)
+        need = start + len(raw_tok) - 1
+        if need > msa.shape[0]:
+          extra = need - msa.shape[0]
+          msa = np.concatenate([msa, np.full((extra, msa.shape[1]), pad_cls, msa.dtype)], axis=0)
+          mask = np.concatenate([mask, np.zeros((extra, mask.shape[1]), mask.dtype)], axis=0)
+          dele = np.concatenate([dele, np.zeros((extra, dele.shape[1]), dele.dtype)], axis=0)
+          source = np.concatenate([source, np.full(extra, 2, source.dtype)], axis=0)
+        for j, (t_row, d_row, h) in enumerate(zip(raw_tok[1:], raw_dl[1:], heads[1:])):
+          dst = start + j
+          msa[dst, sel] = t_row[col]
+          mask[dst, sel] = True
+          dele[dst, sel] = d_row[col]
+          source[dst] = 2 if h.startswith('UniRef') else 0
+        if 'num_alignments' in batch and need > int(np.asarray(batch['num_alignments'])):
+          batch['num_alignments'] = np.asarray(need, dtype=np.asarray(batch['num_alignments']).dtype)
+      else:
+        cols = sel[np.sort(np.unique(resi[sel], return_index=True)[1])]   # first token of each residue
+        want = {}
+        for r, h, t_row, d_row in zip(rows[1:], heads[1:], raw_tok[1:], raw_dl[1:]):
+          key = bytes(af3_cls.get(c, vocab.index(residue_names.UNK)) for c in r if not c.islower())
+          want.setdefault(key, []).append((t_row, d_row, 2 if h.startswith('UniRef') else 0))
+        used = {}
+        for k in np.flatnonzero(mask[:, cols].any(-1))[1:]:
+          if (msa[k, cols] == gap_cls).all():
+            continue
+          key = bytes(msa[k, cols].astype(np.uint8))
+          entries = want.get(key)
+          if entries is not None:
+            idx = used.get(key, 0)
+            t_row, d_row, hit_src = entries[min(idx, len(entries) - 1)]
+            used[key] = idx + 1
+            source[k] = hit_src
+            msa[k, sel] = t_row[col]
+            dele[k, sel] = d_row[col]
+          elif k >= n_paired and len(kept) < len(uniref) + 1:
+            mask[k, sel] = False                     # a UniRef row past the quota
     if len(rows) > 1:
       tok, dl = _chai_tokenise([chain.sequence] + rows)
       _, keep = np.unique(tok, axis=0, return_index=True)
