@@ -2957,6 +2957,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     return _bioemu2_features(batch, fold_input, cyclic)
   if cyclic:
     cyclic_period(batch, cyclic, fold_input=fold_input)
+  if knobs.get('cyclic_from_terminal_bonds') and fold_input is not None:
+    _cyclic_from_terminal_bonds(batch, fold_input)
   # A KNOB, not a name test, and the registry derives it from
   # model_config.CENTRE_REF_CONFORMERS so the two cannot drift. It has to be a
   # knob because every caller guards this whole step on `if spec.featurise:` --
@@ -3649,7 +3651,12 @@ def cyclic_period(batch, chains=True, fold_input=None):
     period[selected] = len(np.unique(residue_index[selected]))
 
   if chains is True:
-    for a in np.unique(asym_id[asym_id > 0]):
+    is_ligand = (np.asarray(batch['is_ligand']).astype(bool)
+                 if 'is_ligand' in batch else np.zeros(asym_id.shape, bool))
+    is_water = (np.asarray(batch['is_water']).astype(bool)
+                if 'is_water' in batch else np.zeros(asym_id.shape, bool))
+    polymer = (asym_id > 0) & ~is_ligand & ~is_water
+    for a in np.unique(asym_id[polymer]):
       wrap_at_own_length(a)
   elif isinstance(chains, dict):
     for key, value in chains.items():
@@ -3664,6 +3671,53 @@ def cyclic_period(batch, chains=True, fold_input=None):
                        f'{sorted(by_id)}')
     for chain_id in chains:
       wrap_at_own_length(by_id[chain_id])
+  batch['cyclic_period'] = period
+  return batch
+
+
+def _cyclic_from_terminal_bonds(batch, fold_input):
+  """Infer Boltz-2 cyclic periods from declared first-to-last polymer bonds."""
+  pairs = _restraint_bond_pairs(fold_input, implicit_nucleic=True)
+  if not pairs:
+    return batch
+  by_id = _chain_asym_ids(batch, fold_input)
+  asym_id = np.asarray(batch['asym_id'])
+  residue_index = np.asarray(batch['residue_index'])
+  polymers = {c.id for c in fold_input.chains
+              if type(c).__name__ in ('ProteinChain', 'RnaChain', 'DnaChain')}
+  layout = batch.get('token_atoms_layout')
+  res_of_key = {}
+  if layout is not None:
+    layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+    ref_mask = np.asarray(batch['ref_mask']).astype(bool)
+    for t, s in zip(*np.nonzero(ref_mask)):
+      res_of_key.setdefault((str(layout.chain_id[t, s]), int(layout.res_id[t, s])), int(residue_index[t]))
+  bounds = {}
+  for cid in polymers:
+    a = by_id.get(cid)
+    if a is None:
+      continue
+    res = np.unique(residue_index[asym_id == a])
+    if res.size > 2:
+      bounds[cid] = (a, int(res[0]), int(res[-1]), int(res.size))
+  if not bounds:
+    return batch
+  inferred = {}
+  for p, q in pairs:
+    if p[0] != q[0] or p[0] not in bounds:
+      continue
+    a, r0, r1, n_res = bounds[p[0]]
+    rp = res_of_key.get((str(p[0]), int(p[1])), int(p[1]) - 1)
+    rq = res_of_key.get((str(q[0]), int(q[1])), int(q[1]) - 1)
+    if {rp, rq} == {r0, r1}:
+      inferred[a] = n_res
+  if not inferred:
+    return batch
+  period = (np.array(batch['cyclic_period'], dtype=np.int32, copy=True)
+            if 'cyclic_period' in batch else np.zeros(asym_id.shape, np.int32))
+  for a, n_res in inferred.items():
+    sel = (asym_id == a) & (period == 0)
+    period[sel] = n_res
   batch['cyclic_period'] = period
   return batch
 
