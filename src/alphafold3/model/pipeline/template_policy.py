@@ -232,8 +232,8 @@ def unknown_restype_templates(batch, fold_input):
     if not isinstance(chain, fi.ProteinChain) or not chain.templates:
       continue
     grp = asym_of.get(str(chain.id))
-    if grp is None:
-      continue                  # the cleaning dropped this chain
+    if grp is None or len(chain.sequence) <= 4:
+      continue                  # dropped chain, or <=4 residues where AF3 skips templates
     for k, t in enumerate(chain.templates[:aatype.shape[0]]):
       struc = structure.from_mmcif(t.mmcif, fix_mse_residues=False, fix_arginines=False, include_bonds=False,
                                    include_water=False, include_other=True).filter_to_entity_type(protein=True)

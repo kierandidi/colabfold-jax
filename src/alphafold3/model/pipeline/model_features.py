@@ -3298,16 +3298,29 @@ def _of3_paired_query_row(batch, fold_input):
   paired = [grp for c in fold_input.chains if _has_alignment(getattr(c, 'paired_msa', None))
             and (grp := asym_of.get(str(c.id))) is not None]
   unpaired_tok = ~np.isin(asym, paired)
+  # Preserve the final row when the MSA table is completely full instead of
+  # silently dropping a live alignment row.
+  full = ('msa_mask' in batch
+          and np.asarray(batch['msa_mask']).shape[0] > 0
+          and bool(np.asarray(batch['msa_mask'])[-1].any()))
   for k in ('msa', 'msa_mask', 'deletion_matrix'):
     if k not in batch:
       continue
     v = np.asarray(batch[k])
+    if v.shape[0] == 0:
+      continue
     row = v[:1].copy()
     if k == 'msa':
       row[0, unpaired_tok] = gap
     elif k == 'deletion_matrix':
       row[0, unpaired_tok] = 0
-    batch[k] = np.concatenate([v[:1], row, v[1:-1]], 0)
+    tail = v[1:] if full else v[1:-1]
+    batch[k] = np.concatenate([v[:1], row, tail], 0)
+  if 'num_alignments' in batch and 'msa_mask' in batch:
+    batch['num_alignments'] = np.asarray(
+        int(np.asarray(batch['msa_mask']).any(-1).sum()),
+        dtype=np.asarray(batch['num_alignments']).dtype,
+    )
 
 
 def _modified_restype_protein_letter(batch, fold_input, rebuild_profile=True):
@@ -3919,13 +3932,25 @@ def _drop_metal_token_bonds(batch, fold_input):
   metal = lambda end: end[0] in ligands and _ligand_atom_element(fold_input, ccd, end) not in _OF3_NONMETALS
   ref_mask = np.asarray(batch['ref_mask']).astype(bool)
   token_of = {}
+  res_tokens = {}
   for t, s in zip(*np.nonzero(ref_mask)):
-    token_of.setdefault((str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])), int(t))
+    cid, rid, aname = str(layout.chain_id[t, s]), int(layout.res_id[t, s]), str(layout.atom_name[t, s])
+    token_of.setdefault((cid, rid, aname), int(t))
+    res_tokens.setdefault((cid, rid), set()).add(int(t))
   drop = set()
   for a, b in pairs_in:
     a, b = (str(a[0]), int(a[1]), str(a[2])), (str(b[0]), int(b[1]), str(b[2]))
-    if (metal(a) or metal(b)) and a in token_of and b in token_of:
-      drop |= {(token_of[a], token_of[b]), (token_of[b], token_of[a])}
+    ma, mb = metal(a), metal(b)
+    if not (ma or mb):
+      continue
+    # AF3's polymer-ligand bond gather may map an atomised polymer residue's bond
+    # onto its representative/CA token rather than the specific sidechain atom token,
+    # so drop every bond between the metal token and any token of the partner residue.
+    ta_set = {token_of[a]} if (ma and a in token_of) else res_tokens.get((a[0], a[1]), set())
+    tb_set = {token_of[b]} if (mb and b in token_of) else res_tokens.get((b[0], b[1]), set())
+    for ta in ta_set:
+      for tb in tb_set:
+        drop |= {(ta, tb), (tb, ta)}
   if not drop:
     return batch
   for key in ('tokens_to_polymer_ligand_bonds', 'tokens_to_ligand_ligand_bonds'):
