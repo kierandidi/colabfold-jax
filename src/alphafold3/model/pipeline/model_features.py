@@ -1150,17 +1150,20 @@ def _a3m_row_parser(rna=False):
   return parse
 
 
-def _set_msa(batch, msa, dele, real, gap):
+def _set_msa(batch, msa, dele, real, gap, *, clip_deletions=True):
   """Writes a rebuilt MSA, every row live on the real tokens, over the batch's, padded with masked gap rows to the depth
   the batch had; returns that padding for the caller's other per-row features."""
   n_row = msa.shape[0]
   rows = max(n_row, np.asarray(batch['msa']).shape[0])
   pad = lambda x, v: np.concatenate([x, np.full((rows - n_row,) + x.shape[1:], v, x.dtype)]) if rows > n_row else x
-  dt = np.asarray(batch['deletion_matrix']).dtype
-  lim = np.iinfo(dt).max if np.issubdtype(dt, np.integer) else np.inf
   batch['msa'] = pad(msa, gap).astype(np.asarray(batch['msa']).dtype)
   batch['msa_mask'] = pad(np.broadcast_to(real, msa.shape), False).astype(np.asarray(batch['msa_mask']).dtype)
-  batch['deletion_matrix'] = pad(np.minimum(dele, lim), 0).astype(dt)     # int8 as AF3's safe_cast_int8
+  if clip_deletions:
+    dt = np.asarray(batch['deletion_matrix']).dtype
+    lim = np.iinfo(dt).max if np.issubdtype(dt, np.integer) else np.inf
+    batch['deletion_matrix'] = pad(np.minimum(dele, lim), 0).astype(dt)     # int8 as AF3's safe_cast_int8
+  else:
+    batch['deletion_matrix'] = pad(dele, 0).astype(np.int32)
   if 'num_alignments' in batch:
     batch['num_alignments'] = np.asarray(n_row, np.asarray(batch['num_alignments']).dtype)
   return pad
@@ -1261,7 +1264,7 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
                       + [(None, r) for r in unpaired]):
       line = line.strip()
       flat = line.replace('-', '').upper()
-      if not line or flat in seen:
+      if not flat or flat in seen:
         continue
       seen.add(flat)
       rows.append((key, line))
@@ -1329,7 +1332,7 @@ def _boltz_msa(batch, fold_input, variant='boltz2'):
       sub = np.minimum(msa[:depth][:, sel], n_cls - 1)
       profile[sel] = (np.arange(n_cls) == sub[..., None]).mean(0)
       del_mean[sel] = dele[:depth][:, sel].mean(0)
-    pad = _set_msa(batch, msa, dele, real, gap)
+    pad = _set_msa(batch, msa, dele, real, gap, clip_deletions=False)
     batch['msa_paired'] = pad(flag, 0)
     batch['profile'] = profile.astype(np.asarray(batch['profile']).dtype)
     batch['deletion_mean'] = del_mean.astype(np.asarray(batch['deletion_mean']).dtype)
