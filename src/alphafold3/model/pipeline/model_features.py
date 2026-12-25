@@ -1801,6 +1801,17 @@ def _complex_msa_profile(batch, unk=20):
   return batch
 
 
+def _fold_input_has_msa(fold_input):
+  """True when any protein chain carries a non-trivial unpaired or paired alignment (>1 sequence)."""
+  if fold_input is None:
+    return False
+  for c in getattr(fold_input, 'protein_chains', ()):
+    for msa in (getattr(c, 'unpaired_msa', None), getattr(c, 'paired_msa', None)):
+      if msa and sum(1 for line in msa.splitlines() if line.startswith('>')) > 1:
+        return True
+  return False
+
+
 def _native_nonprotein_msa(batch, unk=20, gap=21):
   """OpenDDE's MSA on non-protein tokens: a ligand reads UNK in every row and profile, a nucleic chain's all-gap rows repeat its query."""
   if 'msa' not in batch:
@@ -3012,7 +3023,9 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _free_standard_residue_bonds(batch, fold_input)
   if knobs.get('query_letter_msa'):
     from alphafold3.model.pipeline import chiral_features
-    chiral_features.apply_query_letter_on_atomized(batch, fold_input)
+    mode = knobs['query_letter_msa']
+    nucleic = mode == 'all' or (mode == 'all_if_msa' and _fold_input_has_msa(fold_input))
+    chiral_features.apply_query_letter_on_atomized(batch, fold_input, nucleic=nucleic)
   if knobs.get('ccd_restype'):
     from alphafold3.model import model_config
     _ccd_restype(batch, fold_input, dna_unknown=spec.family in model_config.PROTENIX_DN_CLASS)

@@ -837,7 +837,8 @@ _FEATURISE = {
                     # and deduplicates a protein chain's unpaired MSA, which AF3 keeps as supplied
                     dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
                     # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
-                    pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa=True,
+                    # (nucleic too when OpenDDE runs --use_msa true; offline single-seq runs make_dummy_feature)
+                    pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa='all_if_msa',
                     # after the centring its featuriser moves each reference conformer by U(-1, 1) per axis
                     translate_conformers=True,
                     # ccd_restype: a non-standard residue reads its CCD one-letter code (add_cano_seq_resname)
@@ -872,8 +873,9 @@ _FEATURISE = {
                templates=TEMPLATE_POLICIES[m],
                native_nonprotein_msa=not os.environ.get('AF3_NO_PX_NONPROTEIN_MSA'),
                dedupe_unpaired_msa=not os.environ.get('AF3_NO_DEDUPE_UNPAIRED_MSA'),
-               # protenix configs_inference msa_pair_as_unpair True; its MSA query row is the sequence as typed
-               pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa=True,
+               # protenix configs_inference msa_pair_as_unpair True; InferenceMSAFeaturizer writes the raw
+               # JSON sequence letter on protein, RNA and DNA query rows (e.g. G->OMC reads G in msa/profile)
+               pair_as_unpair=not os.environ.get('AF3_NO_PX_PAIR_AS_UNPAIR'), query_letter_msa='all',
                translate_conformers=True,
                # ccd_restype: a non-standard residue reads its CCD one-letter code (add_cano_seq_resname)
                ccd_restype=not os.environ.get('AF3_NO_PX_CCD_RESTYPE'),
