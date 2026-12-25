@@ -35,6 +35,8 @@ class AF2ModelRunner:
                use_bfloat16=True, num_msa=512, num_extra_msa=1024,
                model_names=None, use_cluster_profile=True,
                use_templates=False, use_mlm=True, use_dropout=False):
+    if num_recycles < 0:
+      raise ValueError(f'num_recycles must be >= 0, got {num_recycles}')
     self._spec = spec
     self._device = device
     self._model_dir = str(model_dir)
