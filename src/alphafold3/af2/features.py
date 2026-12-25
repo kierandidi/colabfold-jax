@@ -114,7 +114,7 @@ def blank_features(L: int, N: int = 1, T: int = 1, eN: int = 1) -> dict:
   '''
   return {
       'aatype': np.zeros(L, int),
-      'target_feat': np.zeros((L, 20)),
+      'target_feat': np.zeros((L, 21)),
       'msa_feat': np.zeros((N, L, MSA_FEAT_DIM)),
 
       'seq_mask': np.ones(L),
@@ -301,6 +301,7 @@ def from_af3_batch(batch, num_seq: int = 1, num_templates: int = 1,
   inputs['entity_id'] = np.asarray(tok.entity_id)[:L].astype(float)
 
   aatype = AF3_TO_AF2_AATYPE[np.asarray(tok.aatype)[:L].astype(int)]
+  inputs['unk_mask'] = (aatype == rc.restype_num)
   seq = ''.join(rc.restypes_with_x_and_gap[i] for i in aatype)
 
   tmpl = template_features(batch, L, alphabet=template_alphabet)

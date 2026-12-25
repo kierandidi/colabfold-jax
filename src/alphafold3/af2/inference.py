@@ -137,9 +137,9 @@ class AF2ModelRunner:
     aatype = jnp.asarray(
         [af2_features.rc.restype_order.get(a, af2_features.rc.restype_num)
          for a in seq])
-    # Clipped to the 20 standard types: an X would one-hot to index 20, which is
-    # outside the alphabet AF2's sequence parameters span.
-    wt = jax.nn.one_hot(jnp.clip(aatype, 0, 19), 20)
+    # Unknown residues (aatype == 20, X) stay all-zero in the 20-AA sequence
+    # space rather than clipping to index 19 (VAL).
+    wt = jax.nn.one_hot(aatype, 20)
 
     if soft_seq is None:
       blended = wt
@@ -149,8 +149,11 @@ class AF2ModelRunner:
         soft_seq = soft_seq[0]
       if design_mask is None:
         blended = soft_seq
+        inputs['unk_mask'] = np.zeros(len(seq), dtype=bool)
       else:
-        blended = jnp.where(jnp.asarray(design_mask)[:, None], soft_seq, wt)
+        dm = np.asarray(design_mask, dtype=bool)
+        blended = jnp.where(jnp.asarray(dm)[:, None], soft_seq, wt)
+        inputs['unk_mask'] = (~dm) & np.asarray(inputs['unk_mask'], dtype=bool)
     params = {'seq': jnp.broadcast_to(blended, (num_seq,) + blended.shape)}
 
     # soft/hard 0 so AF2's transform is the identity described above; alpha and

@@ -372,6 +372,18 @@ class AF2Runner:
   # not contain -- so the two branches have genuinely different input contracts.
   use_msa_pipeline = True
 
+  def _unk_mask(self, pseudo, inputs):
+    """Explicit unknown ('X') mask, or fallback for direct binary one-hot callers."""
+    if 'unk_mask' in inputs:
+      return jnp.broadcast_to(jnp.asarray(inputs['unk_mask'], dtype=bool), pseudo.shape[:-1])
+    has_nonzero = jnp.any(pseudo != 0, axis=-1)
+    is_binary_onehot = (
+        jnp.any(has_nonzero)
+        & jnp.all((pseudo == 0) | (pseudo == 1))
+        & jnp.all(jnp.where(has_nonzero, pseudo.sum(-1) == 1, True))
+    )
+    return is_binary_onehot & ~has_nonzero
+
   def update_seq_gamma(self, seq, inputs, pssm=None):
     '''gamma's contract: hand the model an MSA, not a pre-baked msa_feat
 
@@ -379,10 +391,16 @@ class AF2Runner:
     aatype / deletion_matrix / msa_mask, and model.py then calls make_msa_feats
     to turn them into msa_feat and extra_msa_feat.
     '''
+    is_unk = self._unk_mask(seq['pseudo'], inputs)
     one_hot = jnp.pad(seq['pseudo'], [[0, 0], [0, 0],
                                       [0, 22 - seq['pseudo'].shape[-1]]])
-    prf = one_hot if pssm is None else jnp.pad(
-        pssm, [[0, 0], [0, 0], [0, 22 - pssm.shape[-1]]])
+    unk = jnp.zeros(one_hot.shape[-1], one_hot.dtype).at[ALPHABET_SIZE].set(1.0)
+    one_hot = jnp.where(is_unk[..., None], unk, one_hot)
+    if pssm is None:
+      prf = one_hot
+    else:
+      prf = jnp.pad(pssm, [[0, 0], [0, 0], [0, 22 - pssm.shape[-1]]])
+      prf = jnp.where(is_unk[..., None], unk.astype(prf.dtype), prf)
 
     # opt['profile_gap'] blends the profile channels toward the GAP token -- the
     # profile is meant to carry real MSA statistics, and during single-sequence
@@ -397,7 +415,7 @@ class AF2Runner:
     out = {
         'msa': one_hot,
         'cluster_profile': prf,
-        'target_feat': one_hot[0, :, :20],
+        'target_feat': one_hot[0, :, :21],
         'aatype': one_hot[0].argmax(-1),
         'deletion_matrix': jnp.zeros(one_hot.shape[:2]),
         'msa_mask': jnp.ones(one_hot.shape[:2]),
@@ -448,9 +466,13 @@ class AF2Runner:
     '''
     one_hot = seq['pseudo']
     pssm = seq['pseudo'] if pssm is None else pssm
-    target_feat = one_hot[0, :, :20]
+    is_unk = self._unk_mask(one_hot, inputs)
     pad = lambda x: jnp.pad(x, [[0, 0], [0, 0], [0, 22 - x.shape[-1]]])
     one_hot, pssm = pad(one_hot), pad(pssm)
+    unk = jnp.zeros(one_hot.shape[-1], one_hot.dtype).at[ALPHABET_SIZE].set(1.0)
+    one_hot = jnp.where(is_unk[..., None], unk, one_hot)
+    pssm = jnp.where(is_unk[..., None], unk.astype(pssm.dtype), pssm)
+    target_feat = one_hot[0, :, :21]
     msa_feat = (jnp.zeros_like(inputs['msa_feat'])
                 .at[..., 0:22].set(one_hot)
                 .at[..., 25:47].set(pssm))
@@ -558,7 +580,10 @@ class AF2Runner:
           use_cluster_profile=self.use_cluster_profile)
     else:
       inputs.update(self.update_seq(seq, inputs, pssm=pssm))
-    inputs.update(self.update_aatype(seq['pseudo'][0].argmax(-1), inputs))
+    pseudo = seq['pseudo'][0]
+    is_unk_row0 = self._unk_mask(seq['pseudo'], inputs)[0]
+    aatype = jnp.where(is_unk_row0, ALPHABET_SIZE, pseudo.argmax(-1))
+    inputs.update(self.update_aatype(aatype, inputs))
     inputs['msa_mask'] = jnp.where(inputs['seq_mask'], inputs['msa_mask'], 0)
     inputs['seq'] = seq
     inputs['use_dropout'] = opt.get('dropout', False)
@@ -688,14 +713,17 @@ class AF2Runner:
           f'seq length {len(seq)} != featurised length {L}; predict() expects the '
           'whole complex sequence (target + binder)')
     x = np.zeros((self.num_seq, L, ALPHABET_SIZE), np.float32)
+    unk_mask = np.zeros(L, bool)
     for i, a in enumerate(seq):
       j = order.get(a)
       if j is not None:
-        x[:, i, j] = 20.0                          # peaked: argmax and softmax give `a`
-    o = {'weights': {}, 'alpha': 2.0, 'temp': 1.0, 'soft': 1.0, 'hard': 1.0}
+        x[:, i, j] = 1.0                           # exact one-hot; unknown 'X' flagged via unk_mask -> aatype=20
+      else:
+        unk_mask[i] = True
+    o = {'weights': {}, 'alpha': 1.0, 'temp': 1.0, 'soft': 0.0, 'hard': 0.0}
     if opt:
       o.update(opt)
-    inp = {**inputs, 'opt': {**inputs.get('opt', {}), **o}}
+    inp = {**inputs, 'unk_mask': unk_mask, 'opt': {**inputs.get('opt', {}), **o}}
     if key is None:
       key = jax.random.PRNGKey(0)
     return self.apply({'seq': jnp.asarray(x)}, inp, key, model_params=model_params)
