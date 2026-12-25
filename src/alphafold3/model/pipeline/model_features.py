@@ -4386,6 +4386,10 @@ def _chai1_constraints(batch, fold_input):
     chain, res = spec
     if chain not in seq:
       raise ValueError(f'{where} {list(spec)}: chai1 restrains protein residues only (a ligand only as a binder)')
+    if isinstance(res, bool) or not isinstance(res, (int, np.integer)) or res < 1 or res > len(seq[chain]):
+      raise ValueError(
+          f'{where} {list(spec)}: residue {res} out of range 1..{len(seq[chain])} for chain {chain!r}'
+      )
     if seq[chain][res - 1] not in residue_names.PROTEIN_TYPES_ONE_LETTER + ('X',):
       raise ValueError(f'{where} {list(spec)}: chai1 restrains standard residues only')
     hit = [t for t, (c, r, _) in enumerate(tokens) if c == chain and r == res]
