@@ -144,9 +144,12 @@ class OpenDDEConfidenceHead(hk.Module):
     full_pde = _score(pde, 0.0, 32.0, self.b_pde)
     # average_pde is masked and normalised the way the shared head does it, so
     # ranking is comparable across models. pair_mask is the one built above.
-    full_pde = full_pde * pair_mask
+    # Cast to float32 before summing so S >= 256 (S^2 >= 65536) does not
+    # overflow float16 into inf and zero out average_pde.
+    pair_mask_f32 = pair_mask.astype(jnp.float32)
+    full_pde = full_pde * pair_mask_f32
     average_pde = (jnp.sum(full_pde, axis=[-2, -1])
-                   / jnp.maximum(jnp.sum(pair_mask, axis=[-2, -1]), 1.0))
+                   / jnp.maximum(jnp.sum(pair_mask_f32, axis=[-2, -1]), 1.0))
     return {
         'predicted_lddt': predicted_lddt,
         'full_pae': full_pae,

@@ -3889,6 +3889,9 @@ def _ligand_bonded_units(batch, fold_input):
   for e in sorted(set(tok_entity[real])):
     for k, u in enumerate(sorted(set(tok_iid[real & (tok_entity == e)])), start=1):
       sym_rank[(e, u)] = k
+  # Preserve original job-chain asym_id for TM d0 normalization and interface
+  # selection while network features keep RF3's merged pn_unit asym_id.
+  batch.setdefault('output_asym_id', np.array(batch['asym_id'], copy=True))
   asym, entity, sym = (np.array(batch[k], copy=True) for k in ('asym_id', 'entity_id', 'sym_id'))
   for t in np.flatnonzero(real):
     asym[t] = asym_rank[tok_iid[t]]
