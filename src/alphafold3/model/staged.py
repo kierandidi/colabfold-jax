@@ -30,7 +30,6 @@ Cost, measured on a T4 (openbind0, 59 residues, 4 passes, 8 steps): warm 1.7 s
 against the fused path's 1.65 s, i.e. +4%. Cold it pays one trace per stage.
 """
 
-import functools
 
 import haiku as hk
 import jax

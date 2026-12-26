@@ -95,12 +95,6 @@ def _empty_row(max_atoms):
   }
 
 
-def _fill_row(dst, i, src, j):
-  for f in ('atom_name', 'res_id', 'chain_id', 'atom_element', 'res_name', 'chain_type'):
-    getattr(dst, f)[i] = getattr(src, f)[j] if getattr(src, f) is not None else (
-        0 if f == 'res_id' else '')
-
-
 def build_structural_layout(all_tokens, all_token_atoms_layout):
   """Residue-level AtomLayouts -> structural-token-level AtomLayouts + bookkeeping.
 

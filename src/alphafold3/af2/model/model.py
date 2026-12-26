@@ -13,16 +13,11 @@
 # limitations under the License.
 
 """Code for constructing the model."""
-from typing import Any, Mapping, Optional, Union
-
-from absl import logging
 from . import modules
 
 import haiku as hk
 import jax
 import ml_collections
-import numpy as np
-import tree
 
 class RunModel:
   """Container for JAX model."""

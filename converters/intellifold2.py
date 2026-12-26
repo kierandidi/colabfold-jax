@@ -211,7 +211,7 @@ def _rekey(block, stackname):
   return out
 
 
-def _atom_embed(sd, params, base, prefix, S, W, sep='_'):
+def _atom_embed(sd, params, base, prefix, S, W):
   """The per-atom reference-feature + pair MLP linears shared by every atom encoder.
 
   prefix already ends in the family tag (e.g. 'diffuser/evoformer_conditioning_' or

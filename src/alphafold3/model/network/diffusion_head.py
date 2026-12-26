@@ -20,7 +20,6 @@
 """Diffusion Head."""
 
 from collections.abc import Callable
-import os
 
 from alphafold3.common import base_config
 from alphafold3.constants import residue_names

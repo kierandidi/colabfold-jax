@@ -294,11 +294,6 @@ def _plddt_logits(w, c_s, bins, max_atoms):
 
 
 # ─── template embedder (fused-feature embedder + full pairformer + aggregate) ──
-def _template_pair_block(sd, i, templ_H, templ_D):
-  """Template pairformer block -- pair-only (tri_* + pair_transition), c_z=64."""
-  return C.pair_block(sd, f'template_embedder.pairformer_stack.blocks.{i}', D, templ_H, templ_D)
-
-
 def map_template_embedder(sd, params, n_blocks=2, templ_H=2, templ_D=32):
   """Protenix template = boltz2-style FUSED embedder -> Boltz2TemplateEmbedding scopes.
 
@@ -552,11 +547,6 @@ def _p_diff_block(sd, i, prefix_base, name, H, D, cross=False):
   d[f'{name}adaptive_zero_cond/bias'] = _get(sd, f'{pa}.linear_a_last.bias')
   d.update(_p_cond_transition(sd, ct, name))
   return d
-
-
-def _p_pair_logits_flat(sd, prefix_base, n):
-  return np.stack([_t(_get(sd, f'{prefix_base}.blocks.{j}.attention_pair_bias.linear_nobias_z.weight'))
-                   for j in range(n)], axis=1)
 
 
 def _p_atom_transformer(sd, params, scope, base, name, n_blocks, H, D):

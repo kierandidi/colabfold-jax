@@ -29,7 +29,6 @@ from alphafold3.model.components import utils
 from . import diffusion_transformer
 import haiku as hk
 import numpy as np
-import os
 import jax
 import jax.numpy as jnp
 

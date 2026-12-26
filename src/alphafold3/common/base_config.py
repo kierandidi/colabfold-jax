@@ -54,22 +54,6 @@ def autocreate(**defaults: Any) -> Any:
   return _Autocreate(**defaults)
 
 
-def _clone_field(
-    field: dataclasses.Field[_T], new_default: _T
-) -> dataclasses.Field[_T]:
-  if new_default is _NO_UPDATE:
-    return copy.copy(field)
-  return dataclasses.field(  # pyrefly: ignore[bad-return]
-      default=new_default,
-      init=True,
-      kw_only=True,
-      repr=field.repr,
-      hash=field.hash,
-      compare=field.compare,
-      metadata=field.metadata,
-  )
-
-
 @typing.dataclass_transform()
 class ConfigMeta(type):
   """Metaclass that synthesizes a __post_init__ that coerces dicts to Config subclass instances."""

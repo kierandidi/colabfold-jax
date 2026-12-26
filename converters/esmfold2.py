@@ -35,7 +35,7 @@ import os
 import numpy as np
 
 from . import common
-from .common import Dialect, _arr, t, ln, stack_blocks, nest, populate
+from .common import Dialect, _arr, t, stack_blocks, nest
 
 
 DIALECT_ESMFOLD2 = Dialect(
@@ -1010,35 +1010,6 @@ def af3_pair_stack(sd, prefix, n_blocks, c_z, num_head, scope):
   return nest(scope, stacked)
 
 
-def map_esmfold2_af3(sd, dims=None, num_head=4):
-  """ESMFold2 -> the SHARED AF3 graph.
-
-  The pair stacks need no graph code: an AF3 PairFormerIteration(with_single=
-  False) whose two pair attentions are zero IS ESMFold2's pair-only block
-  (corr 1.00000000, relerr 4.5e-07). The recycle step is the one trunk
-  divergence and rides model_config.SSM_RECYCLE:
-
-    prev_embedding            <- parcae_b      (b, folded from log_delta @ b_cont)
-    prev_embedding_layer_norm <- parcae_input_norm
-    recycle_decay             <- parcae a      (exp(-softplus(log_delta) * exp(log_a)))
-  """
-  dims = dims or derive_dims(sd)
-  c_z = dims['c_z']
-  a_vec, b_T = parcae_dynamics(sd)
-  p = {
-      'left_single/weights': t(sd['z_init_1.weight']),
-      'right_single/weights': t(sd['z_init_2.weight']),
-      'prev_embedding/weights': b_T,
-      'prev_embedding_layer_norm/scale': _arr(sd['parcae_input_norm.weight']),
-      'prev_embedding_layer_norm/offset': _arr(sd['parcae_input_norm.bias']),
-      'recycle_decay': a_vec,
-  }
-  p.update(af3_pair_stack(sd, 'folding_trunk', dims['n_trunk'], c_z, num_head,
-                          '__layer_stack_no_per_layer_1/trunk_pairformer'))
-  return {AF3_TRUNK + '/' + k if '/' in k else AF3_TRUNK + '/' + k: v
-          for k, v in p.items()}
-
-
 def _drops_msa_update(sd, i):
   """Does block `i` omit the MSA update (row attention + transition)?
 
@@ -1279,11 +1250,6 @@ def _remap_restype_block(w, n_af3):
   row is dropped -- the only class either alphabet cannot express.
   """
   return w[esm_class_of_af3(n_af3)]
-
-
-def _remap_vec(v):
-  """The s_inputs remap for a 1-D tensor (a LayerNorm scale or offset)."""
-  return remap_s_inputs(v[:, None])[:, 0]
 
 
 def _permute_vec(v):
