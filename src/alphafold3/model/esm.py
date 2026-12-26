@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import functools
 import os
+import pathlib
 
 import numpy as np
 
@@ -707,13 +708,25 @@ def embed(sequences, model_dir=None, family='esmc', tower=None,
 
 
 def protein_sequences(json_path):
-  """The protein chain sequences of an AlphaFold 3 input JSON, in chain order."""
+  """The protein chain sequences of an AlphaFold 3 input JSON, in chain order.
+
+  Modified (PTM) positions are masked to ``'X'`` to match stock ESMFold2 /
+  ESM-C preparation (``esm/models/esmfold2/prepare_input.py``).
+  """
   from alphafold3.common import folding_input
 
   fold_input = folding_input.Input.from_json(
       pathlib.Path(json_path).read_text())
-  return [chain.sequence for chain in fold_input.chains
-          if isinstance(chain, folding_input.ProteinChain)]
+  seqs = []
+  for chain in fold_input.chains:
+    if not isinstance(chain, folding_input.ProteinChain):
+      continue
+    chars = list(chain.sequence)
+    for _, pos in getattr(chain, 'ptms', ()) or ():
+      if 1 <= pos <= len(chars):
+        chars[pos - 1] = 'X'
+    seqs.append(''.join(chars))
+  return seqs
 
 
 def main(argv=None):
