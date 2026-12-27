@@ -63,6 +63,7 @@ _FOLDERS = {
     **{m: m for m in ('alphafold3', 'bioemu2', 'boltz2', 'chai1', 'helixfold3',
                       'intellifold2', 'mol1', 'opendde', 'rosettafold3')},
     'opendde_v2': 'opendde',
+    'ofold': 'ofold',
     **{m: 'lm' for m in ('esmc', 'esmc_300m', 'esmc_600m', 'esm2')},
 }
 

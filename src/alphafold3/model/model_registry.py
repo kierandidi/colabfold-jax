@@ -1597,10 +1597,10 @@ MODEL_SPECS = {
     # its Fourier noise projection is the checkpoint's (a frozen draw, saved)
     'bioemu2': ModelSpec('bioemu2', trained_fourier=True, weights_licence='the MIT License',
                          weights_source='https://huggingface.co/microsoft/bioemu2'),
-    # OFold (OTeam-AI4S): AGPL-3.0, code and weights. The converted blob is NOT
-    # redistributed (weights_repo None): convert oteam/ofold-high's safetensors
-    # yourself with converters/ofold.py (docs/ported_models.md).
-    'ofold': ModelSpec('ofold', trained_fourier=True, weights_repo=None,
+    # OFold (OTeam-AI4S): AGPL-3.0, code and weights. The converted blob is
+    # redistributed with the OFold authors' permission (without the training set
+    # their licence FAQ would otherwise ask for), under ofold/ beside the others.
+    'ofold': ModelSpec('ofold', trained_fourier=True,
                        weights_licence='the GNU Affero General Public License v3.0 (AGPL-3.0)',
                        weights_source='https://huggingface.co/oteam/ofold-high'),
     # ESMFold2 carries a trained Fourier noise embedding like the OF3 lineage,

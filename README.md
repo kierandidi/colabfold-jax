@@ -180,20 +180,18 @@ Where it differs from the BioEmu2 CLI:
 
 | `--model` | model | weights |
 |---|---|---|
-| `ofold` | [OFold](https://github.com/OTeam-AI4S/OFold) `ofold-high` (OTeam-AI4S) | AGPL-3.0, **not redistributed** |
+| `ofold` | [OFold](https://github.com/OTeam-AI4S/OFold) `ofold-high` (OTeam-AI4S) | AGPL-3.0 |
 
 **Licence.** OFold's code and weights are released under the GNU Affero General
-Public License v3.0 (AGPL-3.0); OTeam treat the weights as object code. This
-repository does not redistribute converted OFold weights, and `--model ofold`
-downloads nothing: download OTeam's safetensors
-([oteam/ofold-high](https://huggingface.co/oteam/ofold-high)) and convert them
-yourself with `converters/ofold.py`:
-
-    python -c "from converters import ofold; ofold.convert_ofold_weights('<ofold-high snapshot>', '<model_dir>')"
-
-which writes `<model_dir>/ofold.bin.zst` (9.1 GB, float32); then run with
-`--model ofold --model_dir <model_dir>`. Keep the converted file to yourself
-under the same terms.
+Public License v3.0 (AGPL-3.0); OTeam treat the weights as object code. The
+converted weights are redistributed with the OFold authors' permission, without
+the training data their licence FAQ would otherwise require, as
+`ofold/ofold.bin.zst` (float32, 9.1 GB), `ofold.fp16.bin.zst` (4.5 GB) and
+`ofold.int8.bin.zst` (2.4 GB) in
+[sokrypton/af3-any-model](https://huggingface.co/sokrypton/af3-any-model/tree/main/ofold),
+with OFold's licence and licence FAQ beside them. `--model ofold` downloads the
+float32 blob like any other model; `converters/ofold.py` rebuilds it from
+OTeam's safetensors ([oteam/ofold-high](https://huggingface.co/oteam/ofold-high)).
 
 An AF3-style all-atom model whose modules are all its own: 32 Pairformer blocks
 over a 384-wide single and a 512-wide pair, each transition a mixture of experts
