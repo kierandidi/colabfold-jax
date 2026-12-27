@@ -89,3 +89,12 @@ def test_token_features_carries_output_asym_id():
   tf = features.TokenFeatures.from_data_dict(batch)
   np.testing.assert_array_equal(tf.output_asym_id, [1, 2])
   np.testing.assert_array_equal(tf.as_data_dict()['output_asym_id'], [1, 2])
+
+
+def test_confidence_head_positional_token_features_stays_compatible():
+  import inspect
+  from alphafold3.model.network import confidence_head
+
+  params = list(inspect.signature(confidence_head.ConfidenceHead.__call__).parameters)
+  assert params.index('token_features') == 6
+  assert params[-1] == 'output_asym_id'

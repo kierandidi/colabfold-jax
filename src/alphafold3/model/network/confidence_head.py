@@ -425,7 +425,6 @@ class ConfidenceHead(hk.Module):
       seq_mask: jnp.ndarray,
       token_atoms_to_pseudo_beta: atom_layout.GatherInfo,
       asym_id: jnp.ndarray,
-      output_asym_id: jnp.ndarray | None = None,
       token_features=None,
       bond_matrix: jnp.ndarray | None = None,
       bond_type_matrix: jnp.ndarray | None = None,
@@ -433,6 +432,7 @@ class ConfidenceHead(hk.Module):
       use_dropout=False,
       return_logits=False,
       batch=None,
+      output_asym_id: jnp.ndarray | None = None,
   ) -> dict[str, jnp.ndarray]:
     """Builds ConfidenceHead module.
 
