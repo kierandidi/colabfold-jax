@@ -118,3 +118,42 @@ def test_fold_input_has_msa_helper():
   _, fi_yes, _ = _make_batch(protein_msa_rows=3)
   assert not model_features._fold_input_has_msa(fi_no)
   assert model_features._fold_input_has_msa(fi_yes)
+
+
+def test_apply_query_letter_preserves_exact_float32_profile_row_sum():
+  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  ser = vocab.index('SER')
+  cys = vocab.index('CYS')
+  obs = [ser, ser, vocab.index('GLU'), vocab.index('GLY'), vocab.index('THR'), vocab.index('TRP')]
+  msa = np.tile(np.array([[0, ser, 3, 6]], np.int32), (6, 1))
+  msa[:, 1] = obs
+  prof = np.zeros((4, len(vocab)), np.float32)
+  for cls_idx in obs:
+    prof[1, cls_idx] += 1.0
+  prof[1] /= np.float32(len(obs))
+  assert float(prof[1].sum()) == 1.0
+  layout = SimpleNamespace(
+      chain_id=np.array([['A']] * 4, dtype=object),
+      res_id=np.array([[1], [2], [3], [4]], dtype=np.int32),
+      res_name=np.array([['ALA'], ['SEP'], ['ASP'], ['GLU']], dtype=object),
+  )
+  fi = folding_input.Input(
+      name='f32_rowsum',
+      chains=(folding_input.ProteinChain(id='A', sequence='ACDE', ptms=(('SEP', 2),)),),
+      rng_seeds=(1,),
+  )
+  batch = {
+      'is_protein': np.ones(4, np.int32),
+      'is_rna': np.zeros(4, np.int32),
+      'ref_mask': np.ones((4, 1), np.int32),
+      'token_atoms_layout': layout,
+      'msa_mask': np.ones((6, 4), np.int32),
+      'msa': msa,
+      'profile': prof,
+  }
+  out = chiral_features.apply_query_letter_on_atomized(batch, fi)
+  row = out['profile'][1]
+  assert float(row[ser]) == 0.0
+  np.testing.assert_allclose(float(row[cys]), 2.0 / 6.0)
+  assert row.sum() <= np.float32(1.0)
+  assert float(row.sum()) == 1.0

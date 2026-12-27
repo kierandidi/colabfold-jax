@@ -804,8 +804,24 @@ def apply_query_letter_on_atomized(batch, fold_input, *, nucleic=False):
     else:
       hit = rows[:, t] & (msa[:, t] == old)
       n = max(int(rows[:, t].sum()), 1)
-    profile[t, old] -= hit.sum() / n
-    profile[t, cls] += hit.sum() / n
+    dtype = profile.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    sum_before = profile[t].sum()
+    old_val = profile[t, old]
+    cls_val = profile[t, cls]
+    req = dtype.type(float(hit.sum()) / n)
+    delta = min(req, max(old_val, zero), max(one - cls_val, zero))
+    new_old = dtype.type(old_val - delta)
+    moved = dtype.type(old_val - new_old)
+    new_cls = dtype.type(cls_val + moved)
+    if float(new_old) + float(new_cls) > float(old_val) + float(cls_val):
+      new_cls = np.nextafter(new_cls, zero)
+    profile[t, old] = new_old
+    profile[t, cls] = new_cls
+    if sum_before <= one:
+      while profile[t].sum() > one and profile[t, cls] > zero:
+        profile[t, cls] = np.nextafter(profile[t, cls], zero)
     msa[hit, t] = cls
   batch['msa'], batch['profile'] = msa, np.clip(profile, 0.0, 1.0)
   return batch
