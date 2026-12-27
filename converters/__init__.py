@@ -34,6 +34,8 @@ _ENTRY_POINTS = {
     'rosettafold3': ('rosettafold3', 'convert_rosettafold3_weights'),
     'chai1': ('chai1', 'convert_chai1_weights'),
     'bioemu2': ('bioemu2', 'convert_bioemu2_weights'),
+    # OFold (AGPL-3.0): converted locally by each user, never redistributed
+    'ofold': ('ofold', 'convert_ofold_weights'),
     'helixfold3': ('helixfold3', 'convert_helixfold3_weights'),
     # Mol-1: protenix2's mappers outside its split trunk (converters/mol1.py)
     'mol1': ('mol1', 'convert_mol1_weights'),

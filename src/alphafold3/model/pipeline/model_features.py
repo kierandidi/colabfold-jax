@@ -2926,6 +2926,49 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   return batch
 
 
+def _ofold_features(batch, fold_input, cyclic=None, seed=None):
+  """OFold reads its own features (pipeline/ofold_features.py), not the AF3
+  batch: attach them under `ofold/`, with the maps back to the AF3 token-atom
+  layout the output is written in (`af3_index`: each (token, slot) -> an OFold
+  atom or -1; `af3_token`: each AF3 token -> an OFold token or -1). The
+  reference conformers are augmented from `seed`, as OFold augments them."""
+  from alphafold3.constants import decoded_ccd
+  from alphafold3.model import features as _features
+  from alphafold3.model.pipeline import ofold_features as of
+  if fold_input is None:
+    raise ValueError('ofold needs fold_input= to build its features')
+  if cyclic:
+    raise NotImplementedError('ofold has no cyclic input')
+  lay = _features._unwrap(batch.get('token_atoms_layout'))
+  ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
+  f, keys = of.featurise(fold_input, ccd, augment=True, seed=0 if seed is None else int(seed))
+  where = {k: i for i, k in enumerate(keys)}
+  af3_index = np.full(lay.atom_name.shape, -1, np.int32)
+  for ti in range(lay.atom_name.shape[0]):
+    for a in range(lay.atom_name.shape[1]):
+      name = str(lay.atom_name[ti, a])
+      if name:
+        af3_index[ti, a] = where.get((str(lay.chain_id[ti, a]), int(lay.res_id[ti, a]), name), -1)
+  # atoms AF3 lays out and OFold never predicts (a leaving atom OFold drops):
+  # out of the output layout, not written at the origin
+  named = np.vectorize(lambda x: bool(str(x)))(lay.atom_name)
+  drop = list(zip(*np.nonzero(named & (af3_index < 0))))
+  if drop:
+    _remove_dropped_atoms_from_layouts(batch, [(int(t), int(a)) for t, a in drop])
+  first = np.where(af3_index >= 0, af3_index, np.iinfo(np.int32).max).min(1)
+  tok_of_atom = f['atom_to_token']
+  af3_token = np.where(first < np.iinfo(np.int32).max,
+                       tok_of_atom[np.minimum(first, len(tok_of_atom) - 1)], -1).astype(np.int32)
+  template = f.pop('template')
+  for k, v in f.items():
+    batch['ofold/' + k] = np.asarray(v)
+  for k, v in template.items():
+    batch['ofold/template/' + k] = np.asarray(v)
+  batch['ofold/af3_index'] = af3_index
+  batch['ofold/af3_token'] = af3_token
+  return batch
+
+
 def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
           has_msa=True, fold_input=None, cyclic=None, lm_pair=None, seed=None, lm_hidden=None,
           lm_pair_input_order=False, num_msa=None):
@@ -2955,6 +2998,8 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   check_constraints_supported(fold_input, spec)
   if knobs.get('bioemu2_features'):
     return _bioemu2_features(batch, fold_input, cyclic)
+  if knobs.get('ofold_features'):
+    return _ofold_features(batch, fold_input, cyclic, seed)
   if cyclic:
     cyclic_period(batch, cyclic, fold_input=fold_input)
   # A KNOB, not a name test, and the registry derives it from

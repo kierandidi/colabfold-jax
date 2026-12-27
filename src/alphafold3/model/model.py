@@ -43,6 +43,7 @@ from .network import atom_cross_attention
 from .network import bioemu2 as bioemu2_network
 from .network import confidence_head
 from .network import diffusion_head
+from .network import ofold as ofold_network
 from .network import diffusion_transformer
 from .network import distogram_head
 from .network import evoformer as evoformer_network
@@ -680,6 +681,8 @@ class Model(hk.Module):
     )
     if self.global_config.model == 'bioemu2':
       self.bioemu2 = bioemu2_network.BioEmu2()
+    if self.global_config.model == 'ofold':
+      self.ofold = ofold_network.OFold()
 
   @hk.transparent
   def _sample_diffusion(
@@ -984,6 +987,105 @@ class Model(hk.Module):
       flat = jnp.stack(frames, 1).reshape((-1,) + mask.shape + (3,))
     return result(flat, s, z, s_inputs, extra)
 
+  def _ofold(self, batch, key, structure=True):
+    """OFold: its own trunk, denoiser and heads (network/ofold.py) on its own
+    features (pipeline/ofold_features.py, attached under `ofold/`), and OUR
+    sampler on its flat atom layout viewed as (atoms, 1 slot) -- OFold's
+    CoordinateEdmSampler is AF3's step (churn keyed on the next sigma, a random
+    rotation and translation before each step, AF3's constants) on the
+    'replace' schedule.
+
+    The MSA rows are resampled every pass as OFold's _sample_msa_indices does
+    (a depth uniform in 1..rows, a random permutation's prefix), from the fold's
+    key: the graph keeps every row and masks the ones not drawn, which the MSA
+    stack treats exactly as absent (network/ofold.msa_trunk).
+
+    Samples, confidences and the distogram come back in the AF3 token-atom
+    layout through `ofold/af3_index` and `ofold/af3_token`, so the output
+    writer is the shared one.
+    """
+    O = ofold_network
+    f = {k[len('ofold/'):]: v for k, v in batch.items() if k.startswith('ofold/')}
+    template = {k[len('template/'):]: f.pop(k) for k in list(f) if k.startswith('template/')}
+    if template:
+      f['template'] = template
+    for k in ('token_mask', 'atom_mask', 'reference_mask', 'frame_mask', 'atom_is_polymer'):
+      f[k] = jnp.asarray(f[k]).astype(bool)
+    af3_index = f.pop('af3_index')
+    af3_token = f.pop('af3_token')
+    tf = feat_batch.Batch.from_data_dict(
+        {k: v for k, v in batch.items() if not k.startswith('ofold/')}).token_features
+    p = self.ofold.params()
+    routing, q_idx, k_idx = O.routing_context(f)
+    emb, s_init, z_init, rel = O.trunk_init(p, f, routing, q_idx, k_idx)
+    num_rows = f['msa_tokens'].shape[0]
+    key_msa, key = jax.random.split(key)
+
+    def one_pass(c, sz):
+      k_depth, k_perm = jax.random.split(jax.random.fold_in(key_msa, c))
+      depth = jnp.minimum(jax.random.randint(k_depth, (), 1, num_rows + 1), 16384)
+      perm = jax.random.permutation(k_perm, num_rows)
+      rows = jnp.arange(num_rows) < depth
+      return O.trunk_pass(p, f, routing, emb, s_init, z_init, *sz, f['msa_tokens'][perm],
+                          f['msa_deletion_counts'][perm], rows)
+    sz = (jnp.zeros_like(s_init), jnp.zeros_like(z_init))
+    if hk.running_init():
+      s, z = one_pass(0, sz)
+    else:
+      s, z = hk.fori_loop(0, num_trunk_passes(self.config.num_recycles, 'ofold'), one_pass, sz)
+
+    idx = jnp.maximum(af3_index, 0)
+    valid = af3_index >= 0
+    tok = jnp.maximum(af3_token, 0)
+    tok_valid = af3_token >= 0
+    pair_valid = tok_valid[:, None] & tok_valid[None, :]
+    dist_logits = O.distogram(p, z)
+    contact = jnp.where(pair_valid, O.contact_probability(dist_logits)[tok[:, None], tok[None, :]], 0.0)
+    output = {'distogram': {'contact_probs': contact},
+              'ofold': {'single': s, 'pair': z, 'token_embedding': emb, 'distogram': dist_logits}}
+    if not structure:
+      return output
+
+    pd = O._sub(p, 'coordinate_denoiser')    # pylint: disable=protected-access
+    ctx = O.denoise_context(pd, f, emb, s, z, rel, routing, q_idx, k_idx)
+    mask = f['atom_mask'][:, None]
+
+    class _Info:      # all the sampler reads of a batch
+      class predicted_structure_info:   # noqa: N801
+        atom_mask = mask
+
+    def denoising_step(positions_noisy, noise_level, companion=None):
+      del companion
+      return O.denoise(pd, f, ctx, positions_noisy[:, 0], noise_level, routing, q_idx, k_idx)[:, None]
+    sample = diffusion_head.sample(denoising_step=denoising_step, batch=_Info, key=key,
+                                   config=self.config.heads.diffusion.eval,
+                                   global_config=self.global_config)
+    flat = sample['atom_positions'][:, :, 0]                  # (samples, A, 3)
+    positions = jnp.where(valid[..., None], flat[:, idx], 0.0)
+    samples = {'atom_positions': positions,
+               'mask': jnp.tile(valid[None], (positions.shape[0], 1, 1)).astype(jnp.float32),
+               'ofold_flat': flat}
+    if 'trajectory' in sample:
+      samples['trajectory'] = sample['trajectory']
+    output['diffusion_samples'] = samples
+
+    plddt, pae, pde, resolved = jax.lax.map(
+        lambda x: O.confidence(p, f, emb, s, z, x, routing), flat)
+    n_t, n_a = af3_index.shape
+    by_slot = lambda a: jnp.where(valid[None, :, :, None], a[:, idx], 0.0).reshape(
+        (a.shape[0], n_t * n_a, a.shape[-1]))
+    by_pair = lambda a: jnp.where(pair_valid[None, :, :, None], a[:, tok[:, None], tok[None, :]], 0.0)
+    conf = {'predicted_lddt_logits': by_slot(plddt),
+            'experimentally_resolved_logits': by_slot(resolved),
+            'predicted_aligned_error_logits': by_pair(pae),
+            'predicted_distance_error_logits': by_pair(pde)}
+    # OFold's bins are OpenDDE's: pLDDT 50 over [0, 100], PAE and PDE 64 over [0, 32]
+    output.update(_opendde_confidence(
+        conf, valid, seq_mask=tf.mask * tok_valid, asym_id=tf.asym_id,
+        num_plddt_bins=plddt.shape[-1], num_pae_bins=pae.shape[-1], num_pde_bins=pde.shape[-1],
+        return_logits=self.config.return_confidence_logits))
+    return output
+
   @hk.transparent
   def _structural_expand_refine(self, embeddings, residue_batch, struct_data,
                                 struct_mask):
@@ -1071,6 +1173,10 @@ class Model(hk.Module):
     if self.global_config.model == 'bioemu2':
       return self._bioemu2(batch, key, structure=structure, stage=stage,
                            recycle_carry=recycle_carry, diffusion_state=diffusion_state)
+    if self.global_config.model == 'ofold':
+      if stage != 'all':
+        raise NotImplementedError('ofold runs fused only, not staged')
+      return self._ofold(batch, key, structure=structure)
 
 
     # OpenDDE structural-token expansion: featurise_spec attaches the structural

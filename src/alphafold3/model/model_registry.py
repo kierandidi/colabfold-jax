@@ -503,6 +503,10 @@ _SAMPLER_CONSTANTS = {
     'bioemu2': dict(gamma_0=0.8, gamma_min=1.0, noise_scale=1.0, step_scale=1.5,
                     rho=7.0, sigma_min=0.0004, sigma_max=160.0, steps=200,
                     schedule_tail='append'),
+    # OFold's CoordinateEdmSampler (euler) and EdmScheduler: AF3's constants and
+    # step (churn keyed on the next sigma, an augmentation before each step), on
+    # 201 points with the last replaced by 0 (model.json sampler.*).
+    'ofold': dict(steps=200, schedule_tail='replace'),
     'boltz2': dict(gamma_0=0.8, gamma_min=1.0, noise_scale=1.003,
                    step_scale=1.5, rho=7.0, sigma_min=0.0001, sigma_max=160.0,
                    schedule_tail='append'),
@@ -668,6 +672,9 @@ _FEATURISE = {
     # monomers (e.g. a reducing-end O1) match bioemu2_features' atom keys;
     # _bioemu2 masks out every AF3 atom not emitted by bioemu2_features.
     'bioemu2': dict(bioemu2_features=True, keep_ligand_leaving_atoms=True),
+    # OFold, the same way (pipeline/ofold_features.py); keep_ligand_leaving_atoms
+    # for the same reason: OFold keeps a ligand whole but at a declared bond.
+    'ofold': dict(ofold_features=True, keep_ligand_leaving_atoms=True),
     # ESMFold2 attends +/-64 atoms by rank, which needs 32 + 2*64 = 160 keys of
     # context around a query block; AF3's default 128 is too narrow, so widen the
     # key subset and let the exact window ride in as a mask.
@@ -1241,6 +1248,7 @@ _TRUNK_PASSES = {
     'esmfold2_lm600m': 4,  # Synthyra/ESMFold2-600 config.json & FastPLMs fold() num_loops 3 (num_loops + 1 passes)
     'esmfold2_lm300m': 4,  # Synthyra/ESMFold2-300 config.json & FastPLMs fold() num_loops 3 (num_loops + 1 passes)
     'bioemu2': 4,        # load_model num_steps_recycle=3; range(num_steps_recycle + 1)
+    'ofold': 10,         # model.json num_recycles 10; _run_trunk range(num_recycles)
     'helixfold3': 10,    # config.py num_recycle 9; range(1 + num_recycle)
 }
 
@@ -1589,6 +1597,12 @@ MODEL_SPECS = {
     # its Fourier noise projection is the checkpoint's (a frozen draw, saved)
     'bioemu2': ModelSpec('bioemu2', trained_fourier=True, weights_licence='the MIT License',
                          weights_source='https://huggingface.co/microsoft/bioemu2'),
+    # OFold (OTeam-AI4S): AGPL-3.0, code and weights. The converted blob is NOT
+    # redistributed (weights_repo None): convert oteam/ofold-high's safetensors
+    # yourself with converters/ofold.py (docs/ported_models.md).
+    'ofold': ModelSpec('ofold', trained_fourier=True, weights_repo=None,
+                       weights_licence='the GNU Affero General Public License v3.0 (AGPL-3.0)',
+                       weights_source='https://huggingface.co/oteam/ofold-high'),
     # ESMFold2 carries a trained Fourier noise embedding like the OF3 lineage,
     # but is not OpenFold-derived, so it is named rather than inherited -- the
     # same reason chai1 is named.

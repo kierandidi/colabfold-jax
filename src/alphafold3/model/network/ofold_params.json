@@ -1,0 +1,2427 @@
+{
+"confidence_head/atom_projector/plddt_norm/bias": [
+384
+],
+"confidence_head/atom_projector/plddt_norm/weight": [
+384
+],
+"confidence_head/atom_projector/plddt_weight": [
+24,
+384,
+50
+],
+"confidence_head/atom_projector/resolved_norm/bias": [
+384
+],
+"confidence_head/atom_projector/resolved_norm/weight": [
+384
+],
+"confidence_head/atom_projector/resolved_weight": [
+24,
+384,
+2
+],
+"confidence_head/pair_embedder/distance_one_hot_projection/weight": [
+512,
+39
+],
+"confidence_head/pair_embedder/distance_projection/weight": [
+512,
+1
+],
+"confidence_head/pair_embedder/pair_left_projection/weight": [
+512,
+529
+],
+"confidence_head/pair_embedder/pair_right_projection/weight": [
+512,
+529
+],
+"confidence_head/pair_projector/pae_norm/bias": [
+512
+],
+"confidence_head/pair_projector/pae_norm/weight": [
+512
+],
+"confidence_head/pair_projector/pae_projection/weight": [
+64,
+512
+],
+"confidence_head/pair_projector/pde_norm/bias": [
+512
+],
+"confidence_head/pair_projector/pde_norm/weight": [
+512
+],
+"confidence_head/pair_projector/pde_projection/weight": [
+64,
+512
+],
+"confidence_head/single_norm/bias": [
+384
+],
+"confidence_head/single_norm/weight": [
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/attention/projection/gate_projection/weight": [
+4,
+384,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/attention/projection/key_projection/weight": [
+4,
+384,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/attention/projection/output_projection/weight": [
+4,
+384,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/attention/projection/query_projection/bias": [
+4,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/attention/projection/query_projection/weight": [
+4,
+384,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/attention/projection/value_projection/weight": [
+4,
+384,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/bias_projection/weight": [
+4,
+16,
+512
+],
+"confidence_pairformer_stack/blocks/pair_attention/hidden_norm/bias": [
+4,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/hidden_norm/weight": [
+4,
+384
+],
+"confidence_pairformer_stack/blocks/pair_attention/pair_norm/bias": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_attention/pair_norm/weight": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/transition/feed_forward/gate_projection/weight": [
+4,
+2048,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/transition/feed_forward/output_projection/weight": [
+4,
+512,
+2048
+],
+"confidence_pairformer_stack/blocks/pair_update/transition/feed_forward/value_projection/weight": [
+4,
+2048,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/transition/input_norm/bias": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/transition/input_norm/weight": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/gate_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/key_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/output_projection/weight": [
+4,
+512,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/query_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/value_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/bias_projection/weight": [
+4,
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/pair_norm/bias": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_ending_node/pair_norm/weight": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/gate_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/key_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/output_projection/weight": [
+4,
+512,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/query_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/value_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/bias_projection/weight": [
+4,
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/pair_norm/bias": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_attention_starting_node/pair_norm/weight": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/gate_projection/weight": [
+4,
+512,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/input_norm/bias": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/input_norm/weight": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/left_gate_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/left_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/output_norm/bias": [
+4,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/output_norm/weight": [
+4,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/output_projection/weight": [
+4,
+512,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/right_gate_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/right_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/gate_projection/weight": [
+4,
+512,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/input_norm/bias": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/input_norm/weight": [
+4,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/left_gate_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/left_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/output_norm/bias": [
+4,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/output_norm/weight": [
+4,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/output_projection/weight": [
+4,
+512,
+128
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/right_gate_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/right_projection/weight": [
+4,
+128,
+512
+],
+"confidence_pairformer_stack/blocks/single_transition/feed_forward/gate_projection/weight": [
+4,
+1536,
+384
+],
+"confidence_pairformer_stack/blocks/single_transition/feed_forward/output_projection/weight": [
+4,
+384,
+1536
+],
+"confidence_pairformer_stack/blocks/single_transition/feed_forward/value_projection/weight": [
+4,
+1536,
+384
+],
+"confidence_pairformer_stack/blocks/single_transition/input_norm/bias": [
+4,
+384
+],
+"confidence_pairformer_stack/blocks/single_transition/input_norm/weight": [
+4,
+384
+],
+"coordinate_denoiser/atom_conditioner/atom_feature_projection/weight": [
+512,
+385
+],
+"coordinate_denoiser/atom_conditioner/reference_charge_projection/weight": [
+512,
+1
+],
+"coordinate_denoiser/atom_conditioner/reference_position_projection/weight": [
+512,
+3
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/attention/projection/gate_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/attention/projection/key_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/attention/projection/output_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/attention/projection/query_projection/bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/attention/projection/query_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/attention/projection/value_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_norm/weight": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_projection/weight": [
+3,
+1024,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_scale_bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_norm/weight": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_projection/weight": [
+3,
+1024,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_scale_bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/output_gate_projection/bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/output_gate_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_norm/weight": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_projection/weight": [
+3,
+1024,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_scale_bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/conditioning_gate_projection/bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/conditioning_gate_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/gate_weight": [
+3,
+64,
+128,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/global_routing_bias": [
+3,
+64
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/output_weight": [
+3,
+64,
+512,
+128
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/router/weight": [
+3,
+64,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/routing_bias": [
+3,
+4,
+64
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/gate_projection/weight": [
+3,
+128,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/output_projection/weight": [
+3,
+512,
+128
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/value_projection/weight": [
+3,
+128,
+512
+],
+"coordinate_denoiser/atom_decoder/atom_transformer/transformer/blocks/transition/feed_forward/value_weight": [
+3,
+64,
+128,
+512
+],
+"coordinate_denoiser/atom_decoder/position_norm/weight": [
+512
+],
+"coordinate_denoiser/atom_decoder/position_update_projection/weight": [
+3,
+512
+],
+"coordinate_denoiser/atom_decoder/token_projection/weight": [
+512,
+768
+],
+"coordinate_denoiser/atom_decoder_pair_bias_projection/bias_projections/weight": [
+3,
+8,
+64
+],
+"coordinate_denoiser/atom_decoder_pair_bias_projection/pair_norms/weight": [
+3,
+64
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/attention/projection/gate_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/attention/projection/key_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/attention/projection/output_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/attention/projection/query_projection/bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/attention/projection/query_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/attention/projection/value_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_norm/weight": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_projection/weight": [
+3,
+1024,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_scale_bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_norm/weight": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_projection/weight": [
+3,
+1024,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_scale_bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/output_gate_projection/bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/output_gate_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_norm/weight": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_projection/weight": [
+3,
+1024,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_scale_bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/conditioning_gate_projection/bias": [
+3,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/conditioning_gate_projection/weight": [
+3,
+512,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/gate_weight": [
+3,
+64,
+128,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/global_routing_bias": [
+3,
+64
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/output_weight": [
+3,
+64,
+512,
+128
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/router/weight": [
+3,
+64,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/routing_bias": [
+3,
+4,
+64
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/gate_projection/weight": [
+3,
+128,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/output_projection/weight": [
+3,
+512,
+128
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/value_projection/weight": [
+3,
+128,
+512
+],
+"coordinate_denoiser/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/value_weight": [
+3,
+64,
+128,
+512
+],
+"coordinate_denoiser/atom_encoder/noisy_position_projection/weight": [
+512,
+3
+],
+"coordinate_denoiser/atom_encoder/token_projection/weight": [
+768,
+512
+],
+"coordinate_denoiser/atom_encoder_pair_bias_projection/bias_projections/weight": [
+3,
+8,
+64
+],
+"coordinate_denoiser/atom_encoder_pair_bias_projection/pair_norms/weight": [
+3,
+64
+],
+"coordinate_denoiser/atom_pair_encoder/distance_mask_projection/weight": [
+64,
+1
+],
+"coordinate_denoiser/atom_pair_encoder/distance_vector_projection/weight": [
+64,
+3
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/global_routing_bias": [
+64
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/input_weight": [
+64,
+8,
+64
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/intermediate_weight": [
+64,
+8,
+8
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/output_weight": [
+64,
+64,
+8
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/router/weight": [
+64,
+64
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/routing_bias": [
+14,
+64
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/shared_expert/input_projection/weight": [
+8,
+64
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/shared_expert/intermediate_projection/weight": [
+8,
+8
+],
+"coordinate_denoiser/atom_pair_encoder/feed_forward/feed_forward/shared_expert/output_projection/weight": [
+64,
+8
+],
+"coordinate_denoiser/atom_pair_encoder/inverse_distance_projection/weight": [
+64,
+1
+],
+"coordinate_denoiser/atom_pair_encoder/left_atom_projection/weight": [
+64,
+512
+],
+"coordinate_denoiser/atom_pair_encoder/right_atom_projection/weight": [
+64,
+512
+],
+"coordinate_denoiser/conditioner/noise_embedding/projection/bias": [
+256
+],
+"coordinate_denoiser/conditioner/noise_embedding/projection/weight": [
+256,
+1
+],
+"coordinate_denoiser/conditioner/noise_norm/weight": [
+256
+],
+"coordinate_denoiser/conditioner/noise_projection/weight": [
+384,
+256
+],
+"coordinate_denoiser/conditioner/pair_input_norm/weight": [
+1024
+],
+"coordinate_denoiser/conditioner/pair_projection/weight": [
+512,
+1024
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/gate_weight": [
+2,
+64,
+128,
+512
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/global_routing_bias": [
+2,
+64
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/output_weight": [
+2,
+64,
+512,
+128
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/router/weight": [
+2,
+64,
+512
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/routing_bias": [
+2,
+14,
+64
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/shared_expert/gate_projection/weight": [
+2,
+128,
+512
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/shared_expert/output_projection/weight": [
+2,
+512,
+128
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/shared_expert/value_projection/weight": [
+2,
+128,
+512
+],
+"coordinate_denoiser/conditioner/pair_transitions/feed_forward/value_weight": [
+2,
+64,
+128,
+512
+],
+"coordinate_denoiser/conditioner/pair_transitions/input_norm/bias": [
+2,
+512
+],
+"coordinate_denoiser/conditioner/pair_transitions/input_norm/weight": [
+2,
+512
+],
+"coordinate_denoiser/conditioner/relative_position_embedder/output_projection/weight": [
+512,
+139
+],
+"coordinate_denoiser/conditioner/single_projection/feature_gram": [
+145,
+145
+],
+"coordinate_denoiser/conditioner/single_projection/feature_origin": [
+145
+],
+"coordinate_denoiser/conditioner/single_projection/feature_sum": [
+145
+],
+"coordinate_denoiser/conditioner/single_projection/normalization_width": [],
+"coordinate_denoiser/conditioner/single_projection/weight": [
+384,
+913
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/gate_weight": [
+2,
+64,
+96,
+384
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/global_routing_bias": [
+2,
+64
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/output_weight": [
+2,
+64,
+384,
+96
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/router/weight": [
+2,
+64,
+384
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/routing_bias": [
+2,
+4,
+64
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/shared_expert/gate_projection/weight": [
+2,
+96,
+384
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/shared_expert/output_projection/weight": [
+2,
+384,
+96
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/shared_expert/value_projection/weight": [
+2,
+96,
+384
+],
+"coordinate_denoiser/conditioner/transitions/feed_forward/value_weight": [
+2,
+64,
+96,
+384
+],
+"coordinate_denoiser/conditioner/transitions/input_norm/bias": [
+2,
+384
+],
+"coordinate_denoiser/conditioner/transitions/input_norm/weight": [
+2,
+384
+],
+"coordinate_denoiser/token_refiner/loop_norm/weight": [
+768
+],
+"coordinate_denoiser/token_refiner/loop_projection/weight": [
+768,
+768
+],
+"coordinate_denoiser/token_refiner/single_norm/weight": [
+384
+],
+"coordinate_denoiser/token_refiner/single_to_token_projection/weight": [
+768,
+384
+],
+"coordinate_denoiser/token_refiner/token_encoder/bias_projections/weight": [
+24,
+16,
+512
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/attention/projection/gate_projection/weight": [
+24,
+768,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/attention/projection/key_projection/weight": [
+24,
+768,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/attention/projection/output_projection/weight": [
+24,
+768,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/attention/projection/query_projection/bias": [
+24,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/attention/projection/query_projection/weight": [
+24,
+768,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/attention/projection/value_projection/weight": [
+24,
+768,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/conditioned_norm/conditioning_norm/weight": [
+24,
+384
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/conditioned_norm/conditioning_projection/weight": [
+24,
+1536,
+384
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/conditioned_norm/conditioning_scale_bias": [
+24,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/output_gate_projection/bias": [
+24,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/output_gate_projection/weight": [
+24,
+768,
+384
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/conditioned_norm/conditioning_norm/weight": [
+24,
+384
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/conditioned_norm/conditioning_projection/weight": [
+24,
+1536,
+384
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/conditioned_norm/conditioning_scale_bias": [
+24,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/conditioning_gate_projection/bias": [
+24,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/conditioning_gate_projection/weight": [
+24,
+768,
+384
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/gate_weight": [
+24,
+64,
+192,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/global_routing_bias": [
+24,
+64
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/output_weight": [
+24,
+64,
+768,
+192
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/router/weight": [
+24,
+64,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/routing_bias": [
+24,
+4,
+64
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/shared_expert/gate_projection/weight": [
+24,
+192,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/shared_expert/output_projection/weight": [
+24,
+768,
+192
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/shared_expert/value_projection/weight": [
+24,
+192,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/blocks/transition/feed_forward/value_weight": [
+24,
+64,
+192,
+768
+],
+"coordinate_denoiser/token_refiner/token_encoder/pair_norms/weight": [
+24,
+512
+],
+"coordinate_denoiser/token_refiner/token_norm/weight": [
+768
+],
+"coordinate_denoiser/trunk_conditioning/pair_norm/weight": [
+512
+],
+"coordinate_denoiser/trunk_conditioning/pair_projection/weight": [
+64,
+512
+],
+"coordinate_denoiser/trunk_conditioning/single_norm/weight": [
+384
+],
+"coordinate_denoiser/trunk_conditioning/single_projection/weight": [
+512,
+384
+],
+"distogram_head/projection/bias": [
+64
+],
+"distogram_head/projection/weight": [
+64,
+512
+],
+"input_embeddings/atom_conditioner/atom_feature_projection/weight": [
+128,
+385
+],
+"input_embeddings/atom_conditioner/reference_charge_projection/weight": [
+128,
+1
+],
+"input_embeddings/atom_conditioner/reference_position_projection/weight": [
+128,
+3
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/attention/projection/gate_projection/weight": [
+3,
+128,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/attention/projection/key_projection/weight": [
+3,
+128,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/attention/projection/output_projection/weight": [
+3,
+128,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/attention/projection/query_projection/bias": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/attention/projection/query_projection/weight": [
+3,
+128,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/attention/projection/value_projection/weight": [
+3,
+128,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_norm/weight": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_projection/weight": [
+3,
+256,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/conditioned_norm/conditioning_scale_bias": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_norm/weight": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_projection/weight": [
+3,
+256,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/key_value_norm/conditioning_scale_bias": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/output_gate_projection/bias": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/output_gate_projection/weight": [
+3,
+128,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_norm/weight": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_projection/weight": [
+3,
+256,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/conditioned_norm/conditioning_scale_bias": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/conditioning_gate_projection/bias": [
+3,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/conditioning_gate_projection/weight": [
+3,
+128,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/gate_weight": [
+3,
+64,
+32,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/global_routing_bias": [
+3,
+64
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/output_weight": [
+3,
+64,
+128,
+32
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/router/weight": [
+3,
+64,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/routing_bias": [
+3,
+4,
+64
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/gate_projection/weight": [
+3,
+32,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/output_projection/weight": [
+3,
+128,
+32
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/shared_expert/value_projection/weight": [
+3,
+32,
+128
+],
+"input_embeddings/atom_encoder/atom_transformer/transformer/blocks/transition/feed_forward/value_weight": [
+3,
+64,
+32,
+128
+],
+"input_embeddings/atom_encoder/token_projection/weight": [
+384,
+128
+],
+"input_embeddings/atom_pair_bias_projection/bias_projections/weight": [
+3,
+4,
+16
+],
+"input_embeddings/atom_pair_bias_projection/pair_norms/weight": [
+3,
+16
+],
+"input_embeddings/atom_pair_encoder/distance_mask_projection/weight": [
+16,
+1
+],
+"input_embeddings/atom_pair_encoder/distance_vector_projection/weight": [
+16,
+3
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/global_routing_bias": [
+64
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/input_weight": [
+64,
+2,
+16
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/intermediate_weight": [
+64,
+2,
+2
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/output_weight": [
+64,
+16,
+2
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/router/weight": [
+64,
+16
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/routing_bias": [
+14,
+64
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/shared_expert/input_projection/weight": [
+2,
+16
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/shared_expert/intermediate_projection/weight": [
+2,
+2
+],
+"input_embeddings/atom_pair_encoder/feed_forward/feed_forward/shared_expert/output_projection/weight": [
+16,
+2
+],
+"input_embeddings/atom_pair_encoder/inverse_distance_projection/weight": [
+16,
+1
+],
+"input_embeddings/atom_pair_encoder/left_atom_projection/weight": [
+16,
+128
+],
+"input_embeddings/atom_pair_encoder/right_atom_projection/weight": [
+16,
+128
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/gate_projection/weight": [
+3,
+64,
+64
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/msa_norm/bias": [
+3,
+64
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/msa_norm/weight": [
+3,
+64
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/output_projection/weight": [
+3,
+64,
+64
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/pair_norm/bias": [
+3,
+512
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/pair_norm/weight": [
+3,
+512
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/pair_projection/weight": [
+3,
+8,
+512
+],
+"msa_trunk/blocks/msa_update/msa_pair_weighted_averaging/value_projection/weight": [
+3,
+64,
+64
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/gate_weight": [
+3,
+64,
+32,
+64
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/global_routing_bias": [
+3,
+64
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/output_weight": [
+3,
+64,
+64,
+32
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/router/weight": [
+3,
+64,
+64
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/routing_bias": [
+3,
+4,
+64
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/shared_expert/gate_projection/weight": [
+3,
+32,
+64
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/shared_expert/output_projection/weight": [
+3,
+64,
+32
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/shared_expert/value_projection/weight": [
+3,
+32,
+64
+],
+"msa_trunk/blocks/msa_update/transition/feed_forward/value_weight": [
+3,
+64,
+32,
+64
+],
+"msa_trunk/blocks/msa_update/transition/input_norm/bias": [
+3,
+64
+],
+"msa_trunk/blocks/msa_update/transition/input_norm/weight": [
+3,
+64
+],
+"msa_trunk/blocks/outer_product_mean/left_projection/weight": [
+3,
+32,
+64
+],
+"msa_trunk/blocks/outer_product_mean/msa_norm/bias": [
+3,
+64
+],
+"msa_trunk/blocks/outer_product_mean/msa_norm/weight": [
+3,
+64
+],
+"msa_trunk/blocks/outer_product_mean/output_projection/bias": [
+3,
+512
+],
+"msa_trunk/blocks/outer_product_mean/output_projection/weight": [
+3,
+512,
+1024
+],
+"msa_trunk/blocks/outer_product_mean/right_projection/weight": [
+3,
+32,
+64
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/gate_weight": [
+3,
+64,
+256,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/global_routing_bias": [
+3,
+64
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/output_weight": [
+3,
+64,
+512,
+256
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/router/weight": [
+3,
+64,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/routing_bias": [
+3,
+14,
+64
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/shared_expert/gate_projection/weight": [
+3,
+256,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/shared_expert/output_projection/weight": [
+3,
+512,
+256
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/shared_expert/value_projection/weight": [
+3,
+256,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/transition/feed_forward/value_weight": [
+3,
+64,
+256,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/transition/input_norm/bias": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/transition/input_norm/weight": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/attention/projection/gate_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/attention/projection/key_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/attention/projection/output_projection/weight": [
+3,
+512,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/attention/projection/query_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/attention/projection/value_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/bias_projection/weight": [
+3,
+4,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/pair_norm/bias": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_ending_node/pair_norm/weight": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/attention/projection/gate_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/attention/projection/key_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/attention/projection/output_projection/weight": [
+3,
+512,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/attention/projection/query_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/attention/projection/value_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/bias_projection/weight": [
+3,
+4,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/pair_norm/bias": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_attention_starting_node/pair_norm/weight": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/gate_projection/weight": [
+3,
+512,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/input_norm/bias": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/input_norm/weight": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/left_gate_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/left_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/output_norm/bias": [
+3,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/output_norm/weight": [
+3,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/output_projection/weight": [
+3,
+512,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/right_gate_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_incoming/right_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/gate_projection/weight": [
+3,
+512,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/input_norm/bias": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/input_norm/weight": [
+3,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/left_gate_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/left_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/output_norm/bias": [
+3,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/output_norm/weight": [
+3,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/output_projection/weight": [
+3,
+512,
+128
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/right_gate_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/blocks/triangle_pair_update/triangle_multiplication_outgoing/right_projection/weight": [
+3,
+128,
+512
+],
+"msa_trunk/final_pair_update/outer_product_mean/left_projection/weight": [
+32,
+64
+],
+"msa_trunk/final_pair_update/outer_product_mean/msa_norm/bias": [
+64
+],
+"msa_trunk/final_pair_update/outer_product_mean/msa_norm/weight": [
+64
+],
+"msa_trunk/final_pair_update/outer_product_mean/output_projection/bias": [
+512
+],
+"msa_trunk/final_pair_update/outer_product_mean/output_projection/weight": [
+512,
+1024
+],
+"msa_trunk/final_pair_update/outer_product_mean/right_projection/weight": [
+32,
+64
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/gate_weight": [
+64,
+256,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/global_routing_bias": [
+64
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/output_weight": [
+64,
+512,
+256
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/router/weight": [
+64,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/routing_bias": [
+14,
+64
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/shared_expert/gate_projection/weight": [
+256,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/shared_expert/output_projection/weight": [
+512,
+256
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/shared_expert/value_projection/weight": [
+256,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/feed_forward/value_weight": [
+64,
+256,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/input_norm/bias": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/transition/input_norm/weight": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/attention/projection/gate_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/attention/projection/key_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/attention/projection/output_projection/weight": [
+512,
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/attention/projection/query_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/attention/projection/value_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/bias_projection/weight": [
+4,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/pair_norm/bias": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_ending_node/pair_norm/weight": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/attention/projection/gate_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/attention/projection/key_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/attention/projection/output_projection/weight": [
+512,
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/attention/projection/query_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/attention/projection/value_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/bias_projection/weight": [
+4,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/pair_norm/bias": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_attention_starting_node/pair_norm/weight": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/gate_projection/weight": [
+512,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/input_norm/bias": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/input_norm/weight": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/left_gate_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/left_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/output_norm/bias": [
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/output_norm/weight": [
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/output_projection/weight": [
+512,
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/right_gate_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_incoming/right_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/gate_projection/weight": [
+512,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/input_norm/bias": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/input_norm/weight": [
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/left_gate_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/left_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/output_norm/bias": [
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/output_norm/weight": [
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/output_projection/weight": [
+512,
+128
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/right_gate_projection/weight": [
+128,
+512
+],
+"msa_trunk/final_pair_update/triangle_pair_update/triangle_multiplication_outgoing/right_projection/weight": [
+128,
+512
+],
+"msa_trunk/msa_projection/weight": [
+64,
+74
+],
+"msa_trunk/row_gate/msa_norm/bias": [
+64
+],
+"msa_trunk/row_gate/msa_norm/weight": [
+64
+],
+"msa_trunk/row_gate/msa_projection/bias": [
+32
+],
+"msa_trunk/row_gate/msa_projection/weight": [
+32,
+64
+],
+"msa_trunk/row_gate/query_norm/bias": [
+64
+],
+"msa_trunk/row_gate/query_norm/weight": [
+64
+],
+"msa_trunk/row_gate/query_projection/weight": [
+32,
+64
+],
+"msa_trunk/row_gate/score_projection/bias": [
+1
+],
+"msa_trunk/row_gate/score_projection/weight": [
+1,
+36
+],
+"msa_trunk/token_projection/weight": [
+64,
+529
+],
+"pair_left_projection/weight": [
+512,
+384
+],
+"pair_recycle_norm/bias": [
+512
+],
+"pair_recycle_norm/weight": [
+512
+],
+"pair_recycle_projection/weight": [
+512,
+512
+],
+"pair_right_projection/weight": [
+512,
+384
+],
+"pairformer_stack/blocks/pair_attention/attention/projection/gate_projection/weight": [
+32,
+384,
+384
+],
+"pairformer_stack/blocks/pair_attention/attention/projection/key_projection/weight": [
+32,
+384,
+384
+],
+"pairformer_stack/blocks/pair_attention/attention/projection/output_projection/weight": [
+32,
+384,
+384
+],
+"pairformer_stack/blocks/pair_attention/attention/projection/query_projection/bias": [
+32,
+384
+],
+"pairformer_stack/blocks/pair_attention/attention/projection/query_projection/weight": [
+32,
+384,
+384
+],
+"pairformer_stack/blocks/pair_attention/attention/projection/value_projection/weight": [
+32,
+384,
+384
+],
+"pairformer_stack/blocks/pair_attention/bias_projection/weight": [
+32,
+16,
+512
+],
+"pairformer_stack/blocks/pair_attention/hidden_norm/bias": [
+32,
+384
+],
+"pairformer_stack/blocks/pair_attention/hidden_norm/weight": [
+32,
+384
+],
+"pairformer_stack/blocks/pair_attention/pair_norm/bias": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_attention/pair_norm/weight": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/gate_weight": [
+32,
+64,
+256,
+512
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/global_routing_bias": [
+32,
+64
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/output_weight": [
+32,
+64,
+512,
+256
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/router/weight": [
+32,
+64,
+512
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/routing_bias": [
+32,
+14,
+64
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/shared_expert/gate_projection/weight": [
+32,
+256,
+512
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/shared_expert/output_projection/weight": [
+32,
+512,
+256
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/shared_expert/value_projection/weight": [
+32,
+256,
+512
+],
+"pairformer_stack/blocks/pair_update/transition/feed_forward/value_weight": [
+32,
+64,
+256,
+512
+],
+"pairformer_stack/blocks/pair_update/transition/input_norm/bias": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/transition/input_norm/weight": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/gate_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/key_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/output_projection/weight": [
+32,
+512,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/query_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/attention/projection/value_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/bias_projection/weight": [
+32,
+4,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/pair_norm/bias": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_ending_node/pair_norm/weight": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/gate_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/key_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/output_projection/weight": [
+32,
+512,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/query_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/attention/projection/value_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/bias_projection/weight": [
+32,
+4,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/pair_norm/bias": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_attention_starting_node/pair_norm/weight": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/gate_projection/weight": [
+32,
+512,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/input_norm/bias": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/input_norm/weight": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/left_gate_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/left_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/output_norm/bias": [
+32,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/output_norm/weight": [
+32,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/output_projection/weight": [
+32,
+512,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/right_gate_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_incoming/right_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/gate_projection/weight": [
+32,
+512,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/input_norm/bias": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/input_norm/weight": [
+32,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/left_gate_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/left_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/output_norm/bias": [
+32,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/output_norm/weight": [
+32,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/output_projection/weight": [
+32,
+512,
+128
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/right_gate_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/pair_update/triangle_multiplication_outgoing/right_projection/weight": [
+32,
+128,
+512
+],
+"pairformer_stack/blocks/single_transition/feed_forward/gate_weight": [
+32,
+64,
+192,
+384
+],
+"pairformer_stack/blocks/single_transition/feed_forward/global_routing_bias": [
+32,
+64
+],
+"pairformer_stack/blocks/single_transition/feed_forward/output_weight": [
+32,
+64,
+384,
+192
+],
+"pairformer_stack/blocks/single_transition/feed_forward/router/weight": [
+32,
+64,
+384
+],
+"pairformer_stack/blocks/single_transition/feed_forward/routing_bias": [
+32,
+4,
+64
+],
+"pairformer_stack/blocks/single_transition/feed_forward/shared_expert/gate_projection/weight": [
+32,
+192,
+384
+],
+"pairformer_stack/blocks/single_transition/feed_forward/shared_expert/output_projection/weight": [
+32,
+384,
+192
+],
+"pairformer_stack/blocks/single_transition/feed_forward/shared_expert/value_projection/weight": [
+32,
+192,
+384
+],
+"pairformer_stack/blocks/single_transition/feed_forward/value_weight": [
+32,
+64,
+192,
+384
+],
+"pairformer_stack/blocks/single_transition/input_norm/bias": [
+32,
+384
+],
+"pairformer_stack/blocks/single_transition/input_norm/weight": [
+32,
+384
+],
+"relative_position_embedder/output_projection/weight": [
+512,
+139
+],
+"single_init_projection/weight": [
+384,
+529
+],
+"single_recycle_norm/bias": [
+384
+],
+"single_recycle_norm/weight": [
+384
+],
+"single_recycle_projection/weight": [
+384,
+384
+],
+"template_embedder/hidden_norm/bias": [
+64
+],
+"template_embedder/hidden_norm/weight": [
+64
+],
+"template_embedder/output_projection/weight": [
+512,
+64
+],
+"template_embedder/pair_norm/bias": [
+512
+],
+"template_embedder/pair_norm/weight": [
+512
+],
+"template_embedder/pair_projection/weight": [
+64,
+512
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/gate_weight": [
+2,
+64,
+16,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/global_routing_bias": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/output_weight": [
+2,
+64,
+64,
+16
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/router/weight": [
+2,
+64,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/routing_bias": [
+2,
+14,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/shared_expert/gate_projection/weight": [
+2,
+16,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/shared_expert/output_projection/weight": [
+2,
+64,
+16
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/shared_expert/value_projection/weight": [
+2,
+16,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/feed_forward/value_weight": [
+2,
+64,
+16,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/input_norm/bias": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/transition/input_norm/weight": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/attention/projection/gate_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/attention/projection/key_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/attention/projection/output_projection/weight": [
+2,
+64,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/attention/projection/query_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/attention/projection/value_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/bias_projection/weight": [
+2,
+4,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/pair_norm/bias": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_ending_node/pair_norm/weight": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/attention/projection/gate_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/attention/projection/key_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/attention/projection/output_projection/weight": [
+2,
+64,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/attention/projection/query_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/attention/projection/value_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/bias_projection/weight": [
+2,
+4,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/pair_norm/bias": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_attention_starting_node/pair_norm/weight": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/gate_projection/weight": [
+2,
+64,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/input_norm/bias": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/input_norm/weight": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/left_gate_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/left_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/output_norm/bias": [
+2,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/output_norm/weight": [
+2,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/output_projection/weight": [
+2,
+64,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/right_gate_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_incoming/right_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/gate_projection/weight": [
+2,
+64,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/input_norm/bias": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/input_norm/weight": [
+2,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/left_gate_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/left_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/output_norm/bias": [
+2,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/output_norm/weight": [
+2,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/output_projection/weight": [
+2,
+64,
+128
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/right_gate_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/pair_update_stack/blocks/triangle_multiplication_outgoing/right_projection/weight": [
+2,
+128,
+64
+],
+"template_embedder/template_projection/weight": [
+64,
+188
+],
+"token_bond_projection/weight": [
+512,
+1
+]
+}

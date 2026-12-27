@@ -4,6 +4,108 @@ This is the dated lab notebook kept while the module-level gates (L0 to L7) were
 
 ---
 
+# OFold against PyTorch OFold (2026-12-27)
+
+`--model ofold` is OTeam-AI4S's OFold (`oteam/ofold-high` rev f1f1e858, code
+6b2beaf), ported as its own network (`network/ofold.py`) on its own features
+(`pipeline/ofold_features.py`). The oracle is genuine OFold in float32, eager,
+TF32 off; the JAX side runs `jax_default_matmul_precision='highest'` for the
+stage checks. Only the default `ofold pred` path with the High model is ported:
+training-free guidance and the High-Constraint interaction conditioning are not.
+Licence: AGPL-3.0; converted weights are not redistributed (see the README).
+
+## 1. Featurisation: exact on all eight inputs
+
+Every field of OFold's `OFoldInput` (23 token/atom/MSA fields) and its five
+template fields, ours built from the AF3 fold input against genuine
+`pipeline.prepare` with augmentation off, on 6MRR, 1BRS A:D, 5CAJ chain A with
+its 7,907-row MSA, 5CAJ with the MSA and a self-template, 6MRR+GOL, a DNA
+duplex, an RNA and a phosphoserine (SEP). Every integer and mask field is
+identical; `reference_positions` differs by at most 4.8e-7 (float rounding of
+the same conformer) and the template `unit_vector` by 2.4e-7.
+
+## 2. Network, stage by stage, on the genuine batch (6MRR, 3 trunk passes)
+
+| seam | relRMS |
+|---|---|
+| token embedding | 3.4e-8 |
+| single init | 4.9e-8 |
+| MSA stack -> pair, pass 0 | 2.5e-7 |
+| Pairformer pass 0: single / pair | 1.8e-7 / 7.7e-7 |
+| MoE routing (Pairformer block 0 single and pair, atom-pair encoder) | same expert set at 100% of positions; out 2.7e-7 / 3.0e-7 / 7.0e-8 |
+| denoiser context: single / pair / atom conditioning / packed biases | 1.7e-7 / 2.0e-7 / 7.1e-8 / 4.9e-7 |
+| one denoise step at sigma 0.05 / 5 | 1.4e-8 / 2.5e-6 |
+| one denoise step at sigma 120 (two refiner loop passes) | 2.7e-6 or 3.9e-4, run to run |
+| confidence: pLDDT / PAE / PDE / resolved | 3.0e-7 / 2.1e-7 / 1.5e-7 / 2.1e-7 |
+| distogram | exact |
+
+Each stage, given the genuine input, is at 1e-7. Across trunk passes the error
+grows to 1e-4..1e-2 on the final pair, and by a different amount in two runs of
+the same code (pair after pass 1: 2.2e-3 in one run, 8.4e-7 in the next),
+concentrated on a handful of positions (the top 5 tokens carry 99.9% of
+single_1's squared error). That is mixture-of-experts routing near-ties, and it
+is measured rather than argued: run from the genuine `msa_pair_0`, every one of
+the 32 Pairformer blocks has positions whose 7th and 8th router keys are within
+1e-6 of each other, and blocks 25 and 28 have exact ties (margin 0), against
+router-key noise of ~1e-7. A flipped expert is a different function of that
+position, so no two implementations stay at 1e-7 through 10 passes of 32 MoE
+blocks. The sigma-120 denoise step varies the same way (the token refiner is
+MoE too). The bar for the whole model is the end-to-end distribution below.
+
+## 3. End to end, seeds 1-5, five samples each, against the crystals
+
+Both sides augment, sample their own MSA subsets and draw their own noise, so
+the comparison is of distributions. CA RMSD after one superposition over every
+chain; bonds are mean N-CA / CA-C / C-N / CA-CA.
+
+| target | side | CA RMSD mean [min, max] | TM mean [min, max] | pLDDT | pTM | N-CA / CA-C / C-N / CA-CA |
+|---|---|---|---|---|---|---|
+| 6MRR, single sequence | genuine | 4.09 [3.43, 4.64] | 0.459 [0.422, 0.556] | 65.3 | 0.578 | 1.455 / 1.521 / 1.326 / 3.797 |
+| | JAX | 3.85 [2.59, 4.70] | 0.480 [0.404, 0.621] | 64.4 | 0.571 | 1.454 / 1.520 / 1.326 / 3.795 |
+| 5CAJ A + MSA (7,907 rows) | genuine | 1.79 [1.45, 2.29] | 0.971 [0.969, 0.974] | 94.4 | 0.961 | 1.457 / 1.522 / 1.328 / 3.800 |
+| | JAX | 1.86 [1.42, 2.52] | 0.970 [0.968, 0.974] | 94.4 | 0.960 | 1.456 / 1.522 / 1.328 / 3.800 |
+| 5CAJ A + MSA + self-template | genuine | 0.31 [0.21, 0.44] | 0.997 [0.995, 0.999] | 96.0 | 0.981 | 1.457 / 1.522 / 1.329 / 3.799 |
+| | JAX | 0.32 [0.19, 0.54] | 0.997 [0.994, 0.999] | 96.0 | 0.980 | 1.457 / 1.522 / 1.329 / 3.800 |
+| 1BRS A:D, single sequence | genuine | 16.91 [14.28, 18.65] | 0.170 [0.111, 0.252] | 38.8 | 0.311 | 1.454 / 1.521 / 1.326 / 3.793 |
+| | JAX | 16.45 [14.63, 17.42] | 0.185 [0.137, 0.276] | 39.0 | 0.305 | 1.454 / 1.520 / 1.325 / 3.793 |
+
+25 samples a side and row. Every JAX row sits inside the genuine spread, and the
+bonds agree to the third decimal. 1BRS without an MSA fails on both sides alike
+(the complex is not predicted from single sequences); it is kept as the
+multi-chain input. The worst single bond deviation is the same on both sides
+(0.04-0.05 A on the monomers, 0.84 vs 0.86 A on 1BRS). The JAX folds run through
+`run_alphafold.py --model ofold` at default precision: 6MRR five seeds in 131 s,
+5CAJ with the MSA in 374 s, on one A100 40 GB.
+
+## Notes for a CUDA port
+
+- MoE: 64 routed experts + 1 shared, top 7; router `sigmoid(W x)`, selection by
+  `score + routing_bias[group] + global_routing_bias` (14 groups: 4 token
+  modalities, 10 pair modality pairs), weights the selected raw sigmoid scores
+  renormalised. Trunk pair-transition experts are SwiGLU 512->256->512; the
+  atom-pair encoders' are ReLU MLPs (16->2->2->16, 64->8->8->64). Masked
+  positions are zeroed before routing and give zero. A grouped GEMM over the
+  selected experts is the efficient form; the JAX port evaluates all 64 per
+  position (XLA's GPU `ragged_dot` is dense over experts for each routed copy,
+  28 GiB at 255 tokens).
+- Routing near-ties are everywhere (section 2): gate per stage on the genuine
+  input and end to end on the seed distribution, not on trunk outputs past one
+  pass.
+- Trunk: 10 passes, each drawing its own MSA rows (depth uniform in 1..R, then
+  a random subset). Masked rows must be exactly absent: the row gate counts
+  valid rows only, the OPM weights them 0 in sum and count.
+- Sampler: AF3's Euler EDM step exactly (churn 0.8 above sigma 1, noise scale
+  1.003, step scale 1.5, augmentation before every step), 200 steps, schedule
+  of 201 points with the last replaced by 0. The 24-block token refiner runs two
+  passes when sigma >= 16 and one below, the first pass's output fed back
+  through `loop_norm`/`loop_projection`.
+- Featuriser: dense atom slots per OFold's residue tables, leaving atoms dropped
+  at polymer ports and declared bonds, MSA profile and deletion mean from unique
+  unpaired rows, paired rows only with two or more distinct protein queries;
+  reference coordinates CCD ideal, then model (no RDKit).
+
+---
+
 # STATE OF PLAY -- five cells changed with nothing of ours changing (2026-09-16)
 
 The full matrix re-run after the day's fixes read 0 FAIL, and both stale L7
