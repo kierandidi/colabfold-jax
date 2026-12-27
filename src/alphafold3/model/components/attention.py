@@ -26,6 +26,29 @@ _NEG = 1e8
 
 
 _TOKAMAX_ADA = {'done': False}
+def _is_hopper(q=None) -> bool:
+  """True when `q` (or the default JAX backend while tracing) targets NVIDIA Hopper (sm_90)."""
+  try:
+    import jax
+
+    devs = None
+    if q is not None and not isinstance(q, jax.core.Tracer):
+      devices_fn = getattr(q, 'devices', None)
+      if callable(devices_fn):
+        devs = list(devices_fn())
+    if not devs:
+      if jax.default_backend() != 'gpu':
+        return False
+      devs = jax.local_devices()
+    if not devs:
+      return False
+    dev = devs[0]
+    if getattr(dev, 'platform', None) != 'gpu':
+      return False
+    cap = getattr(dev, 'compute_capability', None)
+    return cap is not None and 9.0 <= float(cap) < 10.0
+  except Exception:  # pylint: disable=broad-except
+    return False
 
 
 def _enable_tokamax_on_ada():
@@ -162,5 +185,18 @@ def dot_product_attention(q, k, v, *, mask=None, bias=None, implementation=None,
       out = tokamax.dot_product_attention(
           q, k, v, mask=mask, bias=bias, implementation=implementation, scale=scale)
       return out[..., :Q, :, :]
+  if (implementation == 'triton'
+      and q.dtype in (jnp.bfloat16, jnp.float16)
+      and k.dtype == q.dtype
+      and v.dtype == q.dtype
+      and q.shape[-1] == v.shape[-1]
+      and k.shape[-3] >= 128
+      and (q.shape[-3] >= 256 or (q.shape[-3] >= 128 and q.shape[-2] >= 8))
+      and q.shape[-3] % 8 == 0
+      and k.shape[-3] % 8 == 0
+      and q.shape[-1] % 8 == 0
+      and (mask is not None or k.shape[-3] % 128 == 0)
+      and _is_hopper(q)):
+    implementation = ('mosaic', 'triton')
   return tokamax.dot_product_attention(
       q, k, v, mask=mask, bias=bias, implementation=implementation, scale=scale)

@@ -19,12 +19,14 @@
 
 """Diffusion transformer model."""
 
+from collections.abc import Sequence
 import os
 
 from absl import logging
 from alphafold3.common import base_config
 from alphafold3.model import model_config
 from alphafold3.model.atom_layout import atom_layout
+from alphafold3.model.components import attention
 from alphafold3.model.components import haiku_modules as hm
 from alphafold3.model.components import utils
 import haiku as hk
@@ -32,6 +34,27 @@ import jax
 from jax import numpy as jnp
 import numpy as np
 import tokamax
+
+# Caps on precomputed diffusion pair-attention biases (scaled to device memory).
+TOKEN_PAIR_LOGITS_MAX_BYTES = 1 << 30
+ATOM_PAIR_LOGITS_MAX_BYTES = 256 << 20
+
+
+def _packed_linear(
+    x: jnp.ndarray, weights: Sequence[jnp.ndarray]
+) -> tuple[jnp.ndarray, ...]:
+  """Apply same-shape linear weights to `x` in a single GEMM."""
+  y = jnp.tensordot(
+      x,
+      jnp.stack(weights, axis=1),
+      axes=((-1,), (0,)),
+      precision=hm.DEFAULT_PRECISION,
+  )
+  axis = x.ndim - 1
+  return tuple(
+      jax.lax.index_in_dim(y, i, axis=axis, keepdims=False)
+      for i in range(len(weights))
+  )
 
 
 def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
@@ -82,15 +105,22 @@ def adaptive_layernorm(x, single_cond, name, global_config=None, atom=False):
           use_fast_variance=False,
           create_offset=False,
       )(single_cond)
-    single_scale = hm.Linear(
-        x.shape[-1],
+    w_scale, b_scale = hm.haiku_linear_get_params(
+        single_cond,
+        num_output=x.shape[-1],
         initializer='zeros',
         use_bias=not identity_scale,
         name=f'{name}single_cond_scale',
-    )(single_cond)
-    single_bias = hm.Linear(
-        x.shape[-1], initializer='zeros', name=f'{name}single_cond_bias'
-    )(single_cond)
+    )
+    w_bias, _ = hm.haiku_linear_get_params(
+        single_cond,
+        num_output=x.shape[-1],
+        initializer='zeros',
+        name=f'{name}single_cond_bias',
+    )
+    single_scale, single_bias = _packed_linear(single_cond, (w_scale, w_bias))
+    if b_scale is not None:
+      single_scale = single_scale + b_scale
     gate = (single_scale + 1.0) if identity_scale else jax.nn.sigmoid(single_scale)
     x = gate * x + single_bias
   return x
@@ -154,7 +184,7 @@ def adaptive_zero_init(
   return output
 
 
-def _normalized(x, eps=1e-5):
+def _normalized(x: jnp.ndarray, eps: float = 1e-5) -> jnp.ndarray:
   """hm.LayerNorm's normalisation without its scale and offset."""
   xf = x.astype(jnp.float32) if x.dtype in (jnp.bfloat16, jnp.float16) else x
   mean = jnp.mean(xf, axis=-1, keepdims=True)
@@ -300,6 +330,72 @@ def _rope_qk(q, k, rope_q, rope_k, global_config):
   return _apply_rope(_rms_norm(q), *rope_q), _apply_rope(_rms_norm(k), *rope_k)
 
 
+def _match_rank(x: jnp.ndarray, rank: int) -> jnp.ndarray:
+  if x.ndim == rank:
+    return x
+  return jnp.reshape(x, (1,) * (rank - x.ndim) + x.shape)
+
+
+def _attend(
+    q: jnp.ndarray,
+    k: jnp.ndarray,
+    v: jnp.ndarray,
+    *,
+    key_dim: int,
+    global_config: model_config.GlobalConfig,
+    out_dtype: jnp.dtype,
+    pair_logits: jnp.ndarray | None = None,
+    mask: jnp.ndarray | None = None,
+    bias: jnp.ndarray | None = None,
+) -> jnp.ndarray:
+  """Scaled dot-product attention, dispatching bfloat16 calls to flash attention."""
+  attn_impl = global_config.flash_attention_implementation
+  use_flash = (
+      attn_impl != 'xla'
+      and out_dtype == jnp.bfloat16
+      and q.dtype == jnp.bfloat16
+      and k.dtype == jnp.bfloat16
+      and v.dtype == jnp.bfloat16
+      and q.shape[-1] == v.shape[-1]
+      and q.shape[-3] >= 32
+      and k.shape[-3] >= 32
+  )
+  if use_flash:
+    if bias is not None:
+      attn_bias = bias if pair_logits is None else bias + pair_logits
+      attn_mask = None
+    else:
+      attn_bias = pair_logits
+      attn_mask = (
+          None if mask is None else mask.astype(jnp.bool_)[..., None, None, :]
+      )
+    if attn_bias is not None:
+      attn_bias = _match_rank(attn_bias, q.ndim).astype(out_dtype)
+    out = attention.dot_product_attention(
+        q,
+        k,
+        v,
+        mask=attn_mask,
+        bias=attn_bias,
+        scale=key_dim ** (-0.5),
+        implementation=attn_impl,
+    )
+  else:
+    if bias is None and mask is not None:
+      bias = utils.mask_bias(lambda m: 1e9 * (m - 1.0), mask)[..., None, None, :]
+    # Non-flash XLA einsum fallback runs QK in float32 to preserve numerical stability.
+    q = q.astype(jnp.float32)
+    k = k.astype(jnp.float32)
+    logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k)
+    if bias is not None:
+      logits = logits + bias.astype(jnp.float32)
+    if pair_logits is not None:
+      logits += pair_logits
+    weights = jax.nn.softmax(logits, axis=-1).astype(out_dtype)
+    out = jnp.einsum('...hqk,...khc->...qhc', weights, v)
+  return jnp.reshape(out, out.shape[:-2] + (-1,))
+
+
 class SelfAttentionConfig(base_config.BaseConfig):
   num_head: int = 16
   key_dim: int | None = None
@@ -331,8 +427,6 @@ def self_attention(
   a global model branch.
   """
   assert len(mask.shape) == len(x.shape) - 1, f'{mask.shape}, {x.shape}'
-  # bias: ... x heads (1) x query (1) x key
-  bias = utils.mask_bias(lambda m: 1e9 * (m - 1.0), mask)[..., None, None, :]
 
   x = adaptive_layernorm(x, single_cond, name=name, global_config=global_config)
 
@@ -347,8 +441,45 @@ def self_attention(
   value_dim = value_dim // num_head
 
   qk_shape = (num_head, key_dim)
-  q = hm.Linear(qk_shape, use_bias=True, name=f'{name}q_projection')(x)
-  k = hm.Linear(qk_shape, use_bias=False, name=f'{name}k_projection')(x)
+  v_shape = (num_head, value_dim)
+  w_q, b_q = hm.haiku_linear_get_params(
+      x, num_output=qk_shape, use_bias=True, name=f'{name}q_projection'
+  )
+  w_k, _ = hm.haiku_linear_get_params(
+      x, num_output=qk_shape, name=f'{name}k_projection'
+  )
+  w_v, _ = hm.haiku_linear_get_params(
+      x, num_output=v_shape, name=f'{name}v_projection'
+  )
+  # chai-1's diffusion transformers have no gating_query at all -- their only
+  # gate is the conditioning one below. Its trunk pairformer DOES gate here
+  # (with the +1 offset), so this cannot be a model-wide branch.
+  w_g = None
+  if use_gating_query:
+    w_g, _ = hm.haiku_linear_get_params(
+        x,
+        num_output=num_head * value_dim,
+        bias_init=1.0,
+        initializer='zeros',
+        name=f'{name}gating_query',
+    )
+    w_g = w_g.reshape((num_channels,) + v_shape)
+
+  gate_logits = None
+  if key_dim == value_dim:
+    if w_g is not None:
+      q, k, v, gate_logits = _packed_linear(x, (w_q, w_k, w_v, w_g))
+    else:
+      q, k, v = _packed_linear(x, (w_q, w_k, w_v))
+  else:
+    q, k = _packed_linear(x, (w_q, w_k))
+    if w_g is not None:
+      v, gate_logits = _packed_linear(x, (w_v, w_g))
+    else:
+      (v,) = _packed_linear(x, (w_v,))
+  q = q + b_q
+  if gate_logits is not None:
+    gate_logits = gate_logits.reshape(x.shape[:-1] + (num_head * value_dim,))
 
   # RF3 kq_norm: LayerNorm on q and k over the FLATTENED (num_head*key_dim) axis
   # (not per-head), applied after projection and before the key_dim scaling. Only
@@ -370,32 +501,16 @@ def self_attention(
     # mask and `bias` already carries one. `rope` is None for every other model.
     q, k = _rope_qk(q, k, rope, rope, global_config)
 
-  # In some situations the gradient norms can blow up without running this
-  # einsum in float32.
-  q = q.astype(jnp.float32)
-  k = k.astype(jnp.float32)
-  bias = bias.astype(jnp.float32)
-  logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
-  if pair_logits is not None:
-    logits += pair_logits  # (num_heads, seq_len, seq_len)
-  weights = jax.nn.softmax(logits, axis=-1)
-  weights = jnp.asarray(weights, dtype=x.dtype)
+  weighted_avg = _attend(
+      q, k, v,
+      key_dim=key_dim,
+      global_config=global_config,
+      out_dtype=x.dtype,
+      pair_logits=pair_logits,
+      mask=mask,
+  )
 
-  v_shape = (num_head, value_dim)
-  v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
-  weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
-  weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
-
-  # chai-1's diffusion transformers have no gating_query at all -- their only
-  # gate is the conditioning one below. Its trunk pairformer DOES gate here
-  # (with the +1 offset), so this cannot be a model-wide branch.
-  if use_gating_query:
-    gate_logits = hm.Linear(
-        num_head * value_dim,
-        bias_init=1.0,
-        initializer='zeros',
-        name=f'{name}gating_query',
-    )(x)
+  if gate_logits is not None:
     weighted_avg *= jax.nn.sigmoid(gate_logits + gate_bias)
 
   output = adaptive_zero_init(
@@ -447,50 +562,118 @@ class Transformer(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(
+  def _pair_logits_within_budget(
+      self, pair_cond: jnp.ndarray | None, max_bytes: int | None
+  ) -> bool:
+    if pair_cond is None:
+      return False
+    out_bytes = (
+        self.config.num_blocks
+        * self.config.attention.num_head
+        * int(np.prod(pair_cond.shape[:-1]))
+        * jnp.dtype(pair_cond.dtype).itemsize
+    )
+    return max_bytes is None or out_bytes <= int(max_bytes * utils.device_scale())
+
+  @hk.transparent
+  def _precompute_pair_logits(
       self,
-      act: jnp.ndarray,
-      mask: jnp.ndarray,
-      single_cond: jnp.ndarray,
       pair_cond: jnp.ndarray | None,
       extra_pair_bias: jnp.ndarray | None = None,
-  ) -> jnp.ndarray:
+      max_bytes: int | None = TOKEN_PAIR_LOGITS_MAX_BYTES,
+  ) -> jnp.ndarray | None:
+    """Precompute all blocks' pair attention biases via Haiku modules."""
+    if not self._pair_logits_within_budget(pair_cond, max_bytes):
+      return None
+    assert self.config.num_blocks % self.config.super_block_size == 0
+    num_super_blocks = self.config.num_blocks // self.config.super_block_size
+    per_block_pair = (
+        self.global_config.model in model_config.PER_BLOCK_PAIR_LAYER_NORM
+        or self.global_config.model == 'chai1'
+    )
+    if per_block_pair:
+      pair_hat = _normalized(pair_cond)
+      create_offset = model_config.affine_norm(
+          self.global_config.model, 'pair_input_layer_norm'
+      )
+
+      def block_pair(_carry, _x):
+        lg = _pair_logits_from_normalized(
+            pair_hat, self.config.attention.num_head, pair_cond.dtype,
+            create_offset,
+        )
+        lg = jnp.moveaxis(lg, -1, -3)
+        if extra_pair_bias is not None:
+          lg = lg + jnp.expand_dims(extra_pair_bias, axis=-3).astype(lg.dtype)
+        return None, lg
+
+      def super_block_pair(_carry, _x):
+        _, lg = _stack(
+            self.config.super_block_size, block_pair, False,
+            with_per_layer_inputs=True, name='__layer_stack_no_per_layer',
+        )(None, jnp.zeros((self.config.super_block_size,), dtype=jnp.int8))
+        return None, lg
+
+      _, logits = _stack(
+          num_super_blocks, super_block_pair, False,
+          with_per_layer_inputs=True, name='__layer_stack_no_per_layer',
+      )(None, jnp.zeros((num_super_blocks,), dtype=jnp.int8))
+      return logits
+
+    pair_act = hm.LayerNorm(
+        name='pair_input_layer_norm',
+        use_fast_variance=False,
+        create_offset=False,
+    )(pair_cond)
+
+    def super_block_pair(_carry, _x):
+      lg = hm.Linear(
+          (self.config.super_block_size, self.config.attention.num_head),
+          name='pair_logits_projection',
+      )(pair_act)
+      lg = jnp.moveaxis(lg, (-2, -1), (0, -3))
+      if extra_pair_bias is not None:
+        lg = lg + jnp.expand_dims(extra_pair_bias, axis=(0, -3)).astype(lg.dtype)
+      return None, lg
+
+    _, logits = _stack(
+        num_super_blocks, super_block_pair, False,
+        with_per_layer_inputs=True,
+    )(None, jnp.zeros((num_super_blocks,), dtype=jnp.int8))
+    return logits
+
+  def __call__(
+      self,
+      act: jnp.ndarray | None,
+      mask: jnp.ndarray | None,
+      single_cond: jnp.ndarray | None,
+      pair_cond: jnp.ndarray | None,
+      extra_pair_bias: jnp.ndarray | None = None,
+      precomputed_pair_logits: jnp.ndarray | None = None,
+      precompute_only: bool = False,
+      max_pair_logits_bytes: int | None = TOKEN_PAIR_LOGITS_MAX_BYTES,
+  ) -> jnp.ndarray | None:
+    if precompute_only:
+      if hk.running_init():
+        raise ValueError('precompute_only cannot be used during hk.init')
+      return self._precompute_pair_logits(
+          pair_cond, extra_pair_bias=extra_pair_bias,
+          max_bytes=max_pair_logits_bytes,
+      )
+    if precomputed_pair_logits is not None and hk.running_init():
+      raise ValueError('precomputed_pair_logits cannot be passed during hk.init')
     assert self.config.num_blocks % self.config.super_block_size == 0
     num_super_blocks = self.config.num_blocks // self.config.super_block_size
 
-    # chai-1's token transformer is per-block-pair too (its own affine
-    # `pair_layer_norm` + `pair_linear` per block), so it takes this path even
-    # though it is deliberately not in OPENFOLD3_LINEAGE -- it is not
-    # OpenFold-derived, it just happens to share this one shape.
+    # OF3 / Protenix / RF3 / Chai-1 all use per-block pair LayerNorm + projection.
+    # Chai-1 additionally drops gating_query in its token self-attention and runs
+    # attention + transition in parallel on the pre-attention act (like RF3).
     chai = self.global_config.model == 'chai1'
-    # Keyed on the CONVENTION, not the lineage: openbind is OpenFold3 by descent
-    # but runs the pair LayerNorm once, the way AlphaFold 3 does, so it takes the
-    # stock path below. See model_config.PER_BLOCK_PAIR_LAYER_NORM.
     per_block_pair = (
         self.global_config.model in model_config.PER_BLOCK_PAIR_LAYER_NORM
         or chai)
-    if per_block_pair and pair_cond is not None:
-      # OF3 mode: per-block pair LayerNorm + projection. pair_cond is shared
-      # across all blocks; each block in the layer_stack gets its own LN/Linear
-      # params stacked along axis 0.
-      # The normalisation itself carries no parameters, so it is the same for
-      # every block: doing it here rather than inside `block` turns three passes
-      # over the [N, N, c_z] conditioning per block into one. It is worth doing
-      # because this whole function runs once per diffusion step -- at 825 tokens
-      # and 200 steps the old form spent 7.0 s of a 39.7 s forward here.
-      pair_hat = _normalized(pair_cond)
-      # chai's pair_layer_norm is affine on BOTH scale and offset
-      create_offset = model_config.affine_norm(self.global_config.model,
-                                               'pair_input_layer_norm')
-
-      def block(act):  # pylint: disable=function-redefined
-        block_pair_logits = _pair_logits_from_normalized(
-            pair_hat, self.config.attention.num_head, pair_cond.dtype,
-            create_offset)
-        block_pair_logits = jnp.transpose(block_pair_logits, [2, 0, 1])
-        if extra_pair_bias is not None:
-          block_pair_logits = block_pair_logits + extra_pair_bias[None].astype(
-              block_pair_logits.dtype)
+    if per_block_pair and (pair_cond is not None or precomputed_pair_logits is not None):
+      def _run_block(act, block_pair_logits):
         attn = self_attention(
             act, mask, block_pair_logits,
             self.config.attention, self.global_config, single_cond,
@@ -503,18 +686,51 @@ class Transformer(hk.Module):
           # RF3 no_residual_connection_between_attention_and_transition, and
           # chai's parallel block: both hand the transition the PRE-attention
           # act, and attn + transition share one residual add.
-          act = act + attn + transition_block(
+          return act + attn + transition_block(
               act, self.config.num_intermediate_factor,
               self.global_config, single_cond, name=self.name,
               mask=_trans_mask(self.global_config, mask))
-        else:
-          act += attn
-          act += transition_block(
-              act, self.config.num_intermediate_factor,
-              self.global_config, single_cond, name=self.name,
-              mask=_trans_mask(self.global_config, mask),
-          )
-        return act
+        act = act + attn
+        return act + transition_block(
+            act, self.config.num_intermediate_factor,
+            self.global_config, single_cond, name=self.name,
+            mask=_trans_mask(self.global_config, mask),
+        )
+
+      if precomputed_pair_logits is not None:
+        def block_cached(act, block_pair_logits):
+          return _run_block(act, block_pair_logits), None
+
+        def super_block_cached(act, super_pair_logits):
+          return _stack(
+              self.config.super_block_size, block_cached,
+              self.config.block_remat, with_per_layer_inputs=True,
+              name='__layer_stack_no_per_layer',
+          )(act, super_pair_logits)
+
+        return _stack(
+            num_super_blocks, super_block_cached, False,
+            with_per_layer_inputs=True, name='__layer_stack_no_per_layer',
+        )(act, precomputed_pair_logits)[0]
+
+      # OF3 mode: per-block pair LayerNorm + projection. pair_cond is shared
+      # across all blocks; each block in the layer_stack gets its own LN/Linear
+      # params stacked along axis 0.
+      pair_hat = _normalized(pair_cond)
+      # chai's pair_layer_norm is affine on BOTH scale and offset
+      create_offset = model_config.affine_norm(self.global_config.model,
+                                               'pair_input_layer_norm')
+
+      def block(act):  # pylint: disable=function-redefined
+        block_pair_logits = _pair_logits_from_normalized(
+            pair_hat, self.config.attention.num_head, pair_cond.dtype,
+            create_offset)
+        block_pair_logits = jnp.moveaxis(block_pair_logits, -1, -3)
+        if extra_pair_bias is not None:
+          block_pair_logits = block_pair_logits + jnp.expand_dims(
+              extra_pair_bias, axis=-3
+          ).astype(block_pair_logits.dtype)
+        return _run_block(act, block_pair_logits)
 
       def super_block(act):  # pylint: disable=function-redefined
         return _stack(self.config.super_block_size, block,
@@ -554,6 +770,15 @@ class Transformer(hk.Module):
       )
       return act, None
 
+    if precomputed_pair_logits is not None:
+      def super_block_cached(act, pair_logits):
+        return _stack(self.config.super_block_size, block,
+                      self.config.block_remat,
+                      with_per_layer_inputs=True)(act, pair_logits)
+
+      return _stack(num_super_blocks, super_block_cached, False,
+                    with_per_layer_inputs=True)(act, precomputed_pair_logits)[0]
+
     # Precompute pair logits for performance
     if pair_cond is None:
       pair_act = None
@@ -572,14 +797,17 @@ class Transformer(hk.Module):
             (self.config.super_block_size, self.config.attention.num_head),
             name='pair_logits_projection',
         )(pair_act)
-        pair_logits = jnp.transpose(pair_logits, [2, 3, 0, 1])
+        pair_logits = jnp.moveaxis(pair_logits, (-2, -1), (0, -3))
+        if extra_pair_bias is not None:
+          pair_logits = pair_logits + jnp.expand_dims(
+              extra_pair_bias, axis=(0, -3)
+          ).astype(pair_logits.dtype)
       return _stack(self.config.super_block_size, block,
                     self.config.block_remat,
                     with_per_layer_inputs=True)(act, pair_logits)
 
     return _stack(num_super_blocks, super_block, False,
                   with_per_layer_inputs=True)(act)[0]
-
 
 class CrossAttentionConfig(base_config.BaseConfig):
   num_head: int = 4
@@ -609,8 +837,12 @@ def cross_attention(
   # projection: the raw concatenated heads are multiplied by the conditioning
   # gate and that is the whole output. See adaptive_zero_init(project=False).
   chai = global_config.model == 'chai1'
+  assert x_k is not None or keys_from_queries is not None, (
+      'cross_attention requires either x_k or keys_from_queries'
+  )
   assert len(mask_q.shape) == len(x_q.shape) - 1, f'{mask_q.shape}, {x_q.shape}'
-  assert len(mask_k.shape) == len(x_k.shape) - 1, f'{mask_k.shape}, {x_k.shape}'
+  if x_k is not None:
+    assert len(mask_k.shape) == len(x_k.shape) - 1, f'{mask_k.shape}, {x_k.shape}'
   # bias: ... x heads (1) x query x key
   if global_config.model in model_config.KEY_MASKED_ATOM_ATTENTION:
     # AF3 multiplies the two mask terms, so a pair is only penalised when the query
@@ -678,12 +910,55 @@ def cross_attention(
   key_dim = config.key_dim // config.num_head
   value_dim = config.value_dim // config.num_head
 
-  q = hm.Linear(
-      (config.num_head, key_dim), use_bias=True, name=f'{name}q_projection'
-  )(x_q)
-  k = hm.Linear(
-      (config.num_head, key_dim), use_bias=False, name=f'{name}k_projection'
-  )(x_k)
+  if not chai and key_dim == value_dim:
+    w_q, b_q = hm.haiku_linear_get_params(
+        x_q,
+        num_output=(config.num_head, key_dim),
+        use_bias=True,
+        name=f'{name}q_projection',
+    )
+    w_g, _ = hm.haiku_linear_get_params(
+        x_q,
+        num_output=config.num_head * value_dim,
+        bias_init=1.0,
+        initializer='zeros',
+        name=f'{name}gating_query',
+    )
+    q, gate_logits = _packed_linear(
+        x_q, (w_q, w_g.reshape((x_q.shape[-1], config.num_head, value_dim)))
+    )
+    q = q + b_q
+    gate_logits = gate_logits.reshape(
+        x_q.shape[:-1] + (config.num_head * value_dim,)
+    )
+  else:
+    q = hm.Linear(
+        (config.num_head, key_dim), use_bias=True, name=f'{name}q_projection'
+    )(x_q)
+    gate_logits = (
+        None if chai else hm.Linear(
+            config.num_head * value_dim,
+            bias_init=1.0,
+            initializer='zeros',
+            name=f'{name}gating_query',
+        )(x_q)
+    )
+
+  if key_dim == value_dim:
+    w_k, _ = hm.haiku_linear_get_params(
+        x_k, num_output=(config.num_head, key_dim), name=f'{name}k_projection'
+    )
+    w_v, _ = hm.haiku_linear_get_params(
+        x_k, num_output=(config.num_head, value_dim), name=f'{name}v_projection'
+    )
+    k, v = _packed_linear(x_k, (w_k, w_v))
+  else:
+    k = hm.Linear(
+        (config.num_head, key_dim), use_bias=False, name=f'{name}k_projection'
+    )(x_k)
+    v = hm.Linear(
+        (config.num_head, value_dim), use_bias=False, name=f'{name}v_projection'
+    )(x_k)
 
   # RF3 kq_norm: LayerNorm on q and k over the flattened (num_head*key_dim) axis.
   if kq_norm:
@@ -693,12 +968,6 @@ def cross_attention(
     k = hm.LayerNorm(name=f'{name}key_layer_norm', use_fast_variance=False)(
         k.reshape(k.shape[:-2] + (qk_flat,))).reshape(k.shape)
 
-  # In some situations the gradient norms can blow up without running this
-  # einsum in float32.
-  q = q.astype(jnp.float32)
-  k = k.astype(jnp.float32)
-  bias = bias.astype(jnp.float32)
-
   if rope_q is not None:
     # ESMFold2's atom attention has no pair bias and no learned positional term:
     # the whole positional signal is a 3D rotary built from the reference
@@ -706,27 +975,20 @@ def cross_attention(
     # DIFFERENT rotations because they are different atom subsets of the same
     # flat list -- passing one for both silently rotates the keys as if they sat
     # at the query positions. None for every other model.
-    q, k = _rope_qk(q, k, rope_q, rope_k, global_config)
+    q, k = _rope_qk(
+        q.astype(jnp.float32), k.astype(jnp.float32),
+        rope_q, rope_k, global_config,
+    )
+  weighted_avg = _attend(
+      q, k, v,
+      key_dim=key_dim,
+      global_config=global_config,
+      out_dtype=x_q.dtype,
+      pair_logits=pair_logits,
+      bias=bias,
+  )
 
-  logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
-  if pair_logits is not None:
-    logits += pair_logits
-  weights = jax.nn.softmax(logits, axis=-1)
-  weights = jnp.asarray(weights, dtype=x_q.dtype)
-
-  v = hm.Linear(
-      (config.num_head, value_dim), use_bias=False, name=f'{name}v_projection'
-  )(x_k)
-  weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
-  weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
-
-  if not chai:
-    gate_logits = hm.Linear(
-        config.num_head * value_dim,
-        bias_init=1.0,
-        initializer='zeros',
-        name=f'{name}gating_query',
-    )(x_q)
+  if gate_logits is not None:
     weighted_avg *= jax.nn.sigmoid(gate_logits)
 
   output = adaptive_zero_init(
@@ -754,6 +1016,60 @@ class CrossAttTransformer(hk.Module):
     self.config = config
     self.global_config = global_config
 
+  def _pair_logits_within_budget(
+      self, pair_cond: jnp.ndarray | None, max_bytes: int | None
+  ) -> bool:
+    if pair_cond is None:
+      return False
+    out_bytes = (
+        self.config.num_blocks
+        * self.config.attention.num_head
+        * int(np.prod(pair_cond.shape[:-1]))
+        * jnp.dtype(pair_cond.dtype).itemsize
+    )
+    return max_bytes is None or out_bytes <= int(max_bytes * utils.device_scale())
+
+  @hk.transparent
+  def _precompute_pair_logits(
+      self,
+      pair_cond: jnp.ndarray | None,
+      max_bytes: int | None = ATOM_PAIR_LOGITS_MAX_BYTES,
+  ) -> jnp.ndarray | None:
+    """Precompute all blocks' atom pair attention biases via Haiku modules."""
+    if not self._pair_logits_within_budget(pair_cond, max_bytes):
+      return None
+    if self.global_config.model in model_config.PER_BLOCK_ATOM_PAIR_LAYER_NORM:
+      def od_block_pair(_carry, _x):
+        pa = hm.LayerNorm(
+            name='pair_input_layer_norm',
+            use_fast_variance=False,
+            create_offset=False,
+        )(pair_cond)
+        pl = hm.Linear(
+            self.config.attention.num_head,
+            name='pair_logits_projection',
+        )(pa)
+        return None, jnp.moveaxis(pl, -1, -3)
+
+      _, logits = hk.experimental.layer_stack(
+          self.config.num_blocks,
+          with_per_layer_inputs=True,
+          name='__layer_stack_no_per_layer',
+      )(od_block_pair)(None, jnp.zeros((self.config.num_blocks,), dtype=jnp.int8))
+      return logits
+
+    pair_act = hm.LayerNorm(
+        name='pair_input_layer_norm',
+        use_fast_variance=False,
+        create_offset=model_config.affine_norm(
+            self.global_config.model, 'pair_input_layer_norm'
+        ),
+    )(pair_cond)
+    pl = hm.Linear(
+        (self.config.num_blocks, self.config.attention.num_head),
+        name='pair_logits_projection',
+    )(pair_act)
+    return jnp.moveaxis(pl, (-2, -1), (0, -3))
   def __call__(
       self,
       queries_act: jnp.ndarray,  # (num_subsets, num_queries, ch)
@@ -766,7 +1082,18 @@ class CrossAttTransformer(hk.Module):
       pair_mask: jnp.ndarray | None = None,  # (num_subsets, num_queries, num_keys)
       rope_q: tuple[jnp.ndarray, jnp.ndarray] | None = None,
       rope_k: tuple[jnp.ndarray, jnp.ndarray] | None = None,
-  ) -> jnp.ndarray:
+      precomputed_pair_logits: jnp.ndarray | None = None,
+      precompute_only: bool = False,
+      max_pair_logits_bytes: int | None = ATOM_PAIR_LOGITS_MAX_BYTES,
+  ) -> jnp.ndarray | None:
+    if precompute_only:
+      if hk.running_init():
+        raise ValueError('precompute_only cannot be used during hk.init')
+      return self._precompute_pair_logits(
+          pair_cond, max_bytes=max_pair_logits_bytes,
+      )
+    if precomputed_pair_logits is not None and hk.running_init():
+      raise ValueError('precomputed_pair_logits cannot be passed during hk.init')
     chai = self.global_config.model == 'chai1'
 
     def block(queries_act, pair_logits):
@@ -833,19 +1160,18 @@ class CrossAttTransformer(hk.Module):
       # OpenDDE/Protenix/RF3 apply the atom-pair LayerNorm PER BLOCK (their
       # per-block layernorm_z weights genuinely differ). Same forward path.
       rosettafold3 = self.global_config.model == 'rosettafold3'
-      def od_block(queries_act):
-        pa = hm.LayerNorm(name='pair_input_layer_norm', use_fast_variance=False,
-                          create_offset=False)(pair_cond)
-        pl = hm.Linear(self.config.attention.num_head,
-                       name='pair_logits_projection')(pa)
-        pl = jnp.transpose(pl, [0, 3, 1, 2])   # (subsets, heads, queries, keys)
-        keys_act = atom_layout.convert(queries_to_keys, queries_act,
-                                       layout_axes=(-3, -2))
+
+      def _run_od_block(queries_act, pl):
         # rf3 keeps AF3's parallel normalisation; opendde/protenix chain them,
-        # so hand cross_attention the gather and let it run between the two.
-        _kfq = None if rosettafold3 else (
-            lambda xq: atom_layout.convert(queries_to_keys, xq,
-                                           layout_axes=(-3, -2)))
+        # so skip the unused pre-norm gather when keys_from_queries runs.
+        if rosettafold3:
+          keys_act = atom_layout.convert(queries_to_keys, queries_act,
+                                         layout_axes=(-3, -2))
+          _kfq = None
+        else:
+          keys_act = None
+          _kfq = lambda xq: atom_layout.convert(queries_to_keys, xq,
+                                                layout_axes=(-3, -2))
         attn = cross_attention(
             x_q=queries_act, x_k=keys_act, mask_q=queries_mask, mask_k=keys_mask,
             config=self.config.attention, global_config=self.global_config,
@@ -854,36 +1180,53 @@ class CrossAttTransformer(hk.Module):
             keys_from_queries=_kfq)
         if rosettafold3:
           # RF3 no_residual: transition reads the pre-attention act; one residual.
-          queries_act = queries_act + attn + transition_block(
+          return queries_act + attn + transition_block(
               queries_act, self.config.num_intermediate_factor, self.global_config,
               queries_single_cond, name=self.name,
               mask=_trans_mask(self.global_config, queries_mask))
-        else:
-          queries_act += attn
-          queries_act += transition_block(
-              queries_act, self.config.num_intermediate_factor, self.global_config,
-              queries_single_cond, name=self.name,
-              mask=_trans_mask(self.global_config, queries_mask))
-        return queries_act
+        queries_act = queries_act + attn
+        return queries_act + transition_block(
+            queries_act, self.config.num_intermediate_factor, self.global_config,
+            queries_single_cond, name=self.name,
+            mask=_trans_mask(self.global_config, queries_mask))
+
+      if precomputed_pair_logits is not None:
+        def od_block_cached(queries_act, pl):
+          return _run_od_block(queries_act, pl), None
+        return hk.experimental.layer_stack(
+            self.config.num_blocks, with_per_layer_inputs=True,
+            name='__layer_stack_no_per_layer',
+        )(od_block_cached)(queries_act, precomputed_pair_logits)[0]
+
+      def od_block(queries_act):
+        pa = hm.LayerNorm(name='pair_input_layer_norm', use_fast_variance=False,
+                          create_offset=False)(pair_cond)
+        pl = hm.Linear(self.config.attention.num_head,
+                       name='pair_logits_projection')(pa)
+        pl = jnp.moveaxis(pl, -1, -3)   # (..., subsets, heads, queries, keys)
+        return _run_od_block(queries_act, pl)
       return hk.experimental.layer_stack(self.config.num_blocks)(od_block)(queries_act)
 
-    # Precompute pair logits for performance.
-    # chai shares this LayerNorm across the stack too (one
-    # blocked_pairs2blocked_bias.0, with a per-block slice in .1), so it takes
-    # this path -- but its LayerNorm is affine on both scale and offset.
-    pair_act = hm.LayerNorm(
-        name='pair_input_layer_norm',
-        use_fast_variance=False,
-        create_offset=model_config.affine_norm(self.global_config.model,
-                                               'pair_input_layer_norm'),
-    )(pair_cond)
-    # (num_subsets, num_queries, num_keys, num_blocks, num_heads)
-    pair_logits = hm.Linear(
-        (self.config.num_blocks, self.config.attention.num_head),
-        name='pair_logits_projection',
-    )(pair_act)
-    # (num_block, num_subsets, num_heads, num_queries, num_keys)
-    pair_logits = jnp.transpose(pair_logits, [3, 0, 4, 1, 2])
+    if precomputed_pair_logits is not None:
+      pair_logits = precomputed_pair_logits
+    else:
+      # Precompute pair logits for performance.
+      # chai shares this LayerNorm across the stack too (one
+      # blocked_pairs2blocked_bias.0, with a per-block slice in .1), so it takes
+      # this path -- but its LayerNorm is affine on both scale and offset.
+      pair_act = hm.LayerNorm(
+          name='pair_input_layer_norm',
+          use_fast_variance=False,
+          create_offset=model_config.affine_norm(self.global_config.model,
+                                                 'pair_input_layer_norm'),
+      )(pair_cond)
+      # (num_subsets, num_queries, num_keys, num_blocks, num_heads)
+      pair_logits = hm.Linear(
+          (self.config.num_blocks, self.config.attention.num_head),
+          name='pair_logits_projection',
+      )(pair_act)
+      # (num_block, num_subsets, num_heads, num_queries, num_keys)
+      pair_logits = jnp.moveaxis(pair_logits, (-2, -1), (0, -3))
 
     stacked, _ = hk.experimental.layer_stack(
         self.config.num_blocks, with_per_layer_inputs=True

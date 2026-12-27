@@ -511,14 +511,9 @@ def atom_cross_att_encoder(
     row_act = hm.Linear(
         c.per_atom_pair_channels, name=f'{name}_single_to_pair_cond_row{suffix}'
     )(jax.nn.relu(queries_single_cond))
-    pair_cond_keys_input = atom_layout.convert(
-        queries_to_keys,
-        queries_single_cond,
-        layout_axes=(-3, -2),
-    )
     col_act = hm.Linear(
         c.per_atom_pair_channels, name=f'{name}_single_to_pair_cond_col{suffix}'
-    )(jax.nn.relu(pair_cond_keys_input))
+    )(jax.nn.relu(keys_single_cond))
     pair_act = row_act[:, :, None, :] + col_act[:, None, :, :]
 
     if trunk_pair_cond is not None:
@@ -740,6 +735,7 @@ def atom_cross_att_encoder(
     return {n: v for n, v in locals().items() if n in ('queries_single_cond', 'queries_mask', 'q_base', 'keys_single_cond', 'keys_mask', 'pair_act', 'chai', 'num_tokens', 'queries_to_keys', 'rope_k', 'rope_q', 'same_token_mask', 'swa_mask', 'swa_rope', 'token_atoms_mask')}
 
   # Run the atom cross attention transformer.
+  enc_pair_logits = cond.get('enc_pair_logits') if isinstance(cond, dict) else None
   queries_act = diffusion_transformer.CrossAttTransformer(
       c.atom_transformer, global_config, name=f'{name}_atom_transformer_encoder'
   )(
@@ -753,6 +749,7 @@ def atom_cross_att_encoder(
       pair_mask=swa_mask if swa_rope else same_token_mask,
       rope_q=rope_q,
       rope_k=rope_k,
+      precomputed_pair_logits=enc_pair_logits,
   )
   queries_act *= queries_mask[..., None]
   skip_connection = queries_act
@@ -801,6 +798,7 @@ def atom_cross_att_decoder(
     batch: feat_batch.Batch,
     name: str,
     return_features: bool = False,
+    precomputed_pair_logits: jnp.ndarray | None = None,
 ):  # (num_tokens, max_atoms_per_token, 3)
   """Mapping to per-atom features and self-attention on subsets.
 
@@ -813,18 +811,11 @@ def atom_cross_att_decoder(
   token_act = hm.Linear(
       c.per_atom_channels, name=f'{name}_project_token_features_for_broadcast'
   )(token_act)
-  # Broadcast to token-atoms layout and convert to queries layout.
-  num_token, max_atoms_per_token = (
-      batch.atom_cross_att.queries_to_token_atoms.shape
-  )
-  token_atom_act = jnp.broadcast_to(
-      token_act[:, None, :],
-      (num_token, max_atoms_per_token, c.per_atom_channels),
-  )
+  # Gather token features directly into queries layout (masked by queries_mask below).
   queries_act = atom_layout.convert(
-      batch.atom_cross_att.token_atoms_to_queries,
-      token_atom_act,
-      layout_axes=(-3, -2),
+      batch.atom_cross_att.tokens_to_queries,
+      token_act,
+      layout_axes=(-2,),
   )
   queries_act += enc.skip_connection
   queries_act *= enc.queries_mask[..., None]
@@ -860,6 +851,7 @@ def atom_cross_att_decoder(
                  else enc.same_token_mask),
       rope_q=enc.rope_q,
       rope_k=enc.rope_k,
+      precomputed_pair_logits=precomputed_pair_logits,
   )
   queries_act *= enc.queries_mask[..., None]
   queries_act = hm.LayerNorm(

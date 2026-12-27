@@ -22,10 +22,13 @@
 from collections import abc
 from collections.abc import Sequence
 import contextlib
+import math
 import numbers
+import os
 
 from alphafold3.model import features
 import haiku as hk
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -119,3 +122,24 @@ def mask_bias(bias_fn, *masks):
   limit = jnp.finfo(dtype).max / 2
   bias = bias_fn(*(m.astype(jnp.float32) for m in masks))
   return jnp.clip(bias, -limit, limit).astype(dtype)
+
+
+def device_scale() -> float:
+  """The device's memory as a share of a 96 GB card, at most 1."""
+  try:
+    limit = (jax.local_devices()[0].memory_stats() or {}).get('bytes_limit')
+  except Exception:  # pylint: disable=broad-except
+    limit = None
+  if not limit:
+    return 1.0
+  # the allocator's limit is this fraction of the card (ColabFold asks for 4.0, with unified memory)
+  try:
+    frac = float(os.environ.get(
+        'XLA_CLIENT_MEM_FRACTION',
+        os.environ.get('XLA_PYTHON_CLIENT_MEM_FRACTION', 0.75),
+    ))
+    if not math.isfinite(frac) or frac <= 0.0:
+      frac = 0.75
+  except (TypeError, ValueError):
+    frac = 0.75
+  return min(1.0, limit / frac / (94 * 2 ** 30))
