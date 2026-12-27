@@ -260,9 +260,9 @@ def from_af3_batch(batch, num_seq: int = 1, num_templates: int = 1,
   '''an AF3 featurised batch -> (AF2 input dict, one-letter sequence)
 
   The sequence comes back alongside because `AF2Runner.predict` takes it
-  separately: the runner writes it into `params['seq']` as a peaked one-hot, so
-  one code path serves prediction and design and there is no prediction-only
-  featurisation to drift.
+  separately: the runner writes it into `params['seq']` as an exact one-hot
+  (with unknown 'X' flagged via `unk_mask`), so one code path serves prediction
+  and design and there is no prediction-only featurisation to drift.
 
   `use_msa` carries the batch's alignment through. On by default, because an MSA
   in the input that the model never sees is the quietest way to report a much

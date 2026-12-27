@@ -89,3 +89,34 @@ def test_af2_runner_predict_and_update_seq_preserve_channel_20():
     assert tf[1, 0] == 0.0
   assert int(np.asarray(captured['gamma']['aatype'])[1]) == 20
   assert int(np.asarray(captured['gamma']['aatype'])[2]) == 19
+
+
+def test_af2_runner_zeros_design_and_seq_fixed_preserve_gradients():
+  inp = af2_features.blank_features(3)
+  inp['opt'] = {'alpha': 1.0, 'temp': 1.0, 'soft': 0.0, 'hard': 0.0}
+
+  def _design_loss(runner_obj, p):
+    f, _ = runner_obj.features(p, inp, jax.random.PRNGKey(0))
+    return jnp.sum(f['msa_feat'][0, :, :20]) + jnp.sum(f['target_feat'][:, :20])
+
+  r_free = AF2Runner(
+      model_type='alphafold2_ptm',
+      use_bfloat16=False,
+      use_cluster_profile=False,
+      model_params=[{}],
+  )
+  g_zero = jax.grad(lambda p: _design_loss(r_free, p))(r_free.init_seq(3, mode='zeros'))['seq']
+  assert float(jnp.sum(jnp.abs(g_zero))) > 0.0
+
+  r_fixed = AF2Runner(
+      model_type='alphafold2_ptm',
+      use_bfloat16=False,
+      use_cluster_profile=False,
+      model_params=[{}],
+      seq_fixed=np.array([True, False, True]),
+      wt_aatype=np.array([0, 0, 20], np.int32),
+  )
+  g_partial = jax.grad(lambda p: _design_loss(r_fixed, p))(r_fixed.init_seq(3, mode='zeros'))['seq']
+  assert float(jnp.sum(jnp.abs(g_partial[0, 1]))) > 0.0
+  feat_fixed, _ = r_fixed.features(r_fixed.init_seq(3, mode='zeros'), inp, jax.random.PRNGKey(0))
+  assert float(np.asarray(feat_fixed['target_feat'])[2, 20]) == 1.0
