@@ -92,12 +92,17 @@ def map_ofold(sd):
 def load_state_dict(checkpoint_dir):
   """Every tensor of the sharded safetensors checkpoint, as numpy."""
   from safetensors.numpy import load_file
-  checkpoint_dir = os.path.expanduser(str(checkpoint_dir))
+  checkpoint_dir = os.path.realpath(os.path.expanduser(str(checkpoint_dir)))
   with open(os.path.join(checkpoint_dir, 'model.safetensors.index.json')) as fh:
     shards = sorted(set(json.load(fh)['weight_map'].values()))
   sd = {}
   for shard in shards:
-    for k, v in load_file(os.path.join(checkpoint_dir, shard)).items():
+    if not isinstance(shard, str) or os.path.isabs(shard):
+      raise ValueError(f'OFold checkpoint shard path must be relative: {shard!r}')
+    shard_path = os.path.realpath(os.path.join(checkpoint_dir, shard))
+    if os.path.commonpath([checkpoint_dir, shard_path]) != checkpoint_dir:
+      raise ValueError(f'OFold checkpoint shard escapes checkpoint_dir: {shard!r}')
+    for k, v in load_file(shard_path).items():
       if k in sd:
         raise ValueError(f'{k} appears in two shards')
       sd[k] = v

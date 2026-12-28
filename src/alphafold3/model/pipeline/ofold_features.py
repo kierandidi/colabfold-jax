@@ -203,9 +203,14 @@ def _atomic_number(symbol):
     from rdkit import Chem
     _ELEMENTS = Chem.GetPeriodicTable()
   s = symbol.strip().capitalize()
+  if not s or s in ('X', '*'):
+    return 0
   if s in ('D', 'T'):
     return 1
-  return _ELEMENTS.GetAtomicNumber(s)
+  try:
+    return int(_ELEMENTS.GetAtomicNumber(s))
+  except RuntimeError:
+    return 0
 
 
 def _floats(values):
@@ -404,13 +409,14 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
   rng = np.random.default_rng(seed)
   bonds = fold_input.covalent_bond_pairs or []
   numbering = fold_input.residue_numbering or {}
+  model_numbering = fold_input.model_residue_numbering or {}
   # per chain: atoms named by a declared bond, so their leaving groups go
   declared = {}
   for pair in bonds:
     for c, r, a in pair:
       declared.setdefault((c, r), []).append(a)
 
-  comps, comp_chain, comp_res = [], [], []       # per component
+  comps, comp_chain, comp_res, comp_model_res = [], [], [], []       # per component
   chains, chain_entity, chain_copy, chain_kind = [], [], [], []
   for ent, ((kind, payload, mods), members) in enumerate(_entities(fold_input)):
     for copy, ch in enumerate(members):
@@ -420,6 +426,7 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
       chain_copy.append(copy)
       chain_kind.append(kind)
       nums = numbering.get(ch.id)
+      mnums = model_numbering.get(ch.id)
       if kind in ('protein', 'rna', 'dna'):
         monomer, codes = _polymer_codes(kind, payload)
       elif kind == 'smiles':
@@ -430,6 +437,7 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
         monomer, codes = NONE, list(payload)
       n = len(codes)
       nums = list(nums) if nums is not None else list(range(1, n + 1))
+      mnums = list(mnums) if mnums is not None else list(range(1, n + 1))
       for i, code in enumerate(codes):
         d = ccd.get(code)
         if d is None:
@@ -437,9 +445,9 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
         drop = []
         if monomer:
           first, second = _ports(d, monomer)
-          if i > 0 and first:
+          if i > 0 and mnums[i] == mnums[i - 1] + 1 and first:
             drop.append(first)
-          if i < n - 1 and second:
+          if i < n - 1 and mnums[i + 1] == mnums[i] + 1 and second:
             drop.append(second)
         drop += declared.get((ch.id, nums[i]), [])
         c, _, _ = build_component(ccd, code, monomer, drop)
@@ -450,6 +458,7 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
         comps.append(c)
         comp_chain.append(ci)
         comp_res.append(i)
+        comp_model_res.append(int(mnums[i]) - 1)
 
   # --- tokens (model/layout.token_layout) ---
   atom_comp, atom_names, atom_z, atom_charge, ref = [], [], [], [], []
@@ -497,6 +506,7 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
   A, T = len(atom_names), len(token_comp)
   comp_chain = np.array(comp_chain, np.int64)
   comp_res = np.array(comp_res, np.int64)
+  comp_model_res = np.array(comp_model_res, np.int64)
   token_chain = comp_chain[token_comp]
   monomer_of_token = CLASS_MONOMER[token_class_]
 
@@ -551,9 +561,12 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
   enc_names = _rename(atom_names, atom_z, chain_of_atom)
   chars = np.array([[min(63, max(0, ord(c) - 32)) for c in n.ljust(4)[:4]] for n in enc_names], np.int64)
   atom_z = np.array(atom_z, np.int64)
+  elem_onehot = np.zeros((A, ELEMENT_VOCAB), np.float32)
+  valid_z = (atom_z > 0) & (atom_z <= ELEMENT_VOCAB)
+  elem_onehot[np.flatnonzero(valid_z), atom_z[valid_z] - 1] = 1.0
   atom_features = np.concatenate([
       np.ones((A, 1), np.float32),
-      np.eye(ELEMENT_VOCAB, dtype=np.float32)[atom_z - 1],
+      elem_onehot,
       np.eye(NAME_VOCAB, dtype=np.float32)[chars].reshape(A, 4 * NAME_VOCAB)], -1)
 
   # --- atom_token_index (layout.atom_token_index) ---
@@ -582,8 +595,8 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
   # --- token bonds (processor._token_bonds) ---
   token_bonds = np.zeros((T, T), np.float32)
   for k, c in enumerate(comps):
-    if c.encoding == EXACT and c.monomer > 0:
-      continue                     # a standard residue's internal bonds join no two tokens
+    if comp_tokens[k] == 1:
+      continue                     # a single-token component's internal bonds join no two tokens
     a0 = comp_atom0[k]
     for i, j in c.bonds:
       ti, tj = atom_token[a0 + i], atom_token[a0 + j]
@@ -595,7 +608,12 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
       raise ValueError(f'OFold: bonded atom {a if a not in key_index else b} is not an atom of this input')
     ia, ib = key_index[a], key_index[b]
     ka, kb = atom_comp[ia], atom_comp[ib]
-    if comp_chain[ka] == comp_chain[kb] and abs(ka - kb) == 1 and chain_kind[comp_chain[ka]] in ('protein', 'rna', 'dna'):
+    if (
+        comp_chain[ka] == comp_chain[kb]
+        and abs(ka - kb) == 1
+        and comp_model_res[max(ka, kb)] == comp_model_res[min(ka, kb)] + 1
+        and chain_kind[comp_chain[ka]] in ('protein', 'rna', 'dna')
+    ):
       lo, hi = (ia, ib) if ka < kb else (ib, ia)
       ln, rn = atom_names[lo], atom_names[hi]
       m = {'protein': PROTEIN, 'rna': RNA, 'dna': DNA}[chain_kind[comp_chain[ka]]]
@@ -615,7 +633,7 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
   polymer_chain = np.array([k in ('protein', 'rna', 'dna') for k in chain_kind])
   f = {
       'token_mask': np.ones(T, bool),
-      'residue_index': comp_res[token_comp],
+      'residue_index': comp_model_res[token_comp],
       'chain_index': token_chain,
       'entity_index': np.array(chain_entity, np.int64)[token_chain],
       'symmetry_index': np.array(chain_copy, np.int64)[token_chain],
@@ -637,7 +655,9 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
       'msa_deletion_counts': deletions,
       'atom_is_polymer': polymer_chain[chain_of_atom],
   }
-  f['template'] = _template_features(fold_input, chains, chain_kind, token_chain, comp_res[token_comp], T)
+  f['template'] = _template_features(
+      fold_input, chains, chain_kind, token_chain, comp_res[token_comp], T, ccd=ccd
+  )
   return (f, keys) if return_keys else f
 
 
@@ -678,6 +698,8 @@ def _a3m_records(text):
 
 def _read_a3m(text):
   recs = _a3m_records(text)
+  if not recs:
+    return [], np.zeros((0, 0), np.int64)
   seqs, dels = [], []
   for r, (_, s) in enumerate(recs):
     q, d = _project_a3m(s, r == 0)
@@ -722,18 +744,30 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
     if not used[ci] or chain_kind[ci] not in ('protein', 'rna', 'dna'):
       continue
     a3m = getattr(ch, 'unpaired_msa', None)
-    if not a3m:
-      continue
-    seqs, dels = _read_a3m(a3m)
-    expected = ''.join(_class_letter(token_class_[t]) for t in np.flatnonzero(token_chain == ci)
-                       if True)
     paired = getattr(ch, 'paired_msa', None)
-    pseqs, pdels = ([seqs[0]], dels[:1]) if not paired else _read_a3m(paired)
-    pools[ci] = dict(useqs=seqs, udels=dels, pseqs=pseqs, pdels=pdels)
+    seqs, dels = _read_a3m(a3m) if a3m else ([], np.zeros((0, 0), np.int64))
+    pseqs, pdels = _read_a3m(paired) if paired else ([], np.zeros((0, 0), np.int64))
+    if not seqs and not pseqs:
+      continue
+    expected_width = int(lengths[ci])
+    if seqs and len(seqs[0]) != expected_width:
+      raise ValueError(
+          f'OFold: unpaired MSA width {len(seqs[0])} does not match chain {ch.id!r} '
+          f'length {expected_width}'
+      )
+    if pseqs and len(pseqs[0]) != expected_width:
+      raise ValueError(
+          f'OFold: paired MSA width {len(pseqs[0])} does not match chain {ch.id!r} '
+          f'length {expected_width}'
+      )
+    query = seqs[0] if seqs else pseqs[0]
+    if not pseqs:
+      pseqs, pdels = [seqs[0]], dels[:1]
+    pools[ci] = dict(query=query, useqs=seqs, udels=dels, pseqs=pseqs, pdels=pdels)
   if pools:
     cols = sorted(pools)
     protein = np.array([monomer[c] == PROTEIN for c in cols])
-    queries = [pools[c]['useqs'][0] for c in cols]
+    queries = [pools[c]['query'] for c in cols]
     block = [np.zeros(len(cols), np.int64)]
     if len({q for q, p in zip(queries, protein) if p}) >= 2:
       # paired rows, lined up by index (the input's pairedMsa); a cell whose row is all gap is absent
@@ -763,7 +797,7 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
     for j, c in enumerate(cols):
       toks = np.flatnonzero(token_chain == c)
       rows, flags = pairing[:, j], is_paired[:, j]
-      width = len(pools[c]['useqs'][0])
+      width = len(pools[c]['query'])
       letters = np.full((S, width), ord('-'), np.int64)
       counts = np.zeros((S, width), np.int64)
       for flag, seqs, dl in ((True, pools[c]['pseqs'], pools[c]['pdels']),
@@ -784,15 +818,21 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
   profile = np.eye(NUM_TOKENS)[_ALIASES[token_class_]]
   deletion_mean = np.zeros(T)
   for c, pool in pools.items():
-    u = _unique_rows(pool['useqs'])
-    letters = np.stack([np.frombuffer(pool['useqs'][r].encode(), np.uint8) for r in u])
+    if pool['useqs']:
+      prof_seqs, prof_dels = pool['useqs'], pool['udels']
+    else:
+      keep_p = [i for i, s in enumerate(pool['pseqs']) if i == 0 or s.replace('-', '')]
+      prof_seqs = [pool['pseqs'][i] for i in keep_p]
+      prof_dels = pool['pdels'][keep_p]
+    u = _unique_rows(prof_seqs)
+    letters = np.stack([np.frombuffer(prof_seqs[r].encode(), np.uint8) for r in u])
     classes = _LETTER_CLASSES[int(monomer[c])][letters]
     width = classes.shape[1]
     counts = np.zeros((width, NUM_TOKENS))
     np.add.at(counts, (np.broadcast_to(np.arange(width), classes.shape), classes), 1)
     covered = np.flatnonzero(token_chain == c)
     profile[covered] = (counts / len(u))[position[covered]]
-    deletion_mean[covered] = pool['udels'][u].mean(0)[position[covered]]
+    deletion_mean[covered] = prof_dels[u].mean(0)[position[covered]]
   for c in np.unique(token_chain[monomer[token_chain] != PROTEIN]):
     columns = np.flatnonzero(token_chain == c)
     gapped = (token[:, columns] == GAP).all(1)
@@ -811,7 +851,7 @@ def _class_letter(t):
 
 # --- templates (processor._template_features) ---------------------------------------------
 
-def _template_features(fold_input, chains, chain_kind, token_chain, position, T):
+def _template_features(fold_input, chains, chain_kind, token_chain, position, T, ccd=None):
   """OFold's four template slots. A chain's templates (the AF3 input's, in
   order, up to four) fill its slots 0.. ; an uncovered token reads GAP in slot
   0 and 'A' in the others, as OFold's carriers default."""
@@ -832,8 +872,13 @@ def _template_features(fold_input, chains, chain_kind, token_chain, position, T)
     for slot, tmpl in enumerate(temps[:MAX_TEMPLATES]):
       residue[slot, toks] = GAP
       frame = packed.setdefault((ci, slot), len(packed))
-      xyz, mask, classes = _template_chain(tmpl, chain_kind[ci])
+      xyz, mask, classes = _template_chain(tmpl, chain_kind[ci], ccd=ccd)
       for q, s in tmpl.query_to_template_map.items():
+        if not (0 <= s < len(classes)):
+          raise ValueError(
+              f'OFold: template residue index {s} out of range for chain {ch.id!r} '
+              f'template slot {slot} (length {len(classes)})'
+          )
         hit = toks[position[toks] == q]
         pos[slot, hit] = xyz[s]
         present[slot, hit] = mask[s]
@@ -857,15 +902,26 @@ def _template_features(fold_input, chains, chain_kind, token_chain, position, T)
   }
 
 
-def _template_chain(tmpl, kind):
+def _template_chain(tmpl, kind, ccd=None):
   """The template chain's N, CA, C, CB (C4', C1', C3', C1' for a nucleic chain)
   and token classes, per template residue (the AF3 map's index: every residue
   of the template's first polymer chain, unresolved ones included)."""
   from alphafold3 import structure
   from alphafold3.constants import decoded_ccd
   s = structure.from_mmcif(tmpl.mmcif)
-  chain_ids = list(dict.fromkeys(s.chain_id))
-  s = s.filter(chain_id=chain_ids[0])
+  poly = s.filter_to_entity_type(
+      protein=kind == 'protein',
+      rna=kind == 'rna',
+      dna=kind == 'dna',
+      dna_rna_hybrid=kind in ('rna', 'dna'),
+  )
+  chain_ids = list(poly.chains) or list(dict.fromkeys(poly.chain_id))
+  if not chain_ids:
+    poly = s.filter_to_entity_type(protein=True, rna=True, dna=True, dna_rna_hybrid=True)
+    chain_ids = list(poly.chains) or list(dict.fromkeys(poly.chain_id))
+  if not chain_ids:
+    raise ValueError(f'OFold: template mmCIF has no polymer chain matching {kind!r}')
+  s = poly.filter(chain_id=chain_ids[0])
   names = ("C4'", "C1'", "C3'", "C1'") if kind in ('rna', 'dna') else ('N', 'CA', 'C', 'CB')
   coords = {(int(r), str(an)): (x, y, z) for r, an, x, y, z in zip(
       s.res_id, s.atom_name, s.atom_x, s.atom_y, s.atom_z)}
@@ -875,7 +931,6 @@ def _template_chain(tmpl, kind):
   mask = np.zeros((n, 4), bool)
   classes = np.full(n, TOKEN_INDEX['<unk>'], np.int64)
   monomer = {'protein': PROTEIN, 'rna': RNA, 'dna': DNA}[kind]
-  ccd = None
   for i, (rid, rn) in enumerate(residues):
     for j, an in enumerate(names):
       p = coords.get((rid, an))

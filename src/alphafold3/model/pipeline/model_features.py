@@ -2926,7 +2926,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   return batch
 
 
-def _ofold_features(batch, fold_input, cyclic=None, seed=None):
+def _ofold_features(batch, fold_input, cyclic=None, seed=None, num_msa=None):
   """OFold reads its own features (pipeline/ofold_features.py), not the AF3
   batch: attach them under `ofold/`, with the maps back to the AF3 token-atom
   layout the output is written in (`af3_index`: each (token, slot) -> an OFold
@@ -2941,7 +2941,11 @@ def _ofold_features(batch, fold_input, cyclic=None, seed=None):
     raise NotImplementedError('ofold has no cyclic input')
   lay = _features._unwrap(batch.get('token_atoms_layout'))
   ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
-  f, keys = of.featurise(fold_input, ccd, augment=True, seed=0 if seed is None else int(seed))
+  max_depth = of.MAX_MSA_DEPTH if num_msa is None else max(1, int(num_msa))
+  f, keys = of.featurise(
+      fold_input, ccd, augment=True, seed=0 if seed is None else int(seed),
+      max_msa_depth=max_depth,
+  )
   where = {k: i for i, k in enumerate(keys)}
   af3_index = np.full(lay.atom_name.shape, -1, np.int32)
   for ti in range(lay.atom_name.shape[0]):
@@ -2999,7 +3003,7 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('bioemu2_features'):
     return _bioemu2_features(batch, fold_input, cyclic)
   if knobs.get('ofold_features'):
-    return _ofold_features(batch, fold_input, cyclic, seed)
+    return _ofold_features(batch, fold_input, cyclic, seed, num_msa=num_msa)
   if cyclic:
     cyclic_period(batch, cyclic, fold_input=fold_input)
   # A KNOB, not a name test, and the registry derives it from

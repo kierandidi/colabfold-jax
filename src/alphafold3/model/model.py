@@ -1041,8 +1041,18 @@ class Model(hk.Module):
     pair_valid = tok_valid[:, None] & tok_valid[None, :]
     dist_logits = O.distogram(p, z)
     contact = jnp.where(pair_valid, O.contact_probability(dist_logits)[tok[:, None], tok[None, :]], 0.0)
-    output = {'distogram': {'contact_probs': contact},
+    distogram_out = {'contact_probs': contact}
+    if self.config.return_distogram:
+      distogram_out['distogram'] = jnp.where(
+          pair_valid[..., None], dist_logits[tok[:, None], tok[None, :]], 0.0
+      )
+    output = {'distogram': distogram_out,
               'ofold': {'single': s, 'pair': z, 'token_embedding': emb, 'distogram': dist_logits}}
+    if self.config.return_embeddings:
+      output['single_embeddings'] = jnp.where(tok_valid[:, None], s[tok], 0.0)
+      output['pair_embeddings'] = jnp.where(
+          pair_valid[..., None], z[tok[:, None], tok[None, :]].astype(jnp.float32), 0.0
+      )
     if not structure:
       return output
 
@@ -1066,7 +1076,8 @@ class Model(hk.Module):
                'mask': jnp.tile(valid[None], (positions.shape[0], 1, 1)).astype(jnp.float32),
                'ofold_flat': flat}
     if 'trajectory' in sample:
-      samples['trajectory'] = sample['trajectory']
+      traj_flat = sample['trajectory'][..., 0, :]
+      samples['trajectory'] = jnp.where(valid[None, None, :, :, None], traj_flat[:, :, idx], 0.0)
     output['diffusion_samples'] = samples
 
     plddt, pae, pde, resolved = jax.lax.map(
@@ -1080,10 +1091,36 @@ class Model(hk.Module):
             'predicted_aligned_error_logits': by_pair(pae),
             'predicted_distance_error_logits': by_pair(pde)}
     # OFold's bins are OpenDDE's: pLDDT 50 over [0, 100], PAE and PDE 64 over [0, 32]
-    output.update(_opendde_confidence(
+    conf_out = _opendde_confidence(
         conf, valid, seq_mask=tf.mask * tok_valid, asym_id=tf.asym_id,
         num_plddt_bins=plddt.shape[-1], num_pae_bins=pae.shape[-1], num_pde_bins=pde.shape[-1],
-        return_logits=self.config.return_confidence_logits))
+        return_logits=self.config.return_confidence_logits)
+    # Compute TM-adjusted PAE and average PDE on native T tokens so multi-atom ligands
+    # atomised in AF3's grid do not duplicate rows/columns or inflate d0(L).
+    native_mask = f['token_mask']
+    native_pair_mask = native_mask[:, None] & native_mask[None, :]
+    native_asym = f['chain_index'] + 1
+    pae_centers = (32.0 / pae.shape[-1]) * (jnp.arange(pae.shape[-1], dtype=jnp.float32) + 0.5)
+    pde_centers = (32.0 / pde.shape[-1]) * (jnp.arange(pde.shape[-1], dtype=jnp.float32) + 0.5)
+    native_pae_probs = jax.nn.softmax(pae, -1)
+    native_full_pde = jnp.sum(jax.nn.softmax(pde, -1) * pde_centers, -1) * native_pair_mask
+    native_average_pde = (
+        jnp.sum(native_full_pde, axis=(-2, -1)) / jnp.maximum(jnp.sum(native_pair_mask), 1.0)
+    )
+    native_tm_global, native_tm_interface = jax.vmap(
+        lambda probs: confidence_head.tmscore_adjusted_pae(
+            asym_id=native_asym, seq_mask=native_mask, pair_mask=native_pair_mask,
+            bin_centers=pae_centers, pae_probs=probs))(native_pae_probs)
+    conf_out['average_pde'] = native_average_pde
+    conf_out['tmscore_adjusted_pae_global'] = by_pair(native_tm_global[..., None])[..., 0]
+    conf_out['tmscore_adjusted_pae_interface'] = by_pair(native_tm_interface[..., None])[..., 0]
+    output['ofold'].update({
+        'tmscore_adjusted_pae_global': native_tm_global,
+        'tmscore_adjusted_pae_interface': native_tm_interface,
+        'frame_mask': f['frame_mask'],
+        'af3_token': af3_token,
+    })
+    output.update(conf_out)
     return output
 
   @hk.transparent
@@ -1700,20 +1737,59 @@ class Model(hk.Module):
           result, pred_structure, num_tokens, chain_ids, res_ids)
       return
 
-    ptm = _compute_ptm(
-        result=result,
-        num_tokens=num_tokens,
-        asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
-        pae_single_mask=pae_single_mask,
-        interface=False,
-    )
-    iptm = _compute_ptm(
-        result=result,
-        num_tokens=num_tokens,
-        asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
-        pae_single_mask=pae_single_mask,
-        interface=True,
-    )
+    of_res = result.get('ofold')
+    if isinstance(of_res, dict) and 'tmscore_adjusted_pae_global' in of_res:
+      of_af3_tok = np.asarray(of_res['af3_token'])[:num_tokens]
+      of_total = int(of_res['tmscore_adjusted_pae_global'].shape[1])
+      of_chain_asym_all = np.zeros(of_total, dtype=chain_asym_ids.dtype)
+      of_asym_all = np.zeros(of_total, dtype=asym_ids.dtype)
+      of_valid = of_af3_tok >= 0
+      of_chain_asym_all[of_af3_tok[of_valid]] = chain_asym_ids[:num_tokens][of_valid]
+      of_asym_all[of_af3_tok[of_valid]] = asym_ids[of_valid]
+      of_keep = np.flatnonzero(of_chain_asym_all > 0)
+      of_n = len(of_keep)
+      of_chain_asym = of_chain_asym_all[of_keep]
+      of_asym = of_asym_all[of_keep]
+      of_frame = np.asarray(of_res['frame_mask']).astype(bool)[of_keep]
+      of_pae_mask = np.tile(of_frame[:, None], (1, of_n))
+      of_tm_sub = {
+          'tmscore_adjusted_pae_global': np.asarray(
+              of_res['tmscore_adjusted_pae_global']
+          )[:, of_keep][:, :, of_keep],
+          'tmscore_adjusted_pae_interface': np.asarray(
+              of_res['tmscore_adjusted_pae_interface']
+          )[:, of_keep][:, :, of_keep],
+      }
+      ptm = _compute_ptm(
+          result=of_tm_sub,
+          num_tokens=of_n,
+          asym_id=of_asym,
+          pae_single_mask=of_pae_mask,
+          interface=False,
+      )
+      iptm = _compute_ptm(
+          result=of_tm_sub,
+          num_tokens=of_n,
+          asym_id=of_asym,
+          pae_single_mask=of_pae_mask,
+          interface=True,
+      )
+    else:
+      of_tm_sub = None
+      ptm = _compute_ptm(
+          result=result,
+          num_tokens=num_tokens,
+          asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
+          pae_single_mask=pae_single_mask,
+          interface=False,
+      )
+      iptm = _compute_ptm(
+          result=result,
+          num_tokens=num_tokens,
+          asym_id=batch.token_features.asym_id[:num_tokens],  # pyrefly: ignore[missing-attribute]
+          pae_single_mask=pae_single_mask,
+          interface=True,
+      )
     if hf3:
       # no interface pair with weight (a monomer, or only frameless partners): 0, not NaN
       iptm = np.nan_to_num(iptm, nan=0.0)
@@ -1785,12 +1861,20 @@ class Model(hk.Module):
         result['full_pae'],
         contact_probs * batch.frames.mask[:, None].astype(float),  # pyrefly: ignore[missing-attribute]
     )
-    chain_pair_iptm = _compute_chain_pair_iptm(
-        num_tokens=num_tokens,
-        asym_ids=chain_asym_ids,
-        mask=pae_single_mask,
-        tm_adjusted_pae=result['tmscore_adjusted_pae_interface'],
-    )
+    if of_tm_sub is not None:
+      chain_pair_iptm = _compute_chain_pair_iptm(
+          num_tokens=of_n,
+          asym_ids=of_chain_asym,
+          mask=of_pae_mask,
+          tm_adjusted_pae=of_tm_sub['tmscore_adjusted_pae_interface'],
+      )
+    else:
+      chain_pair_iptm = _compute_chain_pair_iptm(
+          num_tokens=num_tokens,
+          asym_ids=chain_asym_ids,
+          mask=pae_single_mask,
+          tm_adjusted_pae=result['tmscore_adjusted_pae_interface'],
+      )
     # iptm_ichain is a vector of per-chain ptm values. iptm_ichain[0],
     # for example, is just the zeroth diagonal entry of the chain pair iptm
     # matrix:
