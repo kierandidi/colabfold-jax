@@ -68,7 +68,7 @@ def map_ofold(sd):
   for key, value in sd.items():
     if dropped(key):
       continue
-    if value.dtype.kind not in 'f' and not key.endswith('.normalization_width'):
+    if value.dtype.kind not in 'f' and value.dtype.name != 'bfloat16' and not key.endswith('.normalization_width'):
       # normalization_width: the conditioner's one integer buffer (a small
       # width), carried as float32 like every other parameter.
       raise ValueError(f'{key}: kept tensor is not floating point ({value.dtype})')

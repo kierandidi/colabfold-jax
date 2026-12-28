@@ -72,19 +72,38 @@ def _read_record(stream: IO[bytes]) -> tuple[str, str, np.ndarray] | None:
   (scope_len, name_len, dtype_len, shape_len, arr_buffer_len) = struct.unpack(
       '<5i', header
   )
+  if any(v < 0 for v in (scope_len, name_len, dtype_len, shape_len, arr_buffer_len)):
+    raise RecordError(
+        'Malformed record header with negative length: '
+        f'{scope_len=}, {name_len=}, {dtype_len=}, {shape_len=}, {arr_buffer_len=}'
+    )
   fmt = f'<{scope_len}s{name_len}s{dtype_len}s{shape_len}i'
-  payload_size = struct.calcsize(fmt) + arr_buffer_len
+  try:
+    payload_size = struct.calcsize(fmt) + arr_buffer_len
+  except struct.error as err:
+    raise RecordError(f'Malformed record header format {fmt!r}: {err}') from err
   payload = stream.read(payload_size)
   if len(payload) < payload_size:
     raise RecordError(f'Incomplete payload: {len(payload)=} < {payload_size=}')
-  scope, name, dtype, *shape = struct.unpack_from(fmt, payload)
-  scope = scope.decode('utf-8')
-  name = name.decode('utf-8')
-  dtype = dtype.decode('utf-8')
-  arr = np.frombuffer(
-      payload, dtype=dtype, offset=len(payload) - arr_buffer_len
-  )
-  arr = np.reshape(arr, shape)
+  try:
+    scope, name, dtype, *shape = struct.unpack_from(fmt, payload)
+  except struct.error as err:
+    raise RecordError(f'Malformed record payload: {err}') from err
+  try:
+    scope = scope.decode('utf-8')
+    name = name.decode('utf-8')
+    dtype = dtype.decode('utf-8')
+  except UnicodeDecodeError as err:
+    raise RecordError(f'Invalid UTF-8 in record metadata: {err}') from err
+  if any(d < 0 for d in shape):
+    raise RecordError(f'Negative dimension in record shape: {shape}')
+  try:
+    arr = np.frombuffer(
+        payload, dtype=dtype, offset=len(payload) - arr_buffer_len
+    )
+    arr = np.reshape(arr, shape)
+  except (TypeError, ValueError) as err:
+    raise RecordError(f'Invalid record array ({dtype=}, {shape=}): {err}') from err
   if sys.byteorder == 'big':
     arr = arr.byteswap()
   return scope, name, arr

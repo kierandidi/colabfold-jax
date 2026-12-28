@@ -84,7 +84,7 @@ def load_state_dict(checkpoint):
   return out
 
 
-def convert_bioemu2_weights(checkpoint, output_dir, write_shapes=True):
+def convert_bioemu2_weights(checkpoint, output_dir, write_shapes=False):
   """bioemu2-preview checkpoint.ckpt -> output_dir/bioemu2.bin.zst."""
   sd = load_state_dict(checkpoint)
   unknown = [k for k in sd if k not in _DROPPED and not _converted(k)]

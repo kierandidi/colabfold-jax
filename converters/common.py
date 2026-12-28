@@ -149,22 +149,25 @@ def write_records_blob(out_path, records, *, level=10, identifier=None):
   """
   from alphafold3.model.params import encode_record
   out_path = os.path.expanduser(str(out_path))
-  os.makedirs(os.path.dirname(out_path), exist_ok=True)
-  with zstandard.ZstdCompressor(level=level).stream_writer(open(out_path, 'wb')) as comp:
-    if identifier is not None:
-      ident = np.zeros(64, dtype=np.uint8)
-      name = str(identifier).encode()[:64]
-      ident[:len(name)] = np.frombuffer(name, dtype=np.uint8)
-      comp.write(encode_record('__meta__', '__identifier__', ident))
-    for scope, name, arr in records:
-      arr = np.asarray(arr)
-      if arr.nbytes >= 2 ** 31:
-        raise ValueError(
-            '%s/%s is %.2f GiB; a record header packs its length as a SIGNED '
-            '32-bit int, so 2 GiB is the ceiling. Split the array (see '
-            'converters.esm_lm.split_stacked_blocks) or store it smaller.'
-            % (scope, name, arr.nbytes / 2 ** 30))
-      comp.write(encode_record(scope, name, arr))
+  parent = os.path.dirname(out_path)
+  if parent:
+    os.makedirs(parent, exist_ok=True)
+  with open(out_path, 'wb') as fh:
+    with zstandard.ZstdCompressor(level=level).stream_writer(fh, closefd=False) as comp:
+      if identifier is not None:
+        ident = np.zeros(64, dtype=np.uint8)
+        name = str(identifier).encode()[:64]
+        ident[:len(name)] = np.frombuffer(name, dtype=np.uint8)
+        comp.write(encode_record('__meta__', '__identifier__', ident))
+      for scope, name, arr in records:
+        arr = np.asarray(arr)
+        if arr.nbytes >= 2 ** 31:
+          raise ValueError(
+              '%s/%s is %.2f GiB; a record header packs its length as a SIGNED '
+              '32-bit int, so 2 GiB is the ceiling. Split the array (see '
+              'converters.esm_lm.split_stacked_blocks) or store it smaller.'
+              % (scope, name, arr.nbytes / 2 ** 30))
+        comp.write(encode_record(scope, name, arr))
   return out_path
 
 

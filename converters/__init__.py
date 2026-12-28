@@ -43,6 +43,8 @@ _ENTRY_POINTS = {
     # their own loader -- but they convert the same way and were previously
     # reachable only by calling the function by hand.
     'esmc': ('esm_lm', 'convert_esmc_weights'),
+    'esmc_300m': ('esm_lm', 'convert_esmc_weights'),
+    'esmc_600m': ('esm_lm', 'convert_esmc_weights'),
     'esm2': ('esm_lm', 'convert_esm2_weights'),
 }
 
@@ -71,10 +73,15 @@ class _Converters(dict):
     # than by a list, so a converter that grows the parameter gets it too.
     import inspect
 
-    if 'model_name' in inspect.signature(fn).parameters:
+    params = inspect.signature(fn).parameters
+    if 'model_name' in params:
       import functools
 
       fn = functools.partial(fn, model_name=key)
+    elif 'tower' in params:
+      import functools
+
+      fn = functools.partial(fn, tower=key)
     self[key] = fn
     return fn
 
