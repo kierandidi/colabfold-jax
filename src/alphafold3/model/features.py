@@ -2628,7 +2628,12 @@ class Frames:
             & (all_tokens.res_id == res_id)
         )
 
-        if len(local_token_idxs) < 3:
+        local_mask = ref_mask[local_token_idxs]
+        if (
+            len(local_token_idxs) < 3
+            or not ref_mask[idx]
+            or int(np.sum(local_mask)) < 3
+        ):
           frame_mask = False
 
         else:
@@ -2636,9 +2641,7 @@ class Frames:
           local_dist = np.linalg.norm(
               ref_coordinates[idx] - ref_coordinates[local_token_idxs], axis=-1
           )
-          local_mask = ref_mask[local_token_idxs]
-          cost = local_dist + 1e8 * ~local_mask
-          cost = cost + 1e8 * (idx == local_token_idxs)
+          cost = np.where((idx == local_token_idxs) | ~local_mask, np.inf, local_dist)
           # [local_tokens]
           closest_idxs = np.argsort(cost, axis=0)
 

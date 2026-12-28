@@ -3296,8 +3296,17 @@ def _of3_msa_rows(batch, fold_input=None):
   """
   if 'msa' not in batch:
     return batch
-  if fold_input is not None and any(_has_alignment(getattr(c, 'paired_msa', None)) for c in fold_input.chains):
-    _of3_paired_query_row(batch, fold_input)
+  if fold_input is not None:
+    pairing_seqs = {
+        c.sequence
+        for c in fold_input.chains
+        if hasattr(c, 'paired_msa') and getattr(c, 'decides_msa_pairing', True)
+    }
+    if len(pairing_seqs) > 1 and any(
+        _has_alignment(getattr(c, 'paired_msa', None))
+        for c in fold_input.chains
+    ):
+      _of3_paired_query_row(batch, fold_input)
   from alphafold3.constants import residue_names
   gap = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP).index(
       residue_names.GAP)
@@ -3539,7 +3548,7 @@ def _rdkit_bond_orders(batch, fold_input):
   if key not in batch or 'ligand_ligand_bond_order' not in batch or layout is None:
     return batch
   user_text = getattr(fold_input, 'user_ccd', None) if fold_input is not None else None
-  user = set(cif_dict.parse_multi_data_cif(user_text)) if user_text else set()
+  user = set(chemical_components.parse_user_ccd(user_text)) if user_text else set()
   ccd = chemical_components.Ccd()
   pairs = np.asarray(batch[key])
   gmask = np.asarray(batch.get('tokens_to_ligand_ligand_bonds:gather_mask',
