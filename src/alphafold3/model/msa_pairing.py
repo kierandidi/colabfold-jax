@@ -278,15 +278,16 @@ def choose_paired_unpaired_msa_crop_sizes(
         paired_msa is None.
   """
   if paired_msa is not None:
-    paired_crop_size = np.minimum(paired_msa.shape[0], max_paired_sequences)
+    effective_max_paired = min(max_paired_sequences, total_msa_crop_size)
+    paired_crop_size = np.minimum(paired_msa.shape[0], effective_max_paired)
 
     # We reduce the number of un-paired sequences, by the number of times a
     # sequence from this chains MSA is included in the paired MSA.  This keeps
     # the MSA size for each chain roughly constant.
-    cropped_all_seq_msa = paired_msa[:max_paired_sequences]
+    cropped_all_seq_msa = paired_msa[:effective_max_paired]
     num_non_gapped_pairs = cropped_all_seq_msa.shape[0]
 
-    assert num_non_gapped_pairs <= max_paired_sequences
+    assert num_non_gapped_pairs <= effective_max_paired
     unpaired_crop_size = np.minimum(
         unpaired_msa.shape[0], total_msa_crop_size - num_non_gapped_pairs
     )
@@ -301,15 +302,15 @@ def remove_all_gapped_rows_from_all_seqs(
     chains_list: Sequence[dict[str, np.ndarray]], asym_ids: Sequence[float]
 ) -> Sequence[dict[str, np.ndarray]]:
   """Removes all gapped rows from all_seq feat based on selected asym_ids."""
+  selected_msas = [
+      chain['msa_all_seq']
+      for chain in chains_list
+      if chain['asym_id'][0] in asym_ids
+  ]
+  if not selected_msas:
+    return chains_list
 
-  merged_msa_all_seq = np.concatenate(
-      [
-          chain['msa_all_seq']
-          for chain in chains_list
-          if chain['asym_id'][0] in asym_ids
-      ],
-      axis=1,
-  )
+  merged_msa_all_seq = np.concatenate(selected_msas, axis=1)
 
   non_gapped_keep_rows = np.any(
       merged_msa_all_seq != data_constants.MSA_GAP_IDX, axis=1

@@ -77,6 +77,9 @@ def convert_a3m_to_stockholm(a3m: str, max_seqs: int | None = None) -> str:
     sequences = sequences[:max_seqs]
     descriptions = descriptions[:max_seqs]
 
+  if not sequences:
+    return '# STOCKHOLM 1.0\n//'
+
   stockholm = ['# STOCKHOLM 1.0', '']
 
   # Add the Stockholm header with the sequence metadata.
@@ -125,12 +128,15 @@ def convert_stockholm_to_a3m(
     raise ValueError('linewidth must be > 0 or None')
 
   for line in stockholm:
-    reached_max_sequences = max_sequences and len(sequences) >= max_sequences
+    reached_max_sequences = (
+        max_sequences is not None and len(sequences) >= max_sequences
+    )
     line = line.strip()
-    # Ignore blank lines, markup and end symbols - remainder are alignment
-    # sequence parts.
-    if not line or line.startswith(('#', '//')):
+    # Ignore blank lines and markup; stop at Stockholm alignment terminator '//'.
+    if not line or line.startswith('#'):
       continue
+    if line.startswith('//'):
+      break
     seqname, aligned_seq = line.split(maxsplit=1)
     if seqname not in sequences:
       if reached_max_sequences:
@@ -144,15 +150,19 @@ def convert_stockholm_to_a3m(
   stockholm.seek(0)
   for line in stockholm:
     line = line.strip()
+    if line.startswith('//'):
+      break
     if line[:4] == '#=GS':
       # Description row - example format is:
       # #=GS UniRef90_Q9H5Z4/4-78            DE [subseq from] cDNA: FLJ22755 ...
       columns = line.split(maxsplit=3)
+      if len(columns) < 3:
+        continue
       seqname, feature = columns[1:3]
       value = columns[3] if len(columns) == 4 else ''
       if feature != 'DE':
         continue
-      if reached_max_sequences and seqname not in sequences:
+      if seqname not in sequences:
         continue
       descriptions[seqname] = value
       if len(descriptions) == len(sequences):

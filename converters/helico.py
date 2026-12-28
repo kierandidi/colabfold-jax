@@ -173,10 +173,15 @@ def helico_to_vendor(hel, ven, helico_src, verify=True, floor=0.5, return_adaln=
             if k.endswith(".linear_s.bias") and k[:-len(".linear_s.bias")] in adaln:
                 continue          # deliberately changed above; comparing it to the vendor's is wrong
             a, b = v.float().numpy(), ven[k].float().numpy()
+            if not np.all(np.isfinite(a)):
+                bad.append((k, "non-finite values")); continue
             if b.std() < FLAT:
+                max_delta = float(np.max(np.abs(a - b)))
+                if not np.isfinite(max_delta) or max_delta > 0.5:
+                    bad.append((k, "flat delta %.4g" % max_delta)); continue
                 flat.append(k); continue
-            r = abs(_corr(a, b))
-            if r == r and r < floor:
+            r = _corr(a, b)
+            if not np.isfinite(r) or r < floor:
                 bad.append((k, "corr %.4f (vendor sd %.4g)" % (r, b.std())))
         if flat:
             print("  %d tensors not correlated: the vendor's own is flat (sd < %g), so there is "

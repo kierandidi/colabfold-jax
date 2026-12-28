@@ -130,10 +130,12 @@ def _encode_restype(
     ]
   elif chain_poly_type == mmcif_names.DNA_CHAIN:
     # Map UNK DNA to the generic nucleic UNK (N), which happens to also be the
-    # same as the RNA UNK.
+    # same as the RNA UNK. Preserve gap characters ('-') as GAP.
     return [
         residue_names.POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP.get(
-            residue_names.DNA_COMMON_ONE_TO_TWO.get(res, unk_nucleic),
+            residue_names.GAP
+            if res == residue_names.GAP
+            else residue_names.DNA_COMMON_ONE_TO_TWO.get(res, unk_nucleic),
             unk_nucleic_idx,
         )
         for res in sequence
@@ -378,6 +380,8 @@ def _filter_hits(
     max_hits: int | None,
 ) -> Sequence[Hit]:
   """Filters hits based on the filter config."""
+  if max_hits is not None and max_hits <= 0:
+    return []
   filtered_hits = []
   seen_before = set()
   for hit in hits:
@@ -396,7 +400,7 @@ def _filter_hits(
       seen_before.add(hit.output_templates_sequence)
 
     filtered_hits.append(hit)
-    if max_hits and len(filtered_hits) == max_hits:
+    if max_hits is not None and len(filtered_hits) >= max_hits:
       break
 
   return filtered_hits
