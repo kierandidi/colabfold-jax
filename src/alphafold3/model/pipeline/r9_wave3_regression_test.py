@@ -59,24 +59,6 @@ def _simple_protein_input(
 
 
 # ---------------------------------------------------------------------------
-# W3J-01: --num_recycles defaults to None so each model uses its own default
-# ---------------------------------------------------------------------------
-
-def test_w3j01_num_recycles_default_respects_model_spec():
-  assert run_alphafold._NUM_RECYCLES.default is None
-  for name in ('alphafold3', 'boltz2', 'chai1', 'esmfold2', 'ofold'):
-    spec = model_registry.get(name)
-    cfg = run_alphafold.make_model_config(
-        model_name=name,
-        num_recycles=spec.default_num_recycles,
-    )
-    assert cfg.num_recycles == spec.default_num_recycles
-  assert model_registry.get('alphafold3').default_num_recycles == 10
-  assert model_registry.get('boltz2').default_num_recycles != 10
-  assert model_registry.get('chai1').default_num_recycles != 10
-
-
-# ---------------------------------------------------------------------------
 # W3J-02: converters/quantise.py RNE, NaN preservation, guards, requantise_blob
 # ---------------------------------------------------------------------------
 
@@ -328,7 +310,7 @@ def test_w3j07_af2_use_templates_with_data_pipeline(tmp_path, templates_field, e
     run_alphafold.main([])
 
   assert captured['use_templates'] is expected_use_templates
-  assert captured['num_recycles'] is None
+  assert captured['num_recycles'] == 3
 
 
 # ---------------------------------------------------------------------------

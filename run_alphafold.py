@@ -495,9 +495,8 @@ _NUM_SAMPLING_STEPS = flags.DEFINE_integer(
 )
 _NUM_RECYCLES = flags.DEFINE_integer(
     'num_recycles',
-    None,
-    'Number of recycles to use during inference. If unset, uses the selected'
-    ' model\'s own default (10 for alphafold3, 3 for af2, etc.).',
+    10,
+    'Number of recycles to use during inference.',
     lower_bound=1,
 )
 _DROPOUT = flags.DEFINE_bool(
@@ -2273,7 +2272,8 @@ def main(_):
 
     model_runner = make_model_runner(
         model_name, device=device, model_dir=model_dir,
-        num_recycles=_NUM_RECYCLES.value,
+        num_recycles=(_NUM_RECYCLES.value if _NUM_RECYCLES.present
+                      or model_registry.get(model_name).engine != 'af2' else 3),
         num_sampling_steps=_NUM_SAMPLING_STEPS.value,
         num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
         use_templates=any(
