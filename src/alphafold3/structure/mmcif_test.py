@@ -587,6 +587,23 @@ class MmcifTest(parameterized.TestCase):
               ['11', '12'],
           ],
       ),
+      (
+          '(1)(2)(3)',
+          [['1', '2', '3']],
+      ),
+      (
+          '(1,2)(3,4)(5,6)',
+          [
+              ['1', '3', '5'],
+              ['1', '3', '6'],
+              ['1', '4', '5'],
+              ['1', '4', '6'],
+              ['2', '3', '5'],
+              ['2', '3', '6'],
+              ['2', '4', '5'],
+              ['2', '4', '6'],
+          ],
+      ),
   )
   def test_parse_oper_expr(self, oper_expression, expected_result):
     result = mmcif.parse_oper_expr(oper_expression)
@@ -596,7 +613,7 @@ class MmcifTest(parameterized.TestCase):
 
   @parameterized.parameters(
       ('((1-3)(7-10),(4,6)(5,11))',),  # Nested parentheses not supported.
-      ('(1,2,3)(4,5,6)(7,8,9)',),  # Only up to 2 parentheses supported.
+      ('3-1',),  # Reversed numeric range not supported.
   )
   def test_parse_oper_expr_unsupported(self, oper_expression):
     with self.assertRaises(ValueError):

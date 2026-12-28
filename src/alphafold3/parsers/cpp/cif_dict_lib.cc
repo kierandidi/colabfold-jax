@@ -152,10 +152,12 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE absl::Status TokenizeInternal(
       multiline_buffer.append(first);
       bool terminated = false;
       absl::string_view next_raw;
+      absl::string_view trailing;
       while (next_line(next_raw)) {
         auto multiline = absl::StripTrailingAsciiWhitespace(next_raw);
         if (!multiline.empty() && multiline[0] == ';') {
           terminated = true;
+          trailing = multiline.substr(1);
           break;
         }
         absl::StrAppend(&multiline_buffer, "\n", multiline);
@@ -167,6 +169,12 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE absl::Status TokenizeInternal(
       absl::Status on_token_status = on_token(multiline_buffer);
       if (!on_token_status.ok()) {
         return on_token_status;
+      }
+      if (!trailing.empty()) {
+        on_token_status = SplitLineInline(trailing, on_token);
+        if (!on_token_status.ok()) {
+          return on_token_status;
+        }
       }
     } else {
       absl::Status on_token_status = SplitLineInline(line, on_token);
@@ -404,11 +412,13 @@ absl::StatusOr<CifDict> CifDict::FromString(absl::string_view cif_string) {
                            ABSL_ATTRIBUTE_ALWAYS_INLINE -> absl::Status {
     if (is_first_token) {
       is_first_token = false;
-      // The first token should be data_XXX. Split into key = data, value = XXX.
-      if (!absl::ConsumePrefix(&token, "data_")) {
+      // The first token should be data_XXX (case-insensitive per mmCIF spec).
+      if (token.size() < 5 ||
+          !absl::EqualsIgnoreCase(token.substr(0, 5), "data_")) {
         return absl::InvalidArgumentError(
             "The CIF file does not start with the data_ field.");
       }
+      token.remove_prefix(5);
       if (token.empty()) {
         return absl::InvalidArgumentError(
             "The CIF file does not contain a data block name.");
@@ -743,19 +753,50 @@ absl::StatusOr<std::vector<absl::string_view>> SplitLine(
 absl::StatusOr<absl::flat_hash_map<std::string, CifDict>> ParseMultiDataCifDict(
     absl::string_view cif_string) {
   absl::flat_hash_map<std::string, CifDict> mapping;
-  constexpr absl::string_view delimitor = "data_";
-  // Check cif_string starts with correct offset.
-  if (!cif_string.empty() && !absl::StartsWith(cif_string, delimitor)) {
+  if (cif_string.empty()) {
+    return mapping;
+  }
+  std::vector<size_t> block_starts;
+  bool in_multiline = false;
+  size_t pos = 0;
+  while (pos < cif_string.size()) {
+    size_t line_end = cif_string.find('\n', pos);
+    size_t next_pos = (line_end == absl::string_view::npos)
+                          ? cif_string.size()
+                          : line_end + 1;
+    absl::string_view line = cif_string.substr(
+        pos, (line_end == absl::string_view::npos ? cif_string.size() : line_end) - pos);
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    if (in_multiline) {
+      if (!line.empty() && line[0] == ';') {
+        in_multiline = false;
+      }
+    } else if (!line.empty() && line[0] == ';') {
+      in_multiline = true;
+    } else {
+      absl::string_view trimmed = absl::StripLeadingAsciiWhitespace(line);
+      if (trimmed.size() >= 5 &&
+          absl::EqualsIgnoreCase(trimmed.substr(0, 5), "data_")) {
+        block_starts.push_back(pos);
+      } else if (block_starts.empty() && !trimmed.empty() && trimmed[0] != '#') {
+        return absl::InvalidArgumentError(
+            "Invalid format. MultiDataCifDict must start with 'data_'");
+      }
+    }
+    pos = next_pos;
+  }
+  if (block_starts.empty()) {
     return absl::InvalidArgumentError(
         "Invalid format. MultiDataCifDict must start with 'data_'");
   }
-  for (absl::string_view data_block :
-       absl::StrSplit(cif_string, delimitor, absl::SkipEmpty())) {
-    absl::string_view block_with_delimitor(
-        data_block.data() - delimitor.size(),
-        data_block.size() + delimitor.size());
+  for (size_t i = 0; i < block_starts.size(); ++i) {
+    size_t start = block_starts[i];
+    size_t end = (i + 1 < block_starts.size()) ? block_starts[i + 1]
+                                               : cif_string.size();
     absl::StatusOr<CifDict> parsed_block =
-        CifDict::FromString(block_with_delimitor);
+        CifDict::FromString(cif_string.substr(start, end - start));
     if (!parsed_block.ok()) {
       return parsed_block.status();
     }

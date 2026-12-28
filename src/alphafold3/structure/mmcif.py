@@ -26,6 +26,7 @@ Python dictionary (some methods are not implemented though).
 """
 from collections.abc import Callable, Mapping, Sequence
 import itertools
+import math
 import operator
 import re
 from typing import Final, ParamSpec, TypeAlias, TypeVar
@@ -104,8 +105,63 @@ def str_id_to_int_id(str_id: str) -> int:
   return output
 
 
+_NONLOWER_DATA_RE = re.compile(r'(?m)^[ \t]*(?!data_)(?i:data_)')
+
+
+def _normalize_cif_text(
+    cif_text: str | bytes, *, strip_leading_comments: bool = False
+) -> str | bytes:
+  """Normalizes case-insensitive `data_` headers and closing `;` trailing tokens."""
+  is_bytes = isinstance(cif_text, bytes)
+  text = cif_text.decode('latin-1') if is_bytes else cif_text
+  if (
+      not strip_leading_comments
+      and ';' not in text
+      and _NONLOWER_DATA_RE.search(text) is None
+  ):
+    return cif_text
+  lines = text.splitlines()
+  if strip_leading_comments:
+    start = 0
+    while start < len(lines):
+      stripped = lines[start].strip()
+      if not stripped or stripped.startswith('#'):
+        start += 1
+      else:
+        break
+    lines = lines[start:]
+  out: list[str] = []
+  in_multiline = False
+  for line in lines:
+    if in_multiline:
+      if line.startswith(';'):
+        in_multiline = False
+        trailing = line[1:].strip()
+        if trailing and not trailing.startswith('#'):
+          out.append(';')
+          out.append(trailing)
+        else:
+          out.append(line)
+      else:
+        out.append(line)
+    else:
+      if line.startswith(';'):
+        in_multiline = True
+        out.append(line)
+      else:
+        stripped_l = line.lstrip(' \t')
+        if len(stripped_l) >= 5 and stripped_l[:5].lower() == 'data_':
+          out.append(f'data_{stripped_l[5:]}')
+        else:
+          out.append(line)
+  normalized = '\n'.join(out)
+  if text.endswith('\n'):
+    normalized += '\n'
+  return normalized.encode('latin-1') if is_bytes else normalized
+
+
 def from_string(mmcif_string: str | bytes) -> Mmcif:
-  return cif_dict.from_string(mmcif_string)
+  return cif_dict.from_string(_normalize_cif_text(mmcif_string))
 
 
 def parse_multi_data_cif(cif_string: str) -> dict[str, Mmcif]:
@@ -133,7 +189,9 @@ def parse_multi_data_cif(cif_string: str) -> dict[str, Mmcif]:
   Returns:
     A dictionary mapping record names to Mmcif objects with data.
   """
-  return cif_dict.parse_multi_data_cif(cif_string)
+  normalized = _normalize_cif_text(cif_string, strip_leading_comments=True)
+  assert isinstance(normalized, str)
+  return cif_dict.parse_multi_data_cif(normalized)
 
 
 class BondParsingError(Exception):
@@ -240,8 +298,15 @@ def get_release_date(mmcif: Mmcif) -> str | None:
   if '_pdbx_audit_revision_history.revision_date' not in mmcif:
     return None
 
+  dates = [
+      d for d in mmcif['_pdbx_audit_revision_history.revision_date']
+      if d and d not in ('?', '.')
+  ]
+  if not dates:
+    return None
+
   # Release dates are ISO-8601, hence sort well.
-  return min(mmcif['_pdbx_audit_revision_history.revision_date'])
+  return min(dates)
 
 
 def get_resolution(mmcif: Mmcif) -> float | None:
@@ -250,7 +315,7 @@ def get_resolution(mmcif: Mmcif) -> float | None:
   More than one resolution can be reported in an mmCIF. This function returns
   the first one (in the order _refine.ls_d_res_high,
   _em_3d_reconstruction.resolution, _reflns.d_resolution_high) that appears
-  in the mmCIF as is parseable as a float.
+  in the mmCIF as is parseable as a finite float.
 
   Args:
     mmcif: An `Mmcif` object.
@@ -262,11 +327,13 @@ def get_resolution(mmcif: Mmcif) -> float | None:
                   '_em_3d_reconstruction.resolution',
                   '_reflns.d_resolution_high'):
     if res_key in mmcif:
-      try:
-        raw_resolution = mmcif[res_key][0]
-        return float(raw_resolution)
-      except ValueError:
-        continue
+      for raw_resolution in mmcif[res_key]:
+        try:
+          val = float(raw_resolution)
+        except ValueError:
+          continue
+        if math.isfinite(val):
+          return val
   return None
 
 
@@ -297,22 +364,25 @@ def parse_oper_expr(oper_expression: str) -> list[tuple[str, ...]]:
   """
   # Expand ranges, e.g. 1-4 -> 1,2,3,4.
   def range_expander(match):
-    return ','.join(
-        [str(i) for i in range(int(match.group(1)),
-                               int(match.group(2)) + 1)])
+    start, end = int(match.group(1)), int(match.group(2))
+    if start > end:
+      raise ValueError(
+          f'Invalid reversed range in oper_expression: {oper_expression}'
+      )
+    return ','.join(str(i) for i in range(start, end + 1))
 
   ranges_expanded = re.sub(r'\b(\d+)-(\d+)', range_expander, oper_expression)
 
   if re.fullmatch(r'(\w+,)*\w+', ranges_expanded):
     # No brackets, just a single range, e.g. "1,2,3".
     return [(t,) for t in ranges_expanded.split(',')]
-  elif re.fullmatch(r'\((\w+,)*\w+\)', ranges_expanded):
-    # Single range in brackets, e.g. "(1,2,3)".
-    return [(t,) for t in ranges_expanded[1:-1].split(',')]
-  elif re.fullmatch(r'\((\w+,)*\w+\)\((\w+,)*\w+\)', ranges_expanded):
-    # Cartesian product of two ranges, e.g. "(1,2,3)(4,5)".
-    part1, part2 = ranges_expanded[1:-1].split(')(')
-    return list(itertools.product(part1.split(','), part2.split(',')))
+  elif re.fullmatch(r'(?:\((\w+,)*\w+\))+', ranges_expanded):
+    # One or more parenthesized factor groups, e.g. "(1,2,3)", "(1,2)(3,4)",
+    # or "(1)(2)(3)".
+    factors = [
+        group.split(',') for group in ranges_expanded[1:-1].split(')(')
+    ]
+    return list(itertools.product(*factors))
   else:
     raise ValueError(f'Unsupported oper_expression format: {oper_expression}')
 

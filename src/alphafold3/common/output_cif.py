@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from alphafold3.constants import chemical_components
 from alphafold3.cpp import cif_dict
 
 if TYPE_CHECKING:
@@ -118,7 +119,7 @@ def finalize_prediction_cif_dict(
     present = set(cif.get('_atom_site.label_comp_id', ()))
     references = [
         dict(block)
-        for name, block in cif_dict.parse_multi_data_cif(fold_input.user_ccd).items()
+        for name, block in chemical_components.parse_user_ccd(fold_input.user_ccd).items()
         if (any(cid in present for cid in (block.get('_chem_comp.id') or ())) or name in present)
     ]
     for category, id_field in (('_chem_comp.', 'id'), ('_chem_comp_atom.', 'comp_id'),

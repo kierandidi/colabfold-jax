@@ -178,6 +178,31 @@ def _load_ccd_msgpack_cached(
 _load_ccd_msgpack_cached.cache_clear = _load_ccd_cached_unlocked.cache_clear
 
 
+def parse_user_ccd(user_ccd: str) -> dict[str, cif_dict.CifDict]:
+  """Parses a user-provided multi-data CCD CIF keyed by component ID.
+
+  Normalizes case-insensitive `data_` headers and closing `;` trailing tokens,
+  and keys each component by its `_chem_comp.id` when single-valued (so CCP4 /
+  Refmac `data_comp_MYL` blocks with `_chem_comp.id MYL` resolve under `MYL`).
+  """
+  from alphafold3.structure import mmcif as mmcif_lib  # Avoid circular import.
+
+  blocks = mmcif_lib.parse_multi_data_cif(user_ccd)
+  resolved: dict[str, cif_dict.CifDict] = {}
+  for block_name, block in blocks.items():
+    comp_ids = block.get('_chem_comp.id')
+    if (
+        comp_ids
+        and len(comp_ids) == 1
+        and comp_ids[0] not in ('', '.', '?')
+    ):
+      key = comp_ids[0]
+    else:
+      key = block_name
+    resolved[key] = block
+  return resolved
+
+
 class Ccd(Mapping[str, Mapping[str, Sequence[str]]]):
   """Chemical Components found in PDB (CCD) constants.
 
@@ -212,7 +237,7 @@ class Ccd(Mapping[str, Mapping[str, Sequence[str]]]):
         raise ValueError('User CCD cannot be an empty string.')
       user_ccd_cifs = {
           key: value.to_dict()
-          for key, value in cif_dict.parse_multi_data_cif(user_ccd).items()
+          for key, value in parse_user_ccd(user_ccd).items()
       }
       # layered over the cached dictionary rather than written into it
       self._dict = collections.ChainMap(user_ccd_cifs, self._dict)

@@ -67,13 +67,22 @@ def _get_operation(oper_data: Mapping[str, str]) -> Operation:
   """Parses an `Operation` from a mmCIF _pdbx_struct_oper_list row."""
   trans = np.zeros((3,), dtype=np.float32)
   rot = np.zeros((3, 3), dtype=np.float32)
-  for i in range(3):
-    trans[i] = float(oper_data[f'_pdbx_struct_oper_list.vector[{i + 1}]'])
-  for i in range(3):
-    for j in range(3):
-      rot[i][j] = float(
-          oper_data[f'_pdbx_struct_oper_list.matrix[{i + 1}][{j + 1}]']
-      )
+  try:
+    for i in range(3):
+      trans[i] = float(oper_data[f'_pdbx_struct_oper_list.vector[{i + 1}]'])
+    for i in range(3):
+      for j in range(3):
+        rot[i][j] = float(
+            oper_data[f'_pdbx_struct_oper_list.matrix[{i + 1}][{j + 1}]']
+        )
+  except (KeyError, ValueError) as exc:
+    raise MissingBioassemblyDataError(
+        f'Invalid bioassembly operation matrix/vector: {exc}'
+    ) from exc
+  if not (np.all(np.isfinite(trans)) and np.all(np.isfinite(rot))):
+    raise MissingBioassemblyDataError(
+        'Non-finite value in bioassembly operation matrix/vector.'
+    )
   return Operation(trans=trans, rot=rot)
 
 
@@ -220,7 +229,10 @@ class BioassemblyData:
     # The first assembly is usually (though not always) the best choice.
     # If we find a better heuristic for picking bioassemblies then this
     # method should be updated.
-    return min(self._assembly_ids)
+    return min(
+        self._assembly_ids,
+        key=lambda aid: (0, int(aid), aid) if aid.isdigit() else (1, 0, aid),
+    )
 
   def get_assembly_info(self, assembly_id: str) -> Mapping[str, str]:
     return {
@@ -233,21 +245,36 @@ class BioassemblyData:
     partial_transforms = []
     all_chain_ids = set()
     for row in self._pdbx_struct_assembly_gen[assembly_id]:
+      label_asym_ids = [
+          c for c in row['_pdbx_struct_assembly_gen.asym_id_list'].split(',')
+          if c
+      ]
+      if not label_asym_ids:
+        continue
       oper_expression = row['_pdbx_struct_assembly_gen.oper_expression']
       parsed_oper_id_seqs = mmcif.parse_oper_expr(oper_expression)
-      label_asym_ids = row['_pdbx_struct_assembly_gen.asym_id_list'].split(',')
       all_chain_ids |= set(label_asym_ids)
       for parsed_oper_id_seq in parsed_oper_id_seqs:
         partial_transforms.append((parsed_oper_id_seq, label_asym_ids))
 
+    if not partial_transforms:
+      return []
+
     # We start assigning new chain IDs by finding the largest chain ID in
     # the original structure that is involved in this bioassembly, and then
-    # starting from the next one.
-    max_int_chain_id = max(mmcif.str_id_to_int_id(c) for c in all_chain_ids)
-    next_int_chain_id = max_int_chain_id + 1
+    # starting from the next one. Non-uppercase-letter mmCIF label_asym_ids
+    # (e.g. 'A1', '1', 'a') are skipped when computing the integer ceiling.
+    int_chain_ids = []
+    for c in all_chain_ids:
+      try:
+        int_chain_ids.append(mmcif.str_id_to_int_id(c))
+      except ValueError:
+        continue
+    next_int_chain_id = (max(int_chain_ids) if int_chain_ids else 0) + 1
 
     transforms = []
     has_been_renamed = set()
+    used_chain_ids = set(all_chain_ids)
     for parsed_oper_id_seq, label_asym_ids in partial_transforms:
       chain_id_rename_map = {}
       for label_asym_id in label_asym_ids:
@@ -260,10 +287,13 @@ class BioassemblyData:
           chain_id_rename_map[label_asym_id] = label_asym_id
           has_been_renamed.add(label_asym_id)
         else:
-          chain_id_rename_map[label_asym_id] = mmcif.int_id_to_str_id(
-              next_int_chain_id
-          )
+          new_id = mmcif.int_id_to_str_id(next_int_chain_id)
           next_int_chain_id += 1
+          while new_id in used_chain_ids:
+            new_id = mmcif.int_id_to_str_id(next_int_chain_id)
+            next_int_chain_id += 1
+          used_chain_ids.add(new_id)
+          chain_id_rename_map[label_asym_id] = new_id
       transforms.append(
           Transform(
               operations=[
@@ -312,9 +342,13 @@ class BioassemblyData:
           anymore after the rename.
     """
     new_pdbx_struct_assembly_gen = copy.deepcopy(self._pdbx_struct_assembly_gen)
-    for rows in new_pdbx_struct_assembly_gen.values():
+    for assembly_id, rows in new_pdbx_struct_assembly_gen.items():
+      kept_rows = []
       for row in rows:
-        old_asym_ids = row['_pdbx_struct_assembly_gen.asym_id_list'].split(',')
+        old_asym_ids = [
+            c for c in row['_pdbx_struct_assembly_gen.asym_id_list'].split(',')
+            if c
+        ]
         new_asym_ids = [
             mapping.get(label_asym_id, label_asym_id)
             for label_asym_id in old_asym_ids
@@ -325,7 +359,11 @@ class BioassemblyData:
               'Can not rename chains, the new names are not unique: '
               f'{sorted(new_asym_ids)}.'
           )
+        if not new_asym_ids:
+          continue
         row['_pdbx_struct_assembly_gen.asym_id_list'] = ','.join(new_asym_ids)  # pyrefly: ignore[unsupported-operation]
+        kept_rows.append(row)
+      new_pdbx_struct_assembly_gen[assembly_id] = kept_rows
 
     return BioassemblyData(  # pyrefly: ignore[bad-return]
         pdbx_struct_assembly=copy.deepcopy(self._pdbx_struct_assembly),

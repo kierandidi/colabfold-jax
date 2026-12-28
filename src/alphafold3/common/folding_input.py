@@ -1279,7 +1279,7 @@ class Input:
         _check(c.token2, f'constraints[{k}] token2')
 
     if self.user_ccd is not None:
-      for component_name, component_cif in cif_dict.parse_multi_data_cif(
+      for component_name, component_cif in chemical_components.parse_user_ccd(
           self.user_ccd
       ).items():
         _validate_user_ccd_keys(component_cif.keys(), component_name)
