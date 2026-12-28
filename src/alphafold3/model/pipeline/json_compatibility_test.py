@@ -119,12 +119,30 @@ def test_json_rna_msa_preserves_model_context(model):
                                has_msa=model_features.input_has_msa(prepared), seed=1)
   layout = batch['token_atoms_layout'].item()
   rna = layout.chain_id[:, 0] == 'R'
-  assert np.all(batch['msa_mask'][0, rna])
-  np.testing.assert_allclose(batch['profile'][rna].sum(axis=1), 1)
   if model == 'chai1':
-    assert 'msa_source' in batch
+    assert spec.msa_chain_types == ('protein',)
+    assert not np.any(batch['msa_mask'])
+    np.testing.assert_array_equal(batch['profile'], 0)
+    assert 'msa_source' not in batch
+    prot_with_msa = _protein('GSAKLVEE')
+    prot_with_msa['protein']['unpairedMsa'] = '>query\nGSAKLVEE\n>hit\nGAAKLVED\n'
+    inp_aligned = _input([prot_with_msa, {'rna': {'id': 'R', 'sequence': 'ACGUAC',
+        'unpairedMsa': '>query\nACGUAC\n>hit\nACGAAC\n'}}])
+    prepared_aligned = model_features.prepare_input(inp_aligned, spec)
+    batch_aligned = _batch(prepared_aligned, model)
+    batch_aligned = model_features.apply(
+        batch_aligned, spec, fold_input=prepared_aligned,
+        has_msa=model_features.input_has_msa(prepared_aligned), seed=1)
+    rna_aligned = batch_aligned['token_atoms_layout'].item().chain_id[:, 0] == 'R'
+    assert 'msa_source' in batch_aligned
+    assert np.all(batch_aligned['msa_mask'][0, rna_aligned])
+    assert not np.any(batch_aligned['msa_mask'][1:, rna_aligned])
+    np.testing.assert_allclose(batch_aligned['profile'][rna_aligned].sum(axis=1), 1)
+    assert np.count_nonzero(batch_aligned['profile'][rna_aligned][3]) == 1
   else:
     assert spec.msa_chain_types == ('protein', 'rna')
+    assert np.all(batch['msa_mask'][0, rna])
+    np.testing.assert_allclose(batch['profile'][rna].sum(axis=1), 1)
     assert np.all(batch['msa_mask'][1, rna])
     assert np.count_nonzero(batch['profile'][rna][3]) == 2
     model_features.prepare_input(dataclasses.replace(inp, bonds_are_topology=True), spec)

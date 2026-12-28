@@ -795,9 +795,18 @@ def _chai_msa(batch, fold_input):
 
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
+  seq_mask = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
   profile = np.array(batch['profile'], np.float32)
   del_mean = np.array(batch['deletion_mean'], np.float32)
   msa, mask, dele = np.array(batch['msa']), np.array(batch['msa_mask']), np.array(batch['deletion_matrix'])
+  n_paired = int(np.asarray(batch.get('num_paired_alignments', 1)))
+  n_rows = int(np.asarray(batch.get('num_alignments', msa.shape[0])))
+  # When AF3 skips pairing (single protein entity), it concatenates paired row 0 (query) with the unpaired block
+  # starting at its own query copy (row n_paired). Mask that duplicate query row before non-protein/ligand columns
+  # are rewritten to padding (31), which would otherwise keep it distinct from row 0 during deduplication.
+  if (0 < n_paired < n_rows and mask[n_paired, seq_mask].any()
+      and np.array_equal(msa[n_paired, seq_mask], msa[0, seq_mask])):
+    mask[n_paired] = False
   # chai's colabfold reader: a UniRef* header is UNIREF90 (2), anything else BFD_UNICLUST (0); matched to our rows by
   # their residues on the chain's columns, first a3m occurrence wins
   source = np.full(msa.shape[0], 2, np.int32)
@@ -805,6 +814,7 @@ def _chai_msa(batch, fold_input):
   to_cls = {c: vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(c, residue_names.UNK)) for c in string.ascii_uppercase}
   to_cls['-'] = vocab.index(residue_names.GAP)
   asym_of = _chain_asym_ids(batch, fold_input)
+  aligned_chains = []
   for chain in fold_input.chains:
     group = asym_of.get(str(chain.id))
     sel = np.flatnonzero(asym == group) if group is not None else np.array([], int)
@@ -827,7 +837,7 @@ def _chai_msa(batch, fold_input):
       for r, h in zip(rows[1:], heads[1:]):
         key = bytes(to_cls.get(c, vocab.index(residue_names.UNK)) for c in r if not c.islower())
         want.setdefault(key, 2 if h.startswith('UniRef') else 0)
-      n_paired = int(np.asarray(batch.get('num_paired_alignments', 0)))
+      aligned_chains.append((sel, cols, want))
       for k in np.flatnonzero(mask[:, cols].any(-1))[1:]:
         hit = want.get(bytes(msa[k, cols].astype(np.uint8)))
         if hit is not None and (msa[k, cols] != to_cls['-']).any():
@@ -870,8 +880,6 @@ def _chai_msa(batch, fold_input):
     batch['profile'] = profile.astype(np.asarray(batch['profile']).dtype)
   # each chain's unpaired rows in chai's order (_chai_unpaired_order), when two or more chains have them: the rows
   # past the paired block are the chains' unpaired rows side by side, in a3m order
-  n_paired = int(np.asarray(batch.get('num_paired_alignments', 1)))
-  n_rows = int(np.asarray(batch.get('num_alignments', msa.shape[0])))
   per_chain = []
   for chain in fold_input.chains:
     group = asym_of.get(str(chain.id))
@@ -900,6 +908,14 @@ def _chai_msa(batch, fold_input):
       msa[np.ix_(pad_rows, sel)] = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
       mask[np.ix_(pad_rows, sel)] = False
       dele[np.ix_(pad_rows, sel)] = 0
+  else:
+    gap_cls = to_cls['-']
+    for sel, cols, want in aligned_chains:
+      for k in np.flatnonzero(mask[n_paired:n_rows][:, cols].any(-1)) + n_paired:
+        if (msa[k, cols] == gap_cls).all() and bytes(msa[k, cols].astype(np.uint8)) not in want:
+          msa[k, sel] = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
+          mask[k, sel] = False
+          dele[k, sel] = 0
   source[0] = 4                       # MSADataSource.QUERY, as create_msa_feat reads row 0 anyway
   # chai drops token-identical rows of the joined MSA (AF3 keeps the paired and the unpaired query, and duplicates)
   live = np.flatnonzero(mask.any(-1))
@@ -2785,13 +2801,41 @@ def prepare_input(fold_input, spec, *, ccd=None):
   return dataclasses.replace(fold_input, chains=chains)
 
 
-def input_has_msa(fold_input):
+def _chai_has_msa(fold_input):
+  """Whether any protein chain carries a distinct non-query alignment row for chai-1."""
+  from alphafold3.common import folding_input as fi
+  from alphafold3.data import parsers
+  protein_chains = [c for c in fold_input.chains if isinstance(c, fi.ProteinChain)]
+  parsed = []
+  server_route = False
+  for chain in protein_chains:
+    p_seqs = parsers.parse_fasta(chain.paired_msa)[0] if chain.paired_msa else []
+    u_seqs = parsers.parse_fasta(chain.unpaired_msa)[0] if chain.unpaired_msa else []
+    if len(p_seqs) > 1:
+      server_route = True
+    parsed.append((chain.sequence, p_seqs, u_seqs))
+  for seq, p_seqs, u_seqs in parsed:
+    query = None
+    for seqs, drop_all_gap in ((p_seqs, True), (u_seqs, server_route)):
+      for row in seqs:
+        if not row or row == seq or (drop_all_gap and set(row) == {'-'}):
+          continue
+        if query is None:
+          query = _chai_tokenise([seq])[0][0]
+        if not np.array_equal(_chai_tokenise([seq, row])[0][1], query):
+          return True
+  return False
+
+
+def input_has_msa(fold_input, spec=None):
   """Whether any chain of the input carries an alignment -- what `has_msa` means.
 
   One definition for every caller of `apply`: the CLI computed it inline and
   dev/oracles/fold_check.py passed a constant False, so a gate on an input WITH
   an MSA featurised it as if it had none.
   """
+  if spec is not None and spec.featurise.get('chai_msa'):
+    return _chai_has_msa(fold_input)
   # An a3m holding only the query ('>q\nSEQ', AF3's single-sequence form) is
   # not an alignment: chai, the one model that reads this, then takes its empty
   # single-sequence MSA (every row padding, profile zero), as stock chai does for
@@ -3058,8 +3102,12 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     # before restype_alignment, which reads `aatype` to rewrite profile and msa.
     mode = knobs['atomized_unknown_restype']
     chiral_features.apply_unknown_restype_on_atomized(
-        batch, nucleic=mode in ('nucleic', 'esm', 'aatype'), nucleic_unknown=30 if mode == 'chai' else None,
-        channels=('aatype',) if mode == 'aatype' else ('aatype', 'profile', 'msa'), msa_nucleic_only=mode == 'esm')
+        batch,
+        nucleic=mode in ('nucleic', 'esm', 'aatype'),
+        nucleic_unknown=30 if mode == 'chai' else None,
+        nucleic_unknown_codes=chiral_features.CHAI_NUCLEIC_CODES if mode == 'chai' else None,
+        channels=('aatype',) if mode in ('aatype', 'chai') else ('aatype', 'profile', 'msa'),
+        msa_nucleic_only=mode == 'esm')
   if knobs.get('ligand_residue_restype') and fold_input is not None:
     _ligand_residue_restype(batch, fold_input)
   if knobs.get('free_residue_bonds') and fold_input is not None:
@@ -3121,9 +3169,12 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('chirals'):
     from alphafold3.model.pipeline import chiral_features
     chiral_features.attach_chiral_features(batch, fold_input=fold_input)
-  if knobs.get('zero_msa_without_alignment') and not has_msa:
-    _zero_msa(batch)
+  effective_has_msa = has_msa
   if knobs.get('chai_msa') and has_msa and fold_input is not None:
+    effective_has_msa = _chai_has_msa(fold_input)
+  if knobs.get('zero_msa_without_alignment') and not effective_has_msa:
+    _zero_msa(batch)
+  if knobs.get('chai_msa') and effective_has_msa and fold_input is not None:
     _chai_msa(batch, fold_input)
   if knobs.get('dna_gap_msa'):
     _dna_gap_msa(batch)

@@ -644,8 +644,20 @@ def _element_symbols(periodic_table):
   return {v: k.upper() for k, v in periodic_table.ATOMIC_NUMBER.items()}
 
 
+# Chai-lab v0.6.1 get_restype uses RX/DX (AF3 class 30) only for codes that
+# Gemmi recognises as nucleic acids; all other modified bases get X (20).
+# Generated with gemmi 0.6.7 find_tabulated_residue(code).is_nucleic_acid()
+# over all one- to three-character alphanumeric CCD codes.
+CHAI_NUCLEIC_CODES = frozenset({
+    '1MA', '1MG', '2MA', '2MG', '3DR', '4OC', '4SU', '5BU', '5CM', '5MU',
+    '6MZ', '7MG', '8OG', 'A', 'BRU', 'C', 'CBR', 'CCC', 'DA', 'DC', 'DG',
+    'DI', 'DN', 'DOC', 'DT', 'DU', 'G', 'H2U', 'I', 'M2G', 'MA6', 'MIA',
+    'N', 'OMC', 'OMG', 'OMU', 'PSU', 'U', 'UR3',
+})
+
+
 def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None, channels=('aatype', 'profile', 'msa'),
-                                     msa_nucleic_only=False):
+                                     msa_nucleic_only=False, nucleic_unknown_codes=None):
   '''an atomised polymer token is UNKNOWN to RF3, not its parent residue type.
 
   AlphaFold 3 atomises a modified residue but keeps the PARENT restype on every one
@@ -703,19 +715,27 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
 
   num_token, num_dense = mask.shape[-2], mask.shape[-1]
   atomized = np.zeros((num_token,), bool)
+  res_names = [''] * num_token
   for t in range(num_token):
     if not polymer[t]:
       continue
     for s in range(num_dense):
       if mask[t, s]:
-        atomized[t] = str(layout.res_name[t, s]) not in standard
+        name = str(layout.res_name[t, s])
+        res_names[t] = name
+        atomized[t] = name not in standard
         break
   if not atomized.any():
     return batch
 
   cls = np.full((num_token,), unknown)
   if nucleic_unknown is not None:
-    cls[is_nucleic] = nucleic_unknown
+    if nucleic_unknown_codes is None:
+      cls[is_nucleic] = nucleic_unknown
+    else:
+      for t in np.flatnonzero(atomized & is_nucleic):
+        if res_names[t] in nucleic_unknown_codes:
+          cls[t] = nucleic_unknown
   aatype = np.array(batch['aatype'])
   aatype[atomized] = cls[atomized]
   batch['aatype'] = aatype
