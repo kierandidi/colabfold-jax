@@ -37,6 +37,7 @@ import enum
 import functools
 import io
 import logging
+import math
 import os
 import pickle
 import pathlib
@@ -410,6 +411,7 @@ _GPU_DEVICE = flags.DEFINE_integer(
     ' pre-filtered by the environment (e.g. by using CUDA_VISIBLE_DEVICES),'
     ' this flag refers to the GPU index after the filtering has been done.'
     ' Contrary to its name, this flag is also used for CPU and MPS devices.',
+    lower_bound=0,
 )
 _JAX_BACKEND = flags.DEFINE_enum_class(
     'jax_backend',
@@ -493,8 +495,9 @@ _NUM_SAMPLING_STEPS = flags.DEFINE_integer(
 )
 _NUM_RECYCLES = flags.DEFINE_integer(
     'num_recycles',
-    10,
-    'Number of recycles to use during inference.',
+    None,
+    'Number of recycles to use during inference. If unset, uses the selected'
+    ' model\'s own default (10 for alphafold3, 3 for af2, etc.).',
     lower_bound=1,
 )
 _DROPOUT = flags.DEFINE_bool(
@@ -613,6 +616,7 @@ _SAMPLE_CROSSLINK_COMBINATIONS = flags.DEFINE_integer(
     'Fold every combination of this many of an input\'s crosslinks, each as its'
     ' own job named after the pairs it keeps (af3x\'s option). Unset: every'
     ' crosslink in one job.',
+    lower_bound=1,
 )
 
 _FEATURISE_OFF = flags.DEFINE_list(
@@ -1510,14 +1514,26 @@ def run_prepared_structure(
   )
   all_inference_start_time = time.time()
   all_inference_results = []
-  n_sets = getattr(model_runner, 'num_param_sets', 1)
-  if int(_runtime_flag(_AF2_NUM_MODELS)) > 1 and not hasattr(model_runner,
-                                                    'num_param_sets'):
-    raise RuntimeError(
-        '--af2_num_models > 1 needs a runner that reports num_param_sets; '
-        f'{type(model_runner).__name__} does not. On Colab this means the '
-        'overlay did not carry af2/inference.py -- check dev/live/overlay.txt.')
-  n_models = max(1, min(int(_runtime_flag(_AF2_NUM_MODELS)), n_sets))
+  runner_model = getattr(model_runner, 'model_name', None)
+  is_af2 = False
+  if isinstance(runner_model, str):
+    try:
+      is_af2 = model_registry.get(runner_model).engine == 'af2'
+    except (KeyError, ValueError):
+      is_af2 = False
+  if is_af2:
+    n_sets = getattr(model_runner, 'num_param_sets', 1)
+    if int(_runtime_flag(_AF2_NUM_MODELS)) > 1 and not hasattr(
+        model_runner, 'num_param_sets'
+    ):
+      raise RuntimeError(
+          '--af2_num_models > 1 needs a runner that reports num_param_sets; '
+          f'{type(model_runner).__name__} does not. On Colab this means the '
+          'overlay did not carry af2/inference.py -- check dev/live/overlay.txt.')
+    n_models = max(1, min(int(_runtime_flag(_AF2_NUM_MODELS)), n_sets))
+  else:
+    n_sets = 1
+    n_models = 1
   if n_models > 1:
     print(f'Using {n_models} of {n_sets} AlphaFold 2 parameter sets; each is a '
           'sample of the seed.')
@@ -1627,6 +1643,9 @@ def write_outputs(
   max_ranking_result = None
   max_ranking_input = None
 
+  if not job_name or os.path.basename(job_name) != job_name or all(c == '.' for c in job_name) or '\\' in job_name:
+    raise ValueError(f'Unsafe job_name for output files: {job_name!r}')
+
   output_terms = model_registry.get(model_name or _runtime_flag(_MODEL)).output_terms()
 
   output_dir = epath.Path(output_dir)
@@ -1662,7 +1681,16 @@ def write_outputs(
       if isinstance(model_tag, bytes):
         model_tag = model_tag.rstrip(b'\x00').decode('ascii', 'replace')
       ranking_scores.append((seed, sample_idx, ranking_score, model_tag))
-      if max_ranking_score is None or ranking_score > max_ranking_score:
+      if (
+          max_ranking_score is None
+          or (
+              math.isfinite(ranking_score)
+              and (
+                  not math.isfinite(max_ranking_score)
+                  or ranking_score > max_ranking_score
+              )
+          )
+      ):
         max_ranking_score = ranking_score
         max_ranking_result = result
         max_ranking_input = results_for_seed.full_fold_input
@@ -1992,7 +2020,12 @@ def main(_):
       expanded.append(fold_input)
       continue
     variants = [fold_input]
-    if _SAMPLE_CROSSLINK_COMBINATIONS.value:
+    if _SAMPLE_CROSSLINK_COMBINATIONS.value is not None:
+      if _SAMPLE_CROSSLINK_COMBINATIONS.value < 1:
+        raise ValueError(
+            '--sample_crosslink_combinations must be >= 1, got '
+            f'{_SAMPLE_CROSSLINK_COMBINATIONS.value}'
+        )
       variants = [
           dataclasses.replace(fold_input, name=f'{fold_input.name}_{tag}',
                               crosslinks=tuple(crosslinks_lib.flat(links)))
@@ -2077,6 +2110,11 @@ def main(_):
     elif jax_backend == JaxBackend.GPU:
       gpu_devices = jax.local_devices(backend='gpu')
       if gpu_devices:
+        if not 0 <= _GPU_DEVICE.value < len(gpu_devices):
+          raise ValueError(
+              f'--gpu_device={_GPU_DEVICE.value} is out of range for'
+              f' {len(gpu_devices)} GPU device(s).'
+          )
         compute_capability = gpu_devices[_GPU_DEVICE.value].compute_capability
         if compute_capability.startswith('gfx'):
           raise NotImplementedError(
@@ -2204,6 +2242,11 @@ def main(_):
   if _RUN_INFERENCE.value:
     devices = jax.local_devices(backend=jax_backend)
     if jax_backend in (JaxBackend.CPU, JaxBackend.MPS):
+      if not 0 <= _GPU_DEVICE.value < len(devices):
+        raise ValueError(
+            f'--gpu_device={_GPU_DEVICE.value} is out of range for'
+            f' {len(devices)} {str(jax_backend).upper()} device(s).'
+        )
       # --gpu_device indexes CPU and MPS devices too, as upstream's help says.
       device = devices[_GPU_DEVICE.value]
       print(f'Found local {str(jax_backend).upper()} devices: {devices}, using'
@@ -2212,6 +2255,11 @@ def main(_):
       device = devices[0]
       print(f'Found local TPU devices: {devices}, using device 0: {device}')
     elif jax_backend == JaxBackend.GPU:
+      if not 0 <= _GPU_DEVICE.value < len(devices):
+        raise ValueError(
+            f'--gpu_device={_GPU_DEVICE.value} is out of range for'
+            f' {len(devices)} GPU device(s).'
+        )
       print(
           f'Found local GPU devices: {devices}, using device '
           f'{_GPU_DEVICE.value}: {devices[_GPU_DEVICE.value]}'
@@ -2225,12 +2273,18 @@ def main(_):
 
     model_runner = make_model_runner(
         model_name, device=device, model_dir=model_dir,
-        num_recycles=(_NUM_RECYCLES.value if _NUM_RECYCLES.present
-                      or model_registry.get(model_name).engine != 'af2' else 3),
+        num_recycles=_NUM_RECYCLES.value,
         num_sampling_steps=_NUM_SAMPLING_STEPS.value,
         num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
-        use_templates=any(getattr(c, 'templates', None)
-                          for fi in fold_inputs for c in fi.chains),
+        use_templates=any(
+            getattr(c, 'templates', None)
+            or (
+                data_pipeline_config is not None
+                and isinstance(c, folding_input.ProteinChain)
+                and c.templates is None
+            )
+            for fi in fold_inputs for c in fi.chains
+        ),
         use_dropout=_DROPOUT.value,
         num_msa=_runtime_flag(_NUM_MSA), num_extra_msa=_NUM_EXTRA_MSA.value,
         flash_attention_implementation=_FLASH_ATTENTION_IMPLEMENTATION.value,
@@ -2262,6 +2316,12 @@ def main(_):
           fold_input,
           host_url=_MSA_SERVER_URL.value,
           user_agent=_MSA_SERVER_USER_AGENT.value,
+      )
+    base_out = os.path.abspath(os.fspath(_OUTPUT_DIR.value))
+    job_out = os.path.abspath(os.fspath(_OUTPUT_DIR.value / fold_input.sanitised_name()))
+    if os.path.commonpath([base_out, job_out]) != base_out or job_out == base_out:
+      raise ValueError(
+          f'Job output directory escapes --output_dir for job {fold_input.name!r}'
       )
     process_fold_input(
         fold_input=fold_input,
