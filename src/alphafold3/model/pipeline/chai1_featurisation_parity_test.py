@@ -9,6 +9,7 @@ import pytest
 
 from alphafold3.common import folding_input as fi
 from alphafold3.constants import decoded_ccd
+from alphafold3.constants import residue_names
 from alphafold3.data import featurisation
 from alphafold3.model import model_registry
 from alphafold3.model.pipeline import model_features
@@ -36,7 +37,7 @@ def _featurise_chai1(sequences):
       batch,
       spec,
       fold_input=prepared,
-      has_msa=model_features.input_has_msa(prepared),
+      has_msa=model_features.input_has_msa(prepared, spec),
       seed=1,
   )
   return prepared, spec, batch
@@ -202,3 +203,129 @@ def test_w7f11b_aligned_protein_with_non_protein_drops_af3_duplicate_query(
   live = np.flatnonzero(mask.any(axis=1))
   assert live.size == expected_rows
   assert np.asarray(batch['msa_source'])[live[0]] == 4
+
+
+def test_w7f11c_homodimer_reordering_preserves_rows_and_msa_source():
+  _, _, batch = _featurise_chai1([{
+      'protein': {
+          'id': ['A', 'B'],
+          'sequence': 'YRHYDHKQ',
+          'unpairedMsa': '>q\nYRHYDHKQ\n>h0\nW-HDLH-I\n>UniRef90_1\nYRHI-KH-\n>g\n--------\n',
+          'pairedMsa': '',
+          'templates': [],
+      },
+  }])
+  n_tok = int(np.asarray(batch['seq_mask']).sum())
+  msa = np.asarray(batch['msa'])[:, :n_tok]
+  mask = np.asarray(batch['msa_mask'])[:, :n_tok].astype(bool)
+  src = np.asarray(batch['msa_source'])
+  live = np.flatnonzero(mask.any(axis=1))
+  assert live.size == 4
+  assert list(src[live]) == [4, 2, 0, 2]
+  # Row 0 is query; UniRef90_1 (source 2) precedes BFD h0 (source 0) after _chai_unpaired_order, and all-gap stays last
+  gap = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(residue_names.GAP)
+  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  w_cls = vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE['W'])
+  y_cls = vocab.index(residue_names.PROTEIN_COMMON_ONE_TO_THREE['Y'])
+  assert msa[live[1], 0] == y_cls and msa[live[2], 0] == w_cls
+  assert (msa[live[-1]] == gap).all()
+
+
+@pytest.mark.parametrize(
+    ('sequences', 'expected_rows', 'expected_sources'),
+    [
+        # Homodimer + deeper RNA MSA must not leak synthetic all-GAP protein rows
+        (
+            [
+                {
+                    'protein': {
+                        'id': ['A', 'B'],
+                        'sequence': 'YRHYDHKQ',
+                        'unpairedMsa': '>q\nYRHYDHKQ\n>h0\nW-HDLH-I\n',
+                        'pairedMsa': '',
+                        'templates': [],
+                    },
+                },
+                {
+                    'rna': {
+                        'id': 'R',
+                        'sequence': 'GCAUG',
+                        'unpairedMsa': '>q\nGCAUG\n>r1\nG-AUG\n>r2\nGCA-G\n>r3\nGCAUC\n',
+                    },
+                },
+            ],
+            2,
+            [4, 0],
+        ),
+        # Heteromer where chain A hits continue fallback + deeper RNA MSA must still clear synthetic all-GAP rows
+        (
+            [
+                {
+                    'protein': {
+                        'id': 'A',
+                        'sequence': 'YRHYDHKQ',
+                        'pairedMsa': '>q\nYRHYDHKQ\n>p1\nW-HDLH-I\n',
+                        'unpairedMsa': '>q\nYRHYDHKQ\n>u1\nW-HDaaLH-I\n',
+                        'templates': [],
+                    },
+                },
+                {
+                    'protein': {
+                        'id': 'B',
+                        'sequence': 'ACDEFGHK',
+                        'pairedMsa': '>q\nACDEFGHK\n>p1\nACDEFGHR\n',
+                        'unpairedMsa': '>q\nACDEFGHK\n>u1\nACDEFGHM\n',
+                        'templates': [],
+                    },
+                },
+                {
+                    'rna': {
+                        'id': 'R',
+                        'sequence': 'GCAUG',
+                        'unpairedMsa': '>q\nGCAUG\n>r1\nG-AUG\n>r2\nGCA-G\n>r3\nGCAUC\n',
+                    },
+                },
+            ],
+            3,
+            [4, 0, 0],
+        ),
+        # Protein + deeper RNA + ligand must not leave an all-PAD ligand-only ghost row live
+        (
+            [
+                {
+                    'protein': {
+                        'id': 'A',
+                        'sequence': 'YRHYDHKQ',
+                        'unpairedMsa': '>q\nYRHYDHKQ\n>h0\nW-HDLH-I\n',
+                        'pairedMsa': '',
+                        'templates': [],
+                    },
+                },
+                {
+                    'rna': {
+                        'id': 'R',
+                        'sequence': 'GCAUG',
+                        'unpairedMsa': '>q\nGCAUG\n>r1\nG-AUG\n>r2\nGCA-G\n>r3\nGCAUC\n',
+                    },
+                },
+                {'ligand': {'id': 'L', 'ccdCodes': ['EDO']}},
+            ],
+            2,
+            [4, 0],
+        ),
+    ],
+)
+def test_w7f11d_synthetic_gap_and_ligand_ghost_rows_cleared(
+    sequences, expected_rows, expected_sources
+):
+  _, _, batch = _featurise_chai1(sequences)
+  n_tok = int(np.asarray(batch['seq_mask']).sum())
+  msa = np.asarray(batch['msa'])[:, :n_tok]
+  mask = np.asarray(batch['msa_mask'])[:, :n_tok].astype(bool)
+  src = np.asarray(batch['msa_source'])
+  live = np.flatnonzero(mask.any(axis=1))
+  assert live.size == expected_rows
+  assert list(src[live]) == expected_sources
+  pad = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
+  for r in live:
+    assert not (msa[r] == pad).all()

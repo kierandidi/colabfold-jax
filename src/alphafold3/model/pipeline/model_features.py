@@ -20,6 +20,7 @@ stays untouched and stock AlphaFold 3 is byte-identical to before.
 from __future__ import annotations
 
 import os
+from typing import Any
 import warnings
 
 import numpy as np
@@ -804,9 +805,11 @@ def _chai_msa(batch, fold_input):
   # When AF3 skips pairing (single protein entity), it concatenates paired row 0 (query) with the unpaired block
   # starting at its own query copy (row n_paired). Mask that duplicate query row before non-protein/ligand columns
   # are rewritten to padding (31), which would otherwise keep it distinct from row 0 during deduplication.
+  unpaired_start = n_paired
   if (0 < n_paired < n_rows and mask[n_paired, seq_mask].any()
       and np.array_equal(msa[n_paired, seq_mask], msa[0, seq_mask])):
     mask[n_paired] = False
+    unpaired_start = n_paired + 1
   # chai's colabfold reader: a UniRef* header is UNIREF90 (2), anything else BFD_UNICLUST (0); matched to our rows by
   # their residues on the chain's columns, first a3m occurrence wins
   source = np.full(msa.shape[0], 2, np.int32)
@@ -837,12 +840,10 @@ def _chai_msa(batch, fold_input):
       for r, h in zip(rows[1:], heads[1:]):
         key = bytes(to_cls.get(c, vocab.index(residue_names.UNK)) for c in r if not c.islower())
         want.setdefault(key, 2 if h.startswith('UniRef') else 0)
-      aligned_chains.append((sel, cols, want))
+      aligned_chains.append((group, sel, cols, want))
       for k in np.flatnonzero(mask[:, cols].any(-1))[1:]:
         hit = want.get(bytes(msa[k, cols].astype(np.uint8)))
-        if hit is not None and (msa[k, cols] != to_cls['-']).any():
-          source[k] = hit
-        elif hit is None and k >= n_paired and len(kept) < len(uniref) + 1:
+        if hit is None and k >= unpaired_start and len(kept) < len(uniref) + 1:
           mask[k, cols] = False                     # a UniRef row past the quota
     if len(rows) > 1:
       tok, dl = _chai_tokenise([chain.sequence] + rows)
@@ -884,38 +885,52 @@ def _chai_msa(batch, fold_input):
   for chain in fold_input.chains:
     group = asym_of.get(str(chain.id))
     sel = np.flatnonzero(asym == group) if group is not None else np.array([], int)
-    if isinstance(chain, fi.ProteinChain) and sel.size and mask[n_paired:n_rows][:, sel].any():
-      per_chain.append((sel, chain))
+    if isinstance(chain, fi.ProteinChain) and sel.size and mask[unpaired_start:n_rows][:, sel].any():
+      per_chain.append((group, sel, chain))
+  reordered_groups = set()
+  gap_cls = to_cls['-']
   if len(per_chain) > 1:
-    for sel, chain in per_chain:
+    for group, sel, chain in per_chain:
       order = _chai_unpaired_order(chain)
       live = len(order)
       # past its own rows a chain's block is gap padding (AF3 pads the shorter chains); our rows must be chai's
-      pad = (msa[n_paired + live:n_rows][:, sel] == residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(
-          residue_names.GAP)).all()
-      if n_paired + live > n_rows or not pad:
+      pad = (msa[unpaired_start + live:n_rows][:, sel] == gap_cls).all()
+      if unpaired_start + live > n_rows or not pad:
         continue                      # not chai's rows (a quota or dedupe edge): leave the a3m order
       # a chain whose every unpaired row repeats a paired one has none left (order empty): chai pads its whole
       # unpaired block, as it does any chain shorter than the deepest (pair_and_merge_msas -> merge_main_msas_by_chain)
-      src_rows = n_paired + np.asarray(order, dtype=np.int64)
-      dst_rows = n_paired + np.arange(live)
+      src_rows = unpaired_start + np.asarray(order, dtype=np.int64)
+      dst_rows = unpaired_start + np.arange(live)
       for arr in (msa, mask, dele):
         block = arr[src_rows][:, sel].copy()
         arr[np.ix_(dst_rows, sel)] = block
       # a chain with fewer unpaired rows than the deepest: chai pads its cells (MSAContext.pad) -- the pad
       # class, masked, no deletion -- where AF3 writes live gap cells
-      pad_rows = np.arange(n_paired + live, n_rows)
+      pad_rows = np.arange(unpaired_start + live, n_rows)
       msa[np.ix_(pad_rows, sel)] = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
       mask[np.ix_(pad_rows, sel)] = False
       dele[np.ix_(pad_rows, sel)] = 0
-  else:
-    gap_cls = to_cls['-']
-    for sel, cols, want in aligned_chains:
-      for k in np.flatnonzero(mask[n_paired:n_rows][:, cols].any(-1)) + n_paired:
-        if (msa[k, cols] == gap_cls).all() and bytes(msa[k, cols].astype(np.uint8)) not in want:
-          msa[k, sel] = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
-          mask[k, sel] = False
-          dele[k, sel] = 0
+      reordered_groups.add(group)
+  for group, sel, cols, want in aligned_chains:
+    if group in reordered_groups:
+      continue
+    for k in np.flatnonzero(mask[unpaired_start:n_rows][:, cols].any(-1)) + unpaired_start:
+      if (msa[k, cols] == gap_cls).all() and bytes(msa[k, cols].astype(np.uint8)) not in want:
+        msa[k, sel] = residue_names.POLYMER_TYPES_NUM_WITH_UNKNOWN_AND_GAP
+        mask[k, sel] = False
+        dele[k, sel] = 0
+  # Assign msa_source after row reordering and synthetic gap-row clearing so sources match final row positions.
+  for _, _, cols, want in aligned_chains:
+    for k in np.flatnonzero(mask[:, cols].any(-1)):
+      if k == 0:
+        continue
+      hit = want.get(bytes(msa[k, cols].astype(np.uint8)))
+      if hit is not None and (msa[k, cols] != gap_cls).any():
+        source[k] = hit
+  if lig.size:
+    non_lig = np.flatnonzero(seq_mask & ~np.asarray(batch['is_ligand']).astype(bool).reshape(-1))
+    if non_lig.size:
+      mask[1:][~mask[1:, non_lig].any(-1)] = False
   source[0] = 4                       # MSADataSource.QUERY, as create_msa_feat reads row 0 anyway
   # chai drops token-identical rows of the joined MSA (AF3 keeps the paired and the unpaired query, and duplicates)
   live = np.flatnonzero(mask.any(-1))
@@ -2801,7 +2816,7 @@ def prepare_input(fold_input, spec, *, ccd=None):
   return dataclasses.replace(fold_input, chains=chains)
 
 
-def _chai_has_msa(fold_input):
+def _chai_has_msa(fold_input: Any) -> bool:
   """Whether any protein chain carries a distinct non-query alignment row for chai-1."""
   from alphafold3.common import folding_input as fi
   from alphafold3.data import parsers
@@ -2816,7 +2831,8 @@ def _chai_has_msa(fold_input):
     parsed.append((chain.sequence, p_seqs, u_seqs))
   for seq, p_seqs, u_seqs in parsed:
     query = None
-    for seqs, drop_all_gap in ((p_seqs, True), (u_seqs, server_route)):
+    sources = ((p_seqs, True), (u_seqs, True)) if server_route else ((u_seqs, False),)
+    for seqs, drop_all_gap in sources:
       for row in seqs:
         if not row or row == seq or (drop_all_gap and set(row) == {'-'}):
           continue
@@ -2827,7 +2843,7 @@ def _chai_has_msa(fold_input):
   return False
 
 
-def input_has_msa(fold_input, spec=None):
+def input_has_msa(fold_input: Any, spec: Any = None) -> bool:
   """Whether any chain of the input carries an alignment -- what `has_msa` means.
 
   One definition for every caller of `apply`: the CLI computed it inline and

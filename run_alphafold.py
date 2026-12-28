@@ -1454,7 +1454,7 @@ def _apply_model_features(
     use_esm: bool | None,
     cyclic: bool | Sequence[str],
 ) -> list[features.BatchDict]:
-  has_msa = model_features.input_has_msa(fold_input)
+  has_msa = model_features.input_has_msa(fold_input, spec)
   esm_embeddings, lm_hidden = _resolve_esm(use_esm, fold_input, model_runner)
   applied = []
   cached_lm_pair = None

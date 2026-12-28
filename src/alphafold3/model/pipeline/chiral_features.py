@@ -38,6 +38,7 @@ which is the layout ref_structure.positions carries.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import numpy as np
 
@@ -656,8 +657,14 @@ CHAI_NUCLEIC_CODES = frozenset({
 })
 
 
-def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None, channels=('aatype', 'profile', 'msa'),
-                                     msa_nucleic_only=False, nucleic_unknown_codes=None):
+def apply_unknown_restype_on_atomized(
+    batch: dict[str, Any],
+    nucleic: bool = False,
+    nucleic_unknown: int | None = None,
+    channels: tuple[str, ...] = ('aatype', 'profile', 'msa'),
+    msa_nucleic_only: bool = False,
+    nucleic_unknown_codes: frozenset[str] | set[str] | None = None,
+) -> dict[str, Any]:
   '''an atomised polymer token is UNKNOWN to RF3, not its parent residue type.
 
   AlphaFold 3 atomises a modified residue but keeps the PARENT restype on every one
