@@ -774,7 +774,8 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
     protein = np.array([monomer[c] == PROTEIN for c in cols])
     queries = [pools[c]['query'] for c in cols]
     block = [np.zeros(len(cols), np.int64)]
-    if any(len(pools[c]['pseqs']) > 1 for j, c in enumerate(cols) if protein[j]):
+    has_heteromer = len({q for q, p in zip(queries, protein) if p}) >= 2
+    if has_heteromer:
       # paired rows, lined up by index (the input's pairedMsa); a cell whose row is all gap is absent
       depth = max(len(pools[c]['pseqs']) for c in cols)
       for k in range(1, depth):
@@ -787,9 +788,19 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
           block.append(cells)
     kept = np.stack(block)[:max(1, max_rows // 2)]
     stacks = []
+    unpaired_sources = {}
     for j, c in enumerate(cols):
       consumed = [pools[c]['pseqs'][r] for r in kept[:, j] if r >= 0]
-      stacks.append(_unique_rows(pools[c]['useqs'], consumed))
+      if pools[c]['useqs']:
+        u_seqs, u_dels = pools[c]['useqs'], pools[c]['udels']
+      elif not has_heteromer:
+        keep_p = [i for i, s in enumerate(pools[c]['pseqs']) if i == 0 or s.replace('-', '')]
+        u_seqs = [pools[c]['pseqs'][i] for i in keep_p]
+        u_dels = pools[c]['pdels'][keep_p]
+      else:
+        u_seqs, u_dels = pools[c]['useqs'], pools[c]['udels']
+      unpaired_sources[c] = (u_seqs, u_dels)
+      stacks.append(_unique_rows(u_seqs, consumed))
     stack = np.full((max(len(s) for s in stacks), len(cols)), -1, np.int64)
     for j, s in enumerate(stacks):
       stack[:len(s), j] = s
@@ -805,8 +816,9 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
       width = len(pools[c]['query'])
       letters = np.full((S, width), ord('-'), np.int64)
       counts = np.zeros((S, width), np.int64)
+      u_seqs, u_dels = unpaired_sources[c]
       for flag, seqs, dl in ((True, pools[c]['pseqs'], pools[c]['pdels']),
-                             (False, pools[c]['useqs'], pools[c]['udels'])):
+                             (False, u_seqs, u_dels)):
         chosen = (rows >= 0) & (flags == flag)
         for s in np.flatnonzero(chosen):
           letters[s] = np.frombuffer(seqs[rows[s]].encode('ascii', 'replace'), np.uint8)

@@ -60,29 +60,32 @@ def write_params_blob(output_dir, filename, params, *, add_meta=True,
   """
   output_dir = os.path.expanduser(str(output_dir))
   _check_no_dead_sibling(params, filename)
-  os.makedirs(output_dir, exist_ok=True)
   out_path = os.path.join(output_dir, filename)
-  with zstandard.ZstdCompressor(level=level).stream_writer(open(out_path, 'wb')) as comp:
-    if add_meta:
-      ident = np.zeros(64, dtype=np.uint8)
-      name = os.path.basename(filename).split('.')[0].encode()[:64]
-      ident[:len(name)] = np.frombuffer(name, dtype=np.uint8)
-      comp.write(encode_record('__meta__', '__identifier__', ident))
-    if convention is not None:
-      # DEFAULTED, so every new conversion is self-describing without touching
-      # fourteen converters. Safe for an older library too: it lands under the
-      # `__meta__` scope that already carries `__identifier__`, which loaders
-      # either skip outright (model/esm.py) or pass through into params, where
-      # haiku ignores what the graph does not ask for.
-      #
-      # A separate record rather than a suffix on __identifier__: that field is
-      # stamped into every structure a run writes, as the provenance of the
-      # weights, so widening it would change output files too.
-      comp.write(encode_record('__meta__', '__convention__',
-                               np.asarray([convention], np.int32)))
-    for scope in sorted(params):
-      for name in sorted(params[scope]):
-        comp.write(encode_record(scope, name, np.asarray(params[scope][name], dtype=dtype)))
+  parent = os.path.dirname(out_path)
+  if parent:
+    os.makedirs(parent, exist_ok=True)
+  with open(out_path, 'wb') as fh:
+    with zstandard.ZstdCompressor(level=level).stream_writer(fh, closefd=False) as comp:
+      if add_meta:
+        ident = np.zeros(64, dtype=np.uint8)
+        name = os.path.basename(filename).split('.')[0].encode()[:64]
+        ident[:len(name)] = np.frombuffer(name, dtype=np.uint8)
+        comp.write(encode_record('__meta__', '__identifier__', ident))
+      if convention is not None:
+        # DEFAULTED, so every new conversion is self-describing without touching
+        # fourteen converters. Safe for an older library too: it lands under the
+        # `__meta__` scope that already carries `__identifier__`, which loaders
+        # either skip outright (model/esm.py) or pass through into params, where
+        # haiku ignores what the graph does not ask for.
+        #
+        # A separate record rather than a suffix on __identifier__: that field is
+        # stamped into every structure a run writes, as the provenance of the
+        # weights, so widening it would change output files too.
+        comp.write(encode_record('__meta__', '__convention__',
+                                 np.asarray([convention], np.int32)))
+      for scope in sorted(params):
+        for name in sorted(params[scope]):
+          comp.write(encode_record(scope, name, np.asarray(params[scope][name], dtype=dtype)))
   return out_path
 
 

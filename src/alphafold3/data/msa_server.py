@@ -37,7 +37,6 @@ def _query_server(
     template hits come free with an unpaired MSA job, and they were being
     extracted and thrown away with the tar.
     """
-    import io
     import requests
 
     host_url = host_url.rstrip('/')
@@ -319,7 +318,6 @@ def fetch_template(
     `<entry>.cif` per entry, and asked for the bare entry it answers 200 with a
     tar holding no structure at all.
     """
-    import io
     import requests
 
     headers = {'User-Agent': user_agent} if user_agent else {}

@@ -287,17 +287,20 @@ def requantise_blob(src, dst, scheme, *, level=10, min_elements=MIN_ELEMENTS):
   from alphafold3.model.params import encode_record
   from converters.common import read_blob
 
+  src = os.path.expanduser(str(src))
+  dst = os.path.expanduser(str(dst))
+  before = os.path.getsize(src)
   records = quantise_records(
       dequantise_records(read_blob(src)), scheme, min_elements=min_elements
   )
-  parent = os.path.dirname(str(dst))
+  parent = os.path.dirname(dst)
   if parent:
     os.makedirs(parent, exist_ok=True)
   with open(dst, 'wb') as fh:
     with zstandard.ZstdCompressor(level=level).stream_writer(fh, closefd=False) as w:
       for scope, name, arr in records:
         w.write(encode_record(scope, name, arr))
-  before, after = os.path.getsize(src), os.path.getsize(dst)
+  after = os.path.getsize(dst)
   return after, before / after
 
 

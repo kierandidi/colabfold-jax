@@ -432,7 +432,7 @@ def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=Fa
   for t in range(pos.shape[0]) if tokens is None else tokens:
     if atomised[t]:
       continue
-    if layout is None and is_non_poly is not None and is_non_poly[t]:
+    if is_non_poly is not None and is_non_poly[t]:
       continue
     code = names_3[int(aatype[t])] if int(aatype[t]) < len(names_3) else None
     entry = conformers.get(code)

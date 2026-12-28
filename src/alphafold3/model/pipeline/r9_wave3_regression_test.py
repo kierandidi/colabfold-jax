@@ -127,6 +127,13 @@ def test_w3j02_requantise_blob_dequantises_before_rewriting(tmp_path, target_sch
   np.testing.assert_allclose(deq[('s', 'w')], w, atol=0.05)
   np.testing.assert_allclose(deq[('s', 'b')], b, atol=0.02)
 
+  # In-place requantise reports true pre-overwrite compression ratio (not 1.0).
+  if target_scheme == 'int8':
+    inplace_blob = tmp_path / 'inplace.bin.zst'
+    conv_common.write_records_blob(inplace_blob, [('s', 'w', w)], identifier='test')
+    _, ratio = quantise.requantise_blob(inplace_blob, inplace_blob, 'int8')
+    assert ratio > 1.5
+
 
 # ---------------------------------------------------------------------------
 # W3J-03: msa_server Tar-Slip guard + preserve paired_msa when unpaired set
@@ -354,8 +361,45 @@ def test_w3j09_ofold_msa_paired_only_homodimer_and_monomer():
       ],
   ):
     fi = folding_input.Input(name='paired_only', chains=chains, rng_seeds=[1])
-    feats = ofold_features.featurise(fi, ccd, augment=False, seed=0, return_keys=False)
+    feats = ofold_features.featurise(
+        fi, ccd, augment=False, seed=0, max_msa_depth=3, return_keys=False
+    )
     assert feats['msa_tokens'].shape == (3, 10 * len(chains))
+
+
+@pytest.mark.parametrize('is_homodimer', [False, True])
+def test_w3j09_ofold_msa_both_msas_uses_unpaired_for_monomer_and_homodimer(is_homodimer):
+  ccd = decoded_ccd.get_ccd()
+  u_a3m = '>q\nACDEFGHIKL\n>u1\nACDEFGHIKA\n>u2\nACDEFGHIKC\n'
+  p_a3m = '>q\nACDEFGHIKL\n>p1\nACDEFGHIKW\n>p2\nACDEFGHIKY\n'
+  chains = [
+      folding_input.ProteinChain(
+          id='A', sequence='ACDEFGHIKL', ptms=[], unpaired_msa=u_a3m, paired_msa=p_a3m, templates=[]
+      ),
+  ]
+  if is_homodimer:
+    chains.append(
+        folding_input.ProteinChain(
+            id='B', sequence='ACDEFGHIKL', ptms=[], unpaired_msa=u_a3m, paired_msa=p_a3m, templates=[]
+        )
+    )
+  fi_both = folding_input.Input(name='both_msa', chains=chains, rng_seeds=[1])
+  fi_unpaired_only = folding_input.Input(
+      name='unpaired_only',
+      chains=[
+          folding_input.ProteinChain(
+              id=c.id, sequence=c.sequence, ptms=[], unpaired_msa=u_a3m, paired_msa='', templates=[]
+          )
+          for c in chains
+      ],
+      rng_seeds=[1],
+  )
+  f_both = ofold_features.featurise(fi_both, ccd, augment=False, seed=0, return_keys=False)
+  f_unpaired = ofold_features.featurise(
+      fi_unpaired_only, ccd, augment=False, seed=0, return_keys=False
+  )
+  np.testing.assert_array_equal(f_both['msa_tokens'], f_unpaired['msa_tokens'])
+  np.testing.assert_allclose(f_both['token_features'], f_unpaired['token_features'])
 
 
 def test_w3j09_ofold_project_a3m_symbols_and_max_msa_depth():
@@ -447,14 +491,35 @@ def test_w3j12_converters_bf16_esmc_bare_path_and_bioemu2_default(tmp_path, monk
   assert CONVERTERS['esmc_300m'].keywords == {'tower': 'esmc_300m'}
   assert CONVERTERS['esmc_600m'].keywords == {'tower': 'esmc_600m'}
 
-  # 3. write_records_blob supports bare filenames without FileNotFoundError.
+  # 3. write_records_blob and write_params_blob support bare filenames without FileNotFoundError.
   monkeypatch.chdir(tmp_path)
   out_path = conv_common.write_records_blob('bare.bin.zst', [('s', 'x', np.zeros(4, np.float32))])
   assert (tmp_path / out_path).exists()
+  params_path = conv_common.write_params_blob('', 'bare_params.bin.zst', {'s': {'x': np.zeros(4, np.float32)}})
+  assert (tmp_path / params_path).exists()
 
   # 4. bioemu2 defaults write_shapes=False.
   sig = inspect.signature(bioemu2_conv.convert_bioemu2_weights)
   assert sig.parameters['write_shapes'].default is False
+
+  # 5. ofold.load_state_dict deduplicates equivalent relative shard paths ('a.st' vs './a.st').
+  ckpt_dir = tmp_path / 'ckpt'
+  ckpt_dir.mkdir()
+  (ckpt_dir / 'model.safetensors.index.json').write_text(
+      json.dumps({'weight_map': {'k1': 'a.safetensors', 'k2': './a.safetensors'}})
+  )
+  loaded_paths = []
+
+  def fake_load_file(path):
+    loaded_paths.append(path)
+    return {'k1': np.zeros(2, np.float32), 'k2': np.ones(2, np.float32)}
+
+  fake_st_np = mock.MagicMock(load_file=fake_load_file)
+  fake_st = mock.MagicMock(numpy=fake_st_np)
+  with mock.patch.dict('sys.modules', {'safetensors': fake_st, 'safetensors.numpy': fake_st_np}):
+    sd = ofold_conv.load_state_dict(ckpt_dir)
+  assert len(loaded_paths) == 1
+  assert set(sd) == {'k1', 'k2'}
 
 
 # ---------------------------------------------------------------------------

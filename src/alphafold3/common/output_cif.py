@@ -119,7 +119,7 @@ def finalize_prediction_cif_dict(
     references = [
         dict(block)
         for name, block in cif_dict.parse_multi_data_cif(fold_input.user_ccd).items()
-        if ((block.get('_chem_comp.id') or (name,))[0] in present or name in present)
+        if (any(cid in present for cid in (block.get('_chem_comp.id') or ())) or name in present)
     ]
     for category, id_field in (('_chem_comp.', 'id'), ('_chem_comp_atom.', 'comp_id'),
                                ('_chem_comp_bond.', 'comp_id')):
