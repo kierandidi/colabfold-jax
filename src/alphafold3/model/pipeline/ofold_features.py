@@ -840,15 +840,6 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
   return token, dele, profile, deletion_mean
 
 
-def _class_letter(t):
-  name = TOKENS[int(t)]
-  if not CLASS_MONOMER[int(t)]:
-    return ''
-  if name in ('RNA_X', 'DNA_X'):
-    return 'N'
-  return name.removeprefix('RNA_').removeprefix('DNA_')
-
-
 # --- templates (processor._template_features) ---------------------------------------------
 
 def _template_features(fold_input, chains, chain_kind, token_chain, position, T, ccd=None):

@@ -535,7 +535,8 @@ def _output_chain_asym_ids(batch, pred_structure) -> np.ndarray:
 
 
 def _opendde_confidence(conf, atom_valid, seq_mask, asym_id,
-                        num_plddt_bins, num_pae_bins, num_pde_bins, return_logits=False):
+                        num_plddt_bins, num_pae_bins, num_pde_bins,
+                        return_logits=False, compute_tm=True):
   """OpenDDE's residue-space confidence logits reduced to the outputs every other model reports."""
   n_res, max_atoms = atom_valid.shape
 
@@ -568,24 +569,26 @@ def _opendde_confidence(conf, atom_valid, seq_mask, asym_id,
   full_pde = jnp.sum(
       jax.nn.softmax(pde_logits, -1) * centers(0.0, 32.0, num_pde_bins),
       -1) * pair_mask
-  average_pde = (jnp.sum(full_pde, axis=(-2, -1))
-                 / jnp.maximum(jnp.sum(pair_mask), 1.0))
-
-  tm_global, tm_interface = jax.vmap(
-      lambda probs: confidence_head.tmscore_adjusted_pae(
-          asym_id=asym_id, seq_mask=seq_mask, pair_mask=pair_mask,
-          bin_centers=pae_centers, pae_probs=probs))(pae_probs)
 
   out = {
       'predicted_lddt': predicted_lddt,
       'full_pae': full_pae,
       'full_pde': full_pde,
-      'average_pde': average_pde,
       'predicted_experimentally_resolved': jax.nn.softmax(
           resolved_logits, axis=-1)[..., 1],
-      'tmscore_adjusted_pae_global': tm_global,
-      'tmscore_adjusted_pae_interface': tm_interface,
   }
+  if compute_tm:
+    average_pde = (jnp.sum(full_pde, axis=(-2, -1))
+                   / jnp.maximum(jnp.sum(pair_mask), 1.0))
+    tm_global, tm_interface = jax.vmap(
+        lambda probs: confidence_head.tmscore_adjusted_pae(
+            asym_id=asym_id, seq_mask=seq_mask, pair_mask=pair_mask,
+            bin_centers=pae_centers, pae_probs=probs))(pae_probs)
+    out.update(
+        average_pde=average_pde,
+        tmscore_adjusted_pae_global=tm_global,
+        tmscore_adjusted_pae_interface=tm_interface,
+    )
   if return_logits:
     out.update(predicted_lddt_logits=plddt_logits, predicted_aligned_error_logits=pae_logits,
                predicted_distance_error_logits=pde_logits, experimentally_resolved_logits=resolved_logits)
@@ -1041,7 +1044,10 @@ class Model(hk.Module):
     pair_valid = tok_valid[:, None] & tok_valid[None, :]
     dist_logits = O.distogram(p, z)
     contact = jnp.where(pair_valid, O.contact_probability(dist_logits)[tok[:, None], tok[None, :]], 0.0)
-    distogram_out = {'contact_probs': contact}
+    distogram_out = {
+        'bin_edges': jnp.linspace(2.3125, 21.6875, dist_logits.shape[-1] + 1, dtype=jnp.float32)[1:-1],
+        'contact_probs': contact,
+    }
     if self.config.return_distogram:
       distogram_out['distogram'] = jnp.where(
           pair_valid[..., None], dist_logits[tok[:, None], tok[None, :]], 0.0
@@ -1094,7 +1100,7 @@ class Model(hk.Module):
     conf_out = _opendde_confidence(
         conf, valid, seq_mask=tf.mask * tok_valid, asym_id=tf.asym_id,
         num_plddt_bins=plddt.shape[-1], num_pae_bins=pae.shape[-1], num_pde_bins=pde.shape[-1],
-        return_logits=self.config.return_confidence_logits)
+        return_logits=self.config.return_confidence_logits, compute_tm=False)
     # Compute TM-adjusted PAE and average PDE on native T tokens so multi-atom ligands
     # atomised in AF3's grid do not duplicate rows/columns or inflate d0(L).
     native_mask = f['token_mask']

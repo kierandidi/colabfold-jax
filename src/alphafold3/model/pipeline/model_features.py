@@ -423,16 +423,16 @@ def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=Fa
   atomised = np.array([counts[k] > 1 for k in zip(asym.tolist(),
                                                   resi_all.tolist())])
 
-  is_ligand = (
-      np.asarray(batch['is_ligand']).astype(bool).reshape(-1)
-      if 'is_ligand' in batch
-      else None
-  )
+  is_non_poly = None
+  for key in ('is_ligand', 'is_water'):
+    if key in batch:
+      arr = np.asarray(batch[key]).astype(bool).reshape(-1)
+      is_non_poly = arr if is_non_poly is None else (is_non_poly | arr)
   n_replaced = 0
   for t in range(pos.shape[0]) if tokens is None else tokens:
     if atomised[t]:
       continue
-    if not own_residue_only and is_ligand is not None and is_ligand[t]:
+    if layout is None and is_non_poly is not None and is_non_poly[t]:
       continue
     code = names_3[int(aatype[t])] if int(aatype[t]) < len(names_3) else None
     entry = conformers.get(code)
@@ -3711,8 +3711,12 @@ def cyclic_period(batch, chains=True, fold_input=None):
     period[selected] = len(np.unique(residue_index[selected]))
 
   if chains is True:
-    if 'is_ligand' in batch:
-      is_poly = ~np.asarray(batch['is_ligand']).astype(bool)
+    if 'is_ligand' in batch or 'is_water' in batch:
+      is_poly = np.ones(asym_id.shape, bool)
+      if 'is_ligand' in batch:
+        is_poly &= ~np.asarray(batch['is_ligand']).astype(bool)
+      if 'is_water' in batch:
+        is_poly &= ~np.asarray(batch['is_water']).astype(bool)
     elif all(k in batch for k in ('is_protein', 'is_rna', 'is_dna')):
       is_poly = (
           np.asarray(batch['is_protein']).astype(bool)

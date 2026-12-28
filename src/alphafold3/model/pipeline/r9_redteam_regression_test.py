@@ -229,3 +229,27 @@ def test_j10_cyclic_period_true_does_not_wrap_nonpolymer_ligands():
   is_lig = np.asarray(batch['is_ligand']).astype(bool)
   assert (period[is_prot] == 5).all()
   assert (period[is_lig] == 0).all()
+
+
+@pytest.mark.parametrize('own_residue_only', [False, True])
+def test_j09_j10_water_excluded_from_override_and_cyclic_period(own_residue_only):
+  # HOH has is_ligand=False, is_water=True, aatype=20 ('UNK'), atom 'O'.
+  o_chars = np.zeros((1, 1, 4), np.int32)
+  o_chars[0, 0, 0] = ord('O') - 32
+  orig_pos = np.array([[[0.25, -0.5, 0.75]]], np.float32)
+  batch = {
+      'asym_id': np.array([1], np.int32),
+      'residue_index': np.array([1], np.int32),
+      'aatype': np.array([20], np.int32),
+      'is_ligand': np.array([0], np.int32),
+      'is_water': np.array([1], np.int32),
+      'ref_pos': orig_pos.copy(),
+      'ref_mask': np.array([[1]], np.int32),
+      'ref_atom_name_chars': o_chars,
+  }
+  model_features._override_ref_conformers(
+      batch, chai1_conformers.as_conformers(), own_residue_only=own_residue_only
+  )
+  np.testing.assert_allclose(batch['ref_pos'], orig_pos, atol=1e-6)
+  model_features.cyclic_period(batch, chains=True)
+  assert int(batch['cyclic_period'][0]) == 0

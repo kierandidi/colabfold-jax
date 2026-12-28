@@ -92,16 +92,24 @@ def map_ofold(sd):
 def load_state_dict(checkpoint_dir):
   """Every tensor of the sharded safetensors checkpoint, as numpy."""
   from safetensors.numpy import load_file
-  checkpoint_dir = os.path.realpath(os.path.expanduser(str(checkpoint_dir)))
-  with open(os.path.join(checkpoint_dir, 'model.safetensors.index.json')) as fh:
-    shards = sorted(set(json.load(fh)['weight_map'].values()))
+  abs_dir = os.path.abspath(os.path.expanduser(str(checkpoint_dir)))
+  with open(os.path.join(abs_dir, 'model.safetensors.index.json')) as fh:
+    raw_shards = json.load(fh)['weight_map'].values()
+  seen = set()
+  shards = []
+  for shard in raw_shards:
+    if not isinstance(shard, str) or not shard or os.path.isabs(shard):
+      raise ValueError(f'OFold checkpoint shard path must be relative: {shard!r}')
+    shard_path = os.path.abspath(os.path.join(abs_dir, shard))
+    if os.path.commonpath([abs_dir, shard_path]) != abs_dir or shard_path == abs_dir:
+      raise ValueError(f'OFold checkpoint shard escapes checkpoint_dir: {shard!r}')
+    if shard not in seen:
+      seen.add(shard)
+      shards.append(shard)
+  shards.sort()
   sd = {}
   for shard in shards:
-    if not isinstance(shard, str) or os.path.isabs(shard):
-      raise ValueError(f'OFold checkpoint shard path must be relative: {shard!r}')
-    shard_path = os.path.realpath(os.path.join(checkpoint_dir, shard))
-    if os.path.commonpath([checkpoint_dir, shard_path]) != checkpoint_dir:
-      raise ValueError(f'OFold checkpoint shard escapes checkpoint_dir: {shard!r}')
+    shard_path = os.path.abspath(os.path.join(abs_dir, shard))
     for k, v in load_file(shard_path).items():
       if k in sd:
         raise ValueError(f'{k} appears in two shards')

@@ -462,6 +462,8 @@ def test_j04_ofold_confidence_bridge_embeddings_distogram_and_trajectory():
   assert 'single_embeddings' in result
   assert 'pair_embeddings' in result
   assert 'distogram' in result['distogram']
+  assert 'bin_edges' in result['distogram']
+  assert result['distogram']['bin_edges'].shape == (63,)
   assert result['single_embeddings'][:num_af3].shape == (num_af3, 8)
   assert result['pair_embeddings'][:num_af3, :num_af3].shape == (num_af3, num_af3, 4)
   assert result['distogram']['distogram'][:num_af3, :num_af3].shape == (num_af3, num_af3, 64)
@@ -539,8 +541,19 @@ def test_j06_model_residue_numbering_and_crop_gap_leaving_atoms():
   assert ('A', 9, 'OXT') in keys
 
 
-@pytest.mark.parametrize('bad_shard', ['../escape.safetensors', '/tmp/escape.safetensors'])
-def test_j06_converter_rejects_shard_path_traversal(tmp_path, bad_shard, monkeypatch):
+@pytest.mark.parametrize(
+    'weight_map',
+    [
+        {'a.weight': '../escape.safetensors'},
+        {'a.weight': '/tmp/escape.safetensors'},
+        {'a.weight': ''},
+        {'a.weight': '.'},
+        {'a.weight': './'},
+        {'a.weight': 'ok.safetensors', 'b.weight': 123},
+        {'a.weight': None},
+    ],
+)
+def test_j06_converter_rejects_shard_path_traversal(tmp_path, weight_map, monkeypatch):
   import sys
   import types
   from converters import ofold as ofold_conv
@@ -553,31 +566,33 @@ def test_j06_converter_rejects_shard_path_traversal(tmp_path, bad_shard, monkeyp
 
   ckpt = tmp_path / 'ckpt'
   ckpt.mkdir()
-  (ckpt / 'model.safetensors.index.json').write_text(
-      json.dumps({'weight_map': {'a.weight': bad_shard}})
-  )
+  (ckpt / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weight_map}))
   with pytest.raises(ValueError, match='shard'):
     ofold_conv.load_state_dict(ckpt)
 
 
-def test_j06_converter_rejects_escaping_symlink_shard(tmp_path, monkeypatch):
+def test_j06_converter_accepts_hf_hub_snapshot_blob_symlinks(tmp_path, monkeypatch):
   import sys
   import types
   from converters import ofold as ofold_conv
 
+  loaded = []
   fake_st = types.ModuleType('safetensors')
   fake_st_np = types.ModuleType('safetensors.numpy')
-  fake_st_np.load_file = lambda path: {'leaked': np.zeros(1)}
+  fake_st_np.load_file = lambda path: (loaded.append(path), {'a.weight': np.ones(2, np.float32)})[1]
   monkeypatch.setitem(sys.modules, 'safetensors', fake_st)
   monkeypatch.setitem(sys.modules, 'safetensors.numpy', fake_st_np)
 
-  outside = tmp_path / 'outside.safetensors'
-  outside.write_bytes(b'')
-  ckpt = tmp_path / 'ckpt'
-  ckpt.mkdir()
-  os.symlink(outside, ckpt / 'link.safetensors')
-  (ckpt / 'model.safetensors.index.json').write_text(
-      json.dumps({'weight_map': {'a.weight': 'link.safetensors'}})
+  blobs = tmp_path / 'blobs'
+  blobs.mkdir()
+  blob = blobs / ('a' * 64)
+  blob.write_bytes(b'')
+  snap = tmp_path / 'snapshots' / 'rev1'
+  snap.mkdir(parents=True)
+  os.symlink(os.path.relpath(blob, snap), snap / 'model-00001.safetensors')
+  (snap / 'model.safetensors.index.json').write_text(
+      json.dumps({'weight_map': {'a.weight': 'model-00001.safetensors'}})
   )
-  with pytest.raises(ValueError, match='shard'):
-    ofold_conv.load_state_dict(ckpt)
+  sd = ofold_conv.load_state_dict(snap)
+  assert 'a.weight' in sd
+  assert loaded == [str(snap / 'model-00001.safetensors')]
