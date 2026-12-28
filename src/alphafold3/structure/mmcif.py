@@ -105,7 +105,37 @@ def str_id_to_int_id(str_id: str) -> int:
   return output
 
 
-_NONLOWER_DATA_RE = re.compile(r'(?m)^[ \t]*(?!data_)(?i:data_)')
+_NONLOWER_DATA_STR_RE = re.compile(
+    r'(?m)(?:^[ \t]+(?i:data_)|^(?!data_)(?i:data_))'
+)
+_NONLOWER_DATA_BYTES_RE = re.compile(
+    rb'(?m)(?:^[ \t]+(?i:data_)|^(?!data_)(?i:data_))'
+)
+_MULTILINE_BLOCK_STR_RE = re.compile(
+    r'(?m)^;[^\n]*(?:\n(?!;)[^\n]*)*\n;([^\n]*)'
+)
+_MULTILINE_BLOCK_BYTES_RE = re.compile(
+    rb'(?m)^;[^\n]*(?:\n(?!;)[^\n]*)*\n;([^\n]*)'
+)
+
+
+def _has_closing_semicolon_trailing(cif_text: str | bytes) -> bool:
+  """Returns True if any multiline `;...;` block has trailing tokens on its closing `;` line."""
+  if isinstance(cif_text, bytes):
+    if b'\n;' not in cif_text:
+      return False
+    for m in _MULTILINE_BLOCK_BYTES_RE.finditer(cif_text):
+      trailing = m.group(1).strip()
+      if trailing and not trailing.startswith(b'#'):
+        return True
+    return False
+  if '\n;' not in cif_text:
+    return False
+  for m in _MULTILINE_BLOCK_STR_RE.finditer(cif_text):
+    trailing = m.group(1).strip()
+    if trailing and not trailing.startswith('#'):
+      return True
+  return False
 
 
 def _normalize_cif_text(
@@ -113,14 +143,26 @@ def _normalize_cif_text(
 ) -> str | bytes:
   """Normalizes case-insensitive `data_` headers and closing `;` trailing tokens."""
   is_bytes = isinstance(cif_text, bytes)
-  text = cif_text.decode('latin-1') if is_bytes else cif_text
+  needs_strip = (
+      strip_leading_comments
+      and bool(cif_text)
+      and not cif_text.startswith(b'data_' if is_bytes else 'data_')
+  )
+  nonlower_re = _NONLOWER_DATA_BYTES_RE if is_bytes else _NONLOWER_DATA_STR_RE
   if (
-      not strip_leading_comments
-      and ';' not in text
-      and _NONLOWER_DATA_RE.search(text) is None
+      not needs_strip
+      and nonlower_re.search(cif_text) is None
+      and not _has_closing_semicolon_trailing(cif_text)
   ):
     return cif_text
-  lines = text.splitlines()
+  text = cif_text.decode('latin-1') if is_bytes else cif_text
+  has_trailing_nl = text.endswith('\n')
+  raw_lines = (
+      text[:-1].split('\n')
+      if has_trailing_nl
+      else (text.split('\n') if text else [])
+  )
+  lines = [line[:-1] if line.endswith('\r') else line for line in raw_lines]
   if strip_leading_comments:
     start = 0
     while start < len(lines):
@@ -130,6 +172,10 @@ def _normalize_cif_text(
       else:
         break
     lines = lines[start:]
+    if not lines:
+      # Comment/whitespace-only non-empty input: pass through unchanged so
+      # parse_multi_data_cif raises consistently with or without trailing '\n'.
+      return cif_text
   out: list[str] = []
   in_multiline = False
   for line in lines:
@@ -155,7 +201,7 @@ def _normalize_cif_text(
         else:
           out.append(line)
   normalized = '\n'.join(out)
-  if text.endswith('\n'):
+  if out and has_trailing_nl:
     normalized += '\n'
   return normalized.encode('latin-1') if is_bytes else normalized
 

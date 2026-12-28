@@ -190,6 +190,12 @@ def parse_user_ccd(user_ccd: str) -> dict[str, cif_dict.CifDict]:
   blocks = mmcif_lib.parse_multi_data_cif(user_ccd)
   resolved: dict[str, cif_dict.CifDict] = {}
   for block_name, block in blocks.items():
+    if (
+        len(blocks) > 1
+        and block_name.lower() == 'comp_list'
+        and '_chem_comp_atom.atom_id' not in block
+    ):
+      continue
     comp_ids = block.get('_chem_comp.id')
     if (
         comp_ids
@@ -199,6 +205,8 @@ def parse_user_ccd(user_ccd: str) -> dict[str, cif_dict.CifDict]:
       key = comp_ids[0]
     else:
       key = block_name
+    if key in resolved:
+      raise ValueError(f'Duplicate component ID {key!r} in user CCD.')
     resolved[key] = block
   return resolved
 

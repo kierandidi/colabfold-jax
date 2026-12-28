@@ -171,7 +171,8 @@ def dot_product_attention(q, k, v, *, mask=None, bias=None, implementation=None,
         elif padk and not bk:
           mask = mask & (jnp.arange(K + padk) < K)
       elif padk and not bk:
-        mask = jnp.arange(K + padk) < K
+        mask = (jnp.arange(K + padk) < K).reshape(
+            (1,) * (q.ndim - 1) + (K + padk,))
       out = tokamax.dot_product_attention(
           q, k, v, mask=mask, bias=bias, implementation=implementation, scale=scale)
       return out[..., :Q, :, :]

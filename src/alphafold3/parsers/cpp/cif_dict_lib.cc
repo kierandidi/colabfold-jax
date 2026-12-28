@@ -773,7 +773,7 @@ absl::StatusOr<absl::flat_hash_map<std::string, CifDict>> ParseMultiDataCifDict(
       if (!line.empty() && line[0] == ';') {
         in_multiline = false;
       }
-    } else if (!line.empty() && line[0] == ';') {
+    } else if (!block_starts.empty() && !line.empty() && line[0] == ';') {
       in_multiline = true;
     } else {
       absl::string_view trimmed = absl::StripLeadingAsciiWhitespace(line);

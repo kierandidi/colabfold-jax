@@ -60,7 +60,13 @@ def _ref_attention(q, k, v, *, mask=None, bias=None, scale=None):
 
 @pytest.mark.parametrize(
     'case',
-    ['unmasked_odd', 'key_broadcast_bias', 'mask_2d_odd', 'fp16_bias'],
+    [
+        'unmasked_odd_4d',
+        'unmasked_odd_3d',
+        'key_broadcast_bias',
+        'mask_2d_odd',
+        'fp16_bias',
+    ],
 )
 def test_w5j01_cudnn_attention_odd_padding(case: str) -> None:
   captured: dict[str, object] = {}
@@ -73,9 +79,10 @@ def test_w5j01_cudnn_attention_odd_padding(case: str) -> None:
 
   rng = np.random.default_rng(7)
   dtype = jnp.float16 if case == 'fp16_bias' else jnp.bfloat16
-  q = jnp.asarray(rng.normal(-2.0, 0.5, (1, 5, 4, 16)), dtype=dtype)
-  k = jnp.asarray(rng.normal(2.0, 0.5, (1, 5, 4, 16)), dtype=dtype)
-  v = jnp.asarray(np.full((1, 5, 4, 16), 5.0), dtype=dtype)
+  shape = (5, 4, 16) if case == 'unmasked_odd_3d' else (1, 5, 4, 16)
+  q = jnp.asarray(rng.normal(-2.0, 0.5, shape), dtype=dtype)
+  k = jnp.asarray(rng.normal(2.0, 0.5, shape), dtype=dtype)
+  v = jnp.asarray(np.full(shape, 5.0), dtype=dtype)
 
   mask = None
   bias = None
@@ -99,6 +106,8 @@ def test_w5j01_cudnn_attention_odd_padding(case: str) -> None:
       np.asarray(expected, dtype=np.float32),
       atol=2e-2,
   )
+  if captured['mask'] is not None:
+    assert captured['mask'].ndim == q.ndim
   if case == 'fp16_bias':
     padded_bias = np.asarray(captured['bias'], dtype=np.float32)
     assert np.all(np.isfinite(padded_bias))
@@ -342,8 +351,26 @@ def test_w5j06_bioassemblies_hardening() -> None:
   assert len(transforms) == 1
   assert transforms[0].chain_ids == ['A', 'B']
 
-  empty_renamed = bio.rename_label_asym_ids({}, present_chains=set())
-  assert empty_renamed.get_transforms('1') == []
+  # Partial assembly drop round-trips cleanly via to_mmcif_dict -> from_mmcif.
+  bio_two = bioassemblies.BioassemblyData.from_mmcif(
+      _make_bio_cif(('A,B', 'C'), assembly_ids=['1', '2'])
+  )
+  renamed_partial = bio_two.rename_label_asym_ids({}, present_chains={'A', 'B'})
+  assert list(renamed_partial.assembly_ids) == ['1']
+  rt_partial = bioassemblies.BioassemblyData.from_mmcif(
+      mmcif.Mmcif({'data_': ['test'], **renamed_partial.to_mmcif_dict()})
+  )
+  assert list(rt_partial.assembly_ids) == ['1']
+  assert rt_partial.get_transforms('1')[0].chain_ids == ['A', 'B']
+
+  # Dropping all chains drops all assemblies cleanly and emits an empty mmCIF dict.
+  empty_renamed = bio_two.rename_label_asym_ids({}, present_chains=set())
+  assert list(empty_renamed.assembly_ids) == []
+  assert empty_renamed.to_mmcif_dict() == {}
+  with pytest.raises(bioassemblies.MissingBioassemblyDataError):
+    bioassemblies.BioassemblyData.from_mmcif(
+        mmcif.Mmcif({'data_': ['test'], **empty_renamed.to_mmcif_dict()})
+    )
 
   for cid in ('A1', '1', 'a'):
     bio_cid = bioassemblies.BioassemblyData.from_mmcif(_make_bio_cif((cid,)))
@@ -354,7 +381,7 @@ def test_w5j06_bioassemblies_hardening() -> None:
     bioassemblies.BioassemblyData.from_mmcif(_make_bio_cif(oper_mat_11='?'))
 
   bio_num = bioassemblies.BioassemblyData.from_mmcif(
-      _make_bio_cif(('A', 'B'), assembly_ids=['10', '2'])
+      _make_bio_cif(('A', 'B', 'C'), assembly_ids=['10', '2', '²'])
   )
   assert bio_num.get_default_assembly_id() == '2'
 
@@ -520,6 +547,34 @@ def test_w5p03_user_ccd_block_name_and_case_insensitive_data(header: str) -> Non
   assert 'MYL' in finalized.get('_chem_comp.id', ())
 
 
+def test_w5p03_user_ccd_comp_list_and_duplicate_id() -> None:
+  # CCP4/Refmac data_comp_list summary block is skipped without colliding with data_comp_MYL.
+  refmac_cif = (
+      'data_comp_list\n'
+      'loop_\n'
+      '_chem_comp.id\n'
+      'MYL\n'
+      'data_comp_MYL\n'
+      '_chem_comp.id MYL\n'
+      '_chem_comp_atom.atom_id C1\n'
+  )
+  parsed = chemical_components.parse_user_ccd(refmac_cif)
+  assert set(parsed) == {'MYL'}
+  assert parsed['MYL']['_chem_comp_atom.atom_id'] == ['C1']
+
+  # True duplicate _chem_comp.id raises ValueError deterministically.
+  dup_cif = (
+      'data_MYL\n'
+      '_chem_comp.id MYL\n'
+      '_chem_comp_atom.atom_id C1\n'
+      'data_comp_MYL\n'
+      '_chem_comp.id MYL\n'
+      '_chem_comp_atom.atom_id C2\n'
+  )
+  with pytest.raises(ValueError, match='Duplicate component ID'):
+    chemical_components.parse_user_ccd(dup_cif)
+
+
 def test_w5p11_mmcif_uppercase_data_and_semicolon_trailing_token() -> None:
   single = mmcif.from_string(
       'DATA_UPPER\nloop_\n_a.x\n_a.y\n;hello\nworld\n; trailing_tok\n'
@@ -534,6 +589,34 @@ def test_w5p11_mmcif_uppercase_data_and_semicolon_trailing_token() -> None:
   assert set(multi) == {'ONE', 'TWO'}
   assert multi['ONE']['_a.b'] == ['1']
   assert multi['TWO']['_a.b'] == ['2']
+
+  # UTF-8 bytes containing U+0085 byte (\xc3\x85 = 'Å') must not be split on NEL,
+  # both on the fast path (standard multiline) and slow path (uppercase DATA_ + trailing ;).
+  fast_bytes = (
+      b'data_1abc\n'
+      b'_citation.title "Structure at 2.5 \xc3\x85 resolution"\n'
+      b'_seq\n;ACDE\n;\n'
+  )
+  assert mmcif._normalize_cif_text(fast_bytes) is fast_bytes
+  parsed_fast = mmcif.from_string(fast_bytes)
+  assert parsed_fast['_citation.title'] == ['Structure at 2.5 Å resolution']
+  assert parsed_fast['_seq'] == ['ACDE']
+
+  slow_bytes = (
+      b'DATA_1abc\n'
+      b'_citation.title "Structure at 2.5 \xc3\x85 resolution"\n'
+      b'loop_\n_a.x\n_a.y\n;ACDE\n; trailing\n'
+  )
+  parsed_slow = mmcif.from_string(slow_bytes)
+  assert parsed_slow.get_data_name() == '1abc'
+  assert parsed_slow['_citation.title'] == ['Structure at 2.5 Å resolution']
+  assert parsed_slow['_a.x'] == ['ACDE']
+  assert parsed_slow['_a.y'] == ['trailing']
+
+  # Comment-only input behaves consistently with and without a trailing newline.
+  for comment_only in ('# comment only', '# comment only\n'):
+    with pytest.raises(ValueError, match="must start with 'data_'"):
+      mmcif.parse_multi_data_cif(comment_only)
 
 
 # ---------------------------------------------------------------------------

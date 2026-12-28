@@ -3540,7 +3540,6 @@ def _rdkit_bond_orders(batch, fold_input):
   and a component from the job's userCCD, a metal complex or one RDKit cannot sanitise keeps the CCD's flags. A SMILES
   ligand is typed from its own mol afterwards (_boltz_smiles_atom_names)."""
   from alphafold3.constants import chemical_components
-  from alphafold3.cpp import cif_dict
   from alphafold3.model import features
   key = 'tokens_to_ligand_ligand_bonds:gather_idxs'
   layout = batch.get('token_atoms_layout')

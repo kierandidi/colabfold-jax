@@ -231,7 +231,11 @@ class BioassemblyData:
     # method should be updated.
     return min(
         self._assembly_ids,
-        key=lambda aid: (0, int(aid), aid) if aid.isdigit() else (1, 0, aid),
+        key=lambda aid: (
+            (0, int(aid), aid)
+            if (aid.isascii() and aid.isdigit())
+            else (1, 0, aid)
+        ),
     )
 
   def get_assembly_info(self, assembly_id: str) -> Mapping[str, str]:
@@ -307,6 +311,8 @@ class BioassemblyData:
 
   def to_mmcif_dict(self) -> Mapping[str, Sequence[str]]:
     """Returns the bioassembly data as a dict suitable for `mmcif.Mmcif`."""
+    if not self._assembly_ids:
+      return {}
     mmcif_dict = {}
     for assembly_id in self._assembly_ids:
       for column, val in self._pdbx_struct_assembly[assembly_id].items():
@@ -341,10 +347,12 @@ class BioassemblyData:
       ValueError: If any two previously distinct chains do not have unique names
           anymore after the rename.
     """
-    new_pdbx_struct_assembly_gen = copy.deepcopy(self._pdbx_struct_assembly_gen)
-    for assembly_id, rows in new_pdbx_struct_assembly_gen.items():
+    new_pdbx_struct_assembly_gen = {}
+    new_pdbx_struct_assembly = {}
+    new_assembly_ids = []
+    for assembly_id in self._assembly_ids:
       kept_rows = []
-      for row in rows:
+      for row in copy.deepcopy(self._pdbx_struct_assembly_gen[assembly_id]):
         old_asym_ids = [
             c for c in row['_pdbx_struct_assembly_gen.asym_id_list'].split(',')
             if c
@@ -363,12 +371,17 @@ class BioassemblyData:
           continue
         row['_pdbx_struct_assembly_gen.asym_id_list'] = ','.join(new_asym_ids)  # pyrefly: ignore[unsupported-operation]
         kept_rows.append(row)
-      new_pdbx_struct_assembly_gen[assembly_id] = kept_rows
+      if kept_rows:
+        new_assembly_ids.append(assembly_id)
+        new_pdbx_struct_assembly[assembly_id] = copy.deepcopy(
+            self._pdbx_struct_assembly[assembly_id]
+        )
+        new_pdbx_struct_assembly_gen[assembly_id] = kept_rows
 
     return BioassemblyData(  # pyrefly: ignore[bad-return]
-        pdbx_struct_assembly=copy.deepcopy(self._pdbx_struct_assembly),
+        pdbx_struct_assembly=new_pdbx_struct_assembly,
         pdbx_struct_assembly_gen=new_pdbx_struct_assembly_gen,
         pdbx_struct_oper_list=copy.deepcopy(self._pdbx_struct_oper_list),
-        assembly_ids=copy.deepcopy(self._assembly_ids),
+        assembly_ids=new_assembly_ids,
         oper_ids=copy.deepcopy(self._oper_ids),
     )
