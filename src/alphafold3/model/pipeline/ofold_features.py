@@ -223,14 +223,15 @@ def _floats(values):
   return np.array(out, np.float64)
 
 
-def _reference(d, n_all):
-  """definitions._draft: the first conformer kind every atom states in full."""
+def _reference(d, n_all, keep=None):
+  """definitions._draft: the first conformer kind every kept atom states in full."""
+  idx = np.flatnonzero(keep) if keep is not None else np.arange(n_all)
   for field in ('pdbx_model_Cartn_%s_ideal', 'model_Cartn_%s'):
     cols = [d.get('_chem_comp_atom.' + field % c) for c in 'xyz']
     if any(c is None or len(c) != n_all for c in cols):
       continue
-    xyz = [_floats(c) for c in cols]
-    if any(c is None for c in xyz):
+    xyz = [_floats([c[i] for i in idx]) for c in cols]
+    if any(c is None or not np.all(np.isfinite(c)) for c in xyz):
       continue
     return np.stack(xyz, 1)
   return None
@@ -243,7 +244,7 @@ def embed_component(code, d, keep, seed):
   in the vendor's coordinates through `REFERENCE_OVERRIDES`."""
   raise NotImplementedError(
       f'OFold: CCD component {code} states no ideal or model coordinates, and embedding a '
-      'conformer for it is not ported; supply it as SMILES or add coordinates to a user CCD')
+      'conformer for it is not ported; add coordinates to a user CCD')
 
 
 # {(chain id, residue index 0-based): (n, 3) array}: reference coordinates to use instead
@@ -326,14 +327,14 @@ def build_component(ccd, code, chain_monomer, drop_at=()):
       drop[j] = True
       stack.extend(k for k in nbr[j] if leaving[k] and not drop[k])
   keep = (z != 1) & ~drop
-  ref = _reference(d, len(names))
+  ref = _reference(d, len(names), keep)
   charge = np.array([0.0 if q in ('?', '.') else float(q) for q in d['_chem_comp_atom.charge']])
   new = np.full(len(names), -1)
   new[keep] = np.arange(keep.sum())
   bonds = [(int(new[a]), int(new[b])) for a, b in pairs if keep[a] and keep[b]]
   monomer, token, encoding = token_class(code, d, chain_monomer)
   return Component(code=code, names=[n for n, k in zip(names, keep) if k], element=z[keep],
-                   charge=charge[keep], ref=None if ref is None else ref[keep], bonds=bonds,
+                   charge=charge[keep], ref=ref, bonds=bonds,
                    monomer=monomer, token=token, encoding=encoding), d, keep
 
 
@@ -665,8 +666,9 @@ def featurise(fold_input, ccd, *, augment=True, seed=0, max_msa_depth=MAX_MSA_DE
 
 def _project_a3m(row, is_query):
   row = row.replace('.', '')
-  codes = np.frombuffer(row.encode('ascii'), np.uint8)
-  emitted = np.flatnonzero(codes <= ord('Z'))
+  codes = np.frombuffer(row.encode('ascii', 'replace'), np.uint8)
+  is_ins = (codes >= ord('a')) & (codes <= ord('z'))
+  emitted = np.flatnonzero(~is_ins)
   if is_query and len(emitted) != len(codes):
     raise ValueError('OFold: an A3M query row carries insertions')
   return codes[emitted].tobytes().decode('ascii'), (np.diff(emitted, prepend=-1) - 1).astype(np.int64)
@@ -726,6 +728,9 @@ def _unique_rows(rows, exclude=()):
 
 def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res, token_comp,
                   token_class_, max_rows):
+  if max_rows is None or int(max_rows) < 1:
+    raise ValueError(f'OFold: max_msa_depth must be >= 1, got {max_rows!r}')
+  max_rows = int(max_rows)
   T = len(token_comp)
   token_chain = comp_chain[token_comp]
   position = comp_res[token_comp]
@@ -769,7 +774,7 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
     protein = np.array([monomer[c] == PROTEIN for c in cols])
     queries = [pools[c]['query'] for c in cols]
     block = [np.zeros(len(cols), np.int64)]
-    if len({q for q, p in zip(queries, protein) if p}) >= 2:
+    if any(len(pools[c]['pseqs']) > 1 for j, c in enumerate(cols) if protein[j]):
       # paired rows, lined up by index (the input's pairedMsa); a cell whose row is all gap is absent
       depth = max(len(pools[c]['pseqs']) for c in cols)
       for k in range(1, depth):
