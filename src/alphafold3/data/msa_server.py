@@ -11,12 +11,12 @@ colabfold_msa_server.py.
 from __future__ import annotations
 
 import dataclasses
+import io
 import logging
 import random
 import tarfile
-import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 logger = logging.getLogger(__name__)
 
@@ -120,58 +120,76 @@ def _query_server(
     else:
         raise RuntimeError('MSA result download failed after 5 retries')
 
-    # Extract into a temp dir and parse a3m blocks
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        with tarfile.open(fileobj=io.BytesIO(r.content)) as tf:
-            tf.extractall(tmp)
+    # Safely read only expected regular files directly in memory (no extractall).
+    wanted_files: list[str] = []
+    if template_hits is not None and not use_pairing:
+        wanted_files.append('pdb70.m8')
+    if use_pairing:
+        a3m_names = ['pair.a3m']
+    else:
+        a3m_names = ['uniref.a3m']
+        if use_env:
+            a3m_names.append('bfd.mgnify30.metaeuk30.smag30.a3m')
+    wanted_files.extend(a3m_names)
 
-        if template_hits is not None and not use_pairing and (tmp / 'pdb70.m8').exists():
-            by_id = {101 + i: seq for i, seq in enumerate(unique_seqs)}
-            for line in (tmp / 'pdb70.m8').read_text().splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) in by_id:
-                    template_hits.setdefault(by_id[int(parts[0])], []).append(parts[1])
-
-        if use_pairing:
-            a3m_files = [tmp / 'pair.a3m']
-        else:
-            a3m_files = [tmp / 'uniref.a3m']
-            if use_env:
-                env_f = tmp / 'bfd.mgnify30.metaeuk30.smag30.a3m'
-                if env_f.exists():
-                    a3m_files.append(env_f)
-
-        blocks: dict[int, list[str]] = {}
-        for a3m_file in a3m_files:
-            if not a3m_file.exists():
+    wanted_set = set(wanted_files)
+    extracted_files: dict[str, str] = {}
+    with tarfile.open(fileobj=io.BytesIO(r.content)) as tf:
+        for member in tf.getmembers():
+            posix = PurePosixPath(member.name)
+            if (
+                member.name.startswith('/')
+                or '..' in posix.parts
+                or member.issym()
+                or member.islnk()
+            ):
+                raise ValueError(f'Unsafe tar archive member: {member.name!r}')
+            if not member.isfile():
                 continue
-            # ColabFold separates per-query blocks with \x00 bytes.
-            # Split on \x00 first so hits from one query never bleed into another.
-            for raw_block in a3m_file.read_text().split('\x00'):
-                raw_block = raw_block.strip()
-                if not raw_block:
-                    continue
-                # Append \n so the last line always terminates; without this,
-                # the last sequence in the block has no trailing newline and
-                # the next block's header gets concatenated onto it when we
-                # join blocks from multiple files.
-                lines = (raw_block + '\n').splitlines(keepends=True)
-                first = lines[0].strip() if lines else ''
-                if not first.startswith('>'):
-                    continue
-                try:
-                    m = int(first[1:])
-                except ValueError:
-                    continue
-                if m not in blocks:
-                    blocks[m] = list(lines)
-                else:
-                    # Merge hits from additional files (e.g. bfd after uniref).
-                    # Skip the ">M" header (lines[0]) AND the query sequence
-                    # (lines[1]) — a bare sequence line with no preceding header
-                    # would be concatenated onto the previous hit by AF3's parser.
-                    blocks[m].extend(lines[2:])
+            norm_name = posix.as_posix()
+            if norm_name in wanted_set and norm_name not in extracted_files:
+                fh = tf.extractfile(member)
+                if fh is not None:
+                    extracted_files[norm_name] = fh.read().decode('utf-8')
+
+    if template_hits is not None and not use_pairing and 'pdb70.m8' in extracted_files:
+        by_id = {101 + i: seq for i, seq in enumerate(unique_seqs)}
+        for line in extracted_files['pdb70.m8'].splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) in by_id:
+                template_hits.setdefault(by_id[int(parts[0])], []).append(parts[1])
+
+    blocks: dict[int, list[str]] = {}
+    for a3m_name in a3m_names:
+        a3m_text = extracted_files.get(a3m_name)
+        if a3m_text is None:
+            continue
+        # ColabFold separates per-query blocks with \x00 bytes.
+        # Split on \x00 first so hits from one query never bleed into another.
+        for raw_block in a3m_text.split('\x00'):
+            raw_block = raw_block.strip()
+            if not raw_block:
+                continue
+            # Append \n so the last line always terminates; without this,
+            # the last sequence in the block has no trailing newline and
+            # the next block's header gets concatenated onto it when we
+            # join blocks from multiple files.
+            lines = (raw_block + '\n').splitlines(keepends=True)
+            first = lines[0].strip() if lines else ''
+            if not first.startswith('>'):
+                continue
+            try:
+                m = int(first[1:])
+            except ValueError:
+                continue
+            if m not in blocks:
+                blocks[m] = list(lines)
+            else:
+                # Merge hits from additional files (e.g. bfd after uniref).
+                # Skip the ">M" header (lines[0]) AND the query sequence
+                # (lines[1]) — a bare sequence line with no preceding header
+                # would be concatenated onto the previous hit by AF3's parser.
+                blocks[m].extend(lines[2:])
 
     return [''.join(blocks.get(m, [])) for m in m_ids]
 
@@ -252,7 +270,7 @@ def fill_missing_msas(
             ' (ColabFold does not support RNA).'
         )
 
-    if not protein_seqs_needing_msa and not rna_needing_stub:
+    if not protein_seqs_needing_msa and not unique_protein_seqs and not rna_needing_stub:
         return fold_input
 
     new_chains = []
@@ -311,8 +329,13 @@ def fetch_template(
     entry = target.split('_')[0].lower()
     with tarfile.open(fileobj=io.BytesIO(r.content), mode='r:gz') as tf:
         for member in tf.getmembers():
-            if member.name.split('/')[-1].lower() == f'{entry}.cif':
-                return tf.extractfile(member).read().decode()
+            posix = PurePosixPath(member.name)
+            if member.name.startswith('/') or '..' in posix.parts or member.issym() or member.islnk():
+                raise ValueError(f'Unsafe template tar member: {member.name!r}')
+            if member.isfile() and posix.name.lower() == f'{entry}.cif':
+                fh = tf.extractfile(member)
+                if fh is not None:
+                    return fh.read().decode()
     raise RuntimeError(f'no structure came back for the template hit {target}')
 
 

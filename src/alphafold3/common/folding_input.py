@@ -1177,6 +1177,9 @@ class Input:
   crosslinks: Sequence[tuple[str, tuple[str, int], tuple[str, int]]] = ()
 
   def __post_init__(self):
+    if not self.chains:
+      raise ValueError('Input must have at least one chain.')
+
     if not self.rng_seeds:
       raise ValueError('Input must have at least one RNG seed.')
 
@@ -1185,10 +1188,12 @@ class Input:
           f'RNG seeds must be 32-bit unsigned integers, got {self.rng_seeds}'
       )
 
-    if not self.name.strip() or not self.sanitised_name():
+    sanitised = self.sanitised_name()
+    if not self.name.strip() or not sanitised or all(c == '.' for c in sanitised):
       raise ValueError(
           'Input name must be non-empty and contain at least one valid'
-          ' character (letters, numbers, dots, dashes, underscores).'
+          ' character (letters, numbers, dots, dashes, underscores), and'
+          ' must not consist only of dots.'
       )
 
     chain_ids = [c.id for c in self.chains]
@@ -1216,6 +1221,23 @@ class Input:
         object.__setattr__(self, field, {
             chain: tuple(ids) for chain, ids in numbering.items()
         })
+    if self.model_residue_numbering is not None:
+      if self.residue_numbering is None:
+        raise ValueError(
+            'model_residue_numbering requires residue_numbering to be set.'
+        )
+      for chain, numbers in self.model_residue_numbering.items():
+        if chain not in self.residue_numbering:
+          raise ValueError(
+              f'model_residue_numbering chain {chain!r} missing from'
+              ' residue_numbering.'
+          )
+        if len(numbers) != len(self.residue_numbering[chain]):
+          raise ValueError(
+              f'model_residue_numbering length ({len(numbers)}) for chain'
+              f' {chain!r} does not match residue_numbering'
+              f' ({len(self.residue_numbering[chain])}).'
+          )
     object.__setattr__(self, '_model_residue_ids', {
         (chain, authored): model
         for chain, numbers in (self.model_residue_numbering or {}).items()
@@ -1242,6 +1264,8 @@ class Input:
     def _check(tok, what):
       if tok[0] not in lengths:
         raise ValueError(f'{what}: no chain {tok[0]!r} in the input')
+      if isinstance(tok[1], bool) or not isinstance(tok[1], int) or tok[1] < 1:
+        raise ValueError(f'{what}: residue {tok[1]!r} must be a positive 1-based integer')
       n = lengths[tok[0]]
       if n is not None and tok[1] > n:
         raise ValueError(f'{what}: residue {tok[1]} is beyond chain {tok[0]!r} ({n} residues)')
@@ -1259,6 +1283,15 @@ class Input:
           self.user_ccd
       ).items():
         _validate_user_ccd_keys(component_cif.keys(), component_name)
+        long_atoms = [
+            atom_id for atom_id in component_cif['_chem_comp_atom.atom_id']
+            if len(atom_id) > 4
+        ]
+        if long_atoms:
+          raise ValueError(
+              f'Component {component_name} in the user-defined CCD has atom'
+              f' name(s) longer than 4 characters: {long_atoms[:5]}'
+          )
 
   @property
   def protein_chains(self) -> Sequence[ProteinChain]:
@@ -1499,6 +1532,7 @@ class Input:
             len(bond_beg) != 3
             or not isinstance(bond_beg[0], str)
             or not isinstance(bond_beg[1], int)
+            or isinstance(bond_beg[1], bool)
             or not isinstance(bond_beg[2], str)
         ):
           raise ValueError(
@@ -1509,6 +1543,7 @@ class Input:
             len(bond_end) != 3
             or not isinstance(bond_end[0], str)
             or not isinstance(bond_end[1], int)
+            or isinstance(bond_end[1], bool)
             or not isinstance(bond_end[2], str)
         ):
           raise ValueError(

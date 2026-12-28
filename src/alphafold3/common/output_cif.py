@@ -116,8 +116,11 @@ def finalize_prediction_cif_dict(
 
   if fold_input.user_ccd:
     present = set(cif.get('_atom_site.label_comp_id', ()))
-    references = [dict(block) for name, block in cif_dict.parse_multi_data_cif(fold_input.user_ccd).items()
-                  if name in present]
+    references = [
+        dict(block)
+        for name, block in cif_dict.parse_multi_data_cif(fold_input.user_ccd).items()
+        if ((block.get('_chem_comp.id') or (name,))[0] in present or name in present)
+    ]
     for category, id_field in (('_chem_comp.', 'id'), ('_chem_comp_atom.', 'comp_id'),
                                ('_chem_comp_bond.', 'comp_id')):
       parts = [{key: list(value) for key, value in block.items() if key.startswith(category)}

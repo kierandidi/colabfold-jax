@@ -240,10 +240,19 @@ def flat(crosslinks: Sequence[Mapping[str, Any]]) -> list[tuple[str, tuple, tupl
       raise ValueError(f'crosslinks[{k}]: expected {{"name", "residue_pairs"}}, got {sorted(link)}')
     lookup(link['name'])
     for p, pair in enumerate(link['residue_pairs']):
-      if (len(pair) != 2 or any(len(end) != 2 or not isinstance(end[0], str) or not isinstance(end[1], int)
-                                for end in pair)):
+      if (len(pair) != 2 or any(
+          len(end) != 2
+          or not isinstance(end[0], str)
+          or not isinstance(end[1], int)
+          or isinstance(end[1], bool)
+          for end in pair)):
         raise ValueError(f'crosslinks[{k}].residue_pairs[{p}]: expected [["A", 12], ["B", 30]], got {pair}')
-      out.append((link['name'], tuple(pair[0]), tuple(pair[1])))
+      a, b = tuple(pair[0]), tuple(pair[1])
+      if a == b:
+        raise ValueError(
+            f'crosslinks[{k}].residue_pairs[{p}]: residue {a[0]}{a[1]} cannot be crosslinked to itself'
+        )
+      out.append((link['name'], a, b))
   return out
 
 
@@ -345,7 +354,19 @@ def expand_json(raw: Mapping[str, Any], ccd, remove_overlapping_pairs: bool = Tr
   for field, value in (('bondedAtomTypes', 'covale'), ('bondedAtomOrders', 'sing')):
     if raw.get(field) is not None:
       raw[field] = [*raw[field], *([value] * (len(bonds) - original_bond_count))]
-  raw['userCCD'] = (raw.get('userCCD') or '') + ''.join(blocks[c] for c in codes)
+  existing_user_ccd = raw.get('userCCD')
+  user_ccd_path = raw.pop('userCCDPath', None)
+  if existing_user_ccd and user_ccd_path:
+    raise ValueError('Only one of userCCD/userCCDPath can be set.')
+  if user_ccd_path:
+    from alphafold3.common import folding_input
+    existing_user_ccd = folding_input._read_file(
+        path=os.path.abspath(user_ccd_path), json_path=None
+    )
+  existing_user_ccd = existing_user_ccd or ''
+  if existing_user_ccd and not existing_user_ccd.endswith('\n'):
+    existing_user_ccd += '\n'
+  raw['userCCD'] = existing_user_ccd + ''.join(blocks[c] for c in codes)
   return raw, dropped
 
 
