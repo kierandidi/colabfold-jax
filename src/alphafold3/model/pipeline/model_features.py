@@ -79,7 +79,7 @@ def _key_window(batch, policy, k_size=None, prefix=''):
   starts = np.arange(num_subsets) * q_size + (q_size - k_size) // 2
   flat_mask = q_mask.reshape(-1)
   if policy == 'slide':
-    starts = np.clip(starts, 0, n_padded - k_size)
+    starts = np.clip(starts, 0, max(n_padded - k_size, 0))
   elif policy == 'slide_qblock':
     # The edge is the REAL atom count rounded up to a whole query block. Not
     # `n_padded` (that is num_tokens * max_atoms, far past the real atoms, so
@@ -87,18 +87,16 @@ def _key_window(batch, policy, k_size=None, prefix=''):
     # own convention, which features.py already applies).
     n_real = int(flat_mask.sum())
     bound = -(-n_real // q_size) * q_size
-    starts = np.clip(starts, 0, max(bound - k_size, 0))
+    starts = np.clip(starts, 0, max(min(bound, n_padded) - k_size, 0))
   window = starts[:, None] + np.arange(k_size)[None, :]
+  in_bounds = (window >= 0) & (window < n_padded)
 
   if policy == 'wrap':
     window = window % n_padded
-    keep = flat_mask[window]
-  elif policy == 'pad':
-    in_bounds = (window >= 0) & (window < n_padded)
+    keep = in_bounds & flat_mask[window]
+  elif policy in ('pad', 'slide', 'slide_qblock'):
     window = np.clip(window, 0, n_padded - 1)
     keep = in_bounds & flat_mask[window]
-  elif policy in ('slide', 'slide_qblock'):
-    keep = flat_mask[window]
   else:
     raise ValueError(f'unknown key-window policy {policy!r}')
 
@@ -110,7 +108,7 @@ def _key_window(batch, policy, k_size=None, prefix=''):
   tok_mask = np.asarray(
       batch[f'{prefix}tokens_to_queries:gather_mask']).reshape(-1)[window]
   batch[f'{prefix}tokens_to_keys:gather_mask'] = (
-      keep if policy == 'pad' else tok_mask)
+      keep if policy == 'pad' else (in_bounds & tok_mask))
   return batch
 
 
@@ -425,9 +423,16 @@ def _override_ref_conformers(batch, conformers, tokens=None, own_residue_only=Fa
   atomised = np.array([counts[k] > 1 for k in zip(asym.tolist(),
                                                   resi_all.tolist())])
 
+  is_ligand = (
+      np.asarray(batch['is_ligand']).astype(bool).reshape(-1)
+      if 'is_ligand' in batch
+      else None
+  )
   n_replaced = 0
   for t in range(pos.shape[0]) if tokens is None else tokens:
     if atomised[t]:
+      continue
+    if not own_residue_only and is_ligand is not None and is_ligand[t]:
       continue
     code = names_3[int(aatype[t])] if int(aatype[t]) < len(names_3) else None
     entry = conformers.get(code)
@@ -3228,6 +3233,14 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     batch = structural_features.attach_structural_batch(
         batch, refeaturise, struct_num_tokens=knobs.get('struct_num_tokens'))
     batch = _free_mse_structural_gather(batch, mse_perms)
+    if 'struct/aatype' in batch and 'structbook/parent_residue_idx' in batch:
+      s_mask = np.asarray(batch['struct/seq_mask']).astype(bool)
+      parents = np.asarray(batch['structbook/parent_residue_idx'])
+      batch['struct/aatype'] = np.where(
+          s_mask, np.asarray(batch['aatype'])[parents], np.asarray(batch['struct/aatype'])
+      ).astype(np.asarray(batch['struct/aatype']).dtype)
+    if knobs.get('mask_padded_atoms') and 'struct/token_atoms_to_queries:gather_mask' in batch:
+      _mask_padded_atoms(batch, prefix='struct/')
     if knobs.get('padded_keys'):
       # the structural-token layout has its own atom windows, and it is the one
       # the diffusion runs on -- both need the convention.
@@ -3698,7 +3711,19 @@ def cyclic_period(batch, chains=True, fold_input=None):
     period[selected] = len(np.unique(residue_index[selected]))
 
   if chains is True:
+    if 'is_ligand' in batch:
+      is_poly = ~np.asarray(batch['is_ligand']).astype(bool)
+    elif all(k in batch for k in ('is_protein', 'is_rna', 'is_dna')):
+      is_poly = (
+          np.asarray(batch['is_protein']).astype(bool)
+          | np.asarray(batch['is_rna']).astype(bool)
+          | np.asarray(batch['is_dna']).astype(bool)
+      )
+    else:
+      is_poly = None
     for a in np.unique(asym_id[asym_id > 0]):
+      if is_poly is not None and not is_poly[asym_id == a].any():
+        continue
       wrap_at_own_length(a)
   elif isinstance(chains, dict):
     for key, value in chains.items():
