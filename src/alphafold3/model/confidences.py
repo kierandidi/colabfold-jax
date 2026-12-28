@@ -91,8 +91,13 @@ def windowed_solvent_accessible_area(cif: str, window: int = 25) -> np.ndarray:
     if row.startswith('  #  RESIDUE'):
       parse_row = True
 
-  half_w = (window - 1) // 2
-  pad_rasa = np.pad(rasa, (half_w, half_w), 'reflect')
+  if not rasa:
+    return np.zeros((0,), dtype=float)
+  if window <= 0:
+    raise ValueError(f'window must be positive, got {window}')
+  pad_left = (window - 1) // 2
+  pad_right = window // 2
+  pad_rasa = np.pad(rasa, (pad_left, pad_right), 'reflect')
   rasa = np.convolve(pad_rasa, np.ones(window), 'valid') / window
   return rasa
 
@@ -472,11 +477,12 @@ def reduce_chain_pair(
     weight *= chain_weight[None] * chain_weight[:, None]
     xchain = weighted_nanmean(chain_pair_met, mask=weight, axis=agg_axis)
   elif agg_type == 'min':
-    is_self = np.eye(num_chains)
+    is_self = np.eye(num_chains, dtype=bool)
+    off_diag = np.where(is_self, np.nan, chain_pair_met)
     with warnings.catch_warnings():
       # Min over empty slice is ok and should return a NaN.
       warnings.filterwarnings('ignore', message='All-NaN slice encountered')
-      xchain = np.nanmin(chain_pair_met + 1e8 * is_self, axis=agg_axis)
+      xchain = np.nanmin(off_diag, axis=agg_axis)
   else:
     raise ValueError(f'Unknown aggregation method: {agg_type}')
 

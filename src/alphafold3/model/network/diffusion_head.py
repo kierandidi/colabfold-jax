@@ -679,7 +679,8 @@ def _horn_rotation(h, sweeps=16):
       for q in range(p + 1, 4):
         apq = n[p, q]
         theta = (n[q, q] - n[p, p]) / jnp.where(apq == 0, 1.0, 2 * apq)
-        t = jnp.where(apq == 0, 0.0, jnp.sign(theta) / (jnp.abs(theta) + jnp.sqrt(theta * theta + 1)))
+        sgn = jnp.where(theta < 0.0, jnp.asarray(-1.0, theta.dtype), jnp.asarray(1.0, theta.dtype))
+        t = jnp.where(apq == 0, 0.0, sgn / (jnp.abs(theta) + jnp.sqrt(theta * theta + 1)))
         c = 1 / jnp.sqrt(t * t + 1)
         s = c * t
         a, b = n[:, p], n[:, q]

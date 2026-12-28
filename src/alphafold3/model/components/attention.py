@@ -146,6 +146,7 @@ def dot_product_attention(q, k, v, *, mask=None, bias=None, implementation=None,
       # neither this function nor the caller, and only at ODD lengths, which is
       # why it went unseen: it needs a broadcast bias and an odd sequence length
       # at once (here, an MSA of 513).
+      bk = 0
       if bias is not None:
         bq = padq if bias.shape[-2] == Q else 0
         bk = padk if bias.shape[-1] == K else 0
@@ -155,10 +156,22 @@ def dot_product_attention(q, k, v, *, mask=None, bias=None, implementation=None,
         # key-broadcast bias cannot express "this one key is padding", and does
         # not need to -- `mask` below carries it.
         if bk:
-          bias = bias.at[..., K:].set(jnp.asarray(-_NEG, bias.dtype))
+          neg = jnp.asarray(
+              -min(_NEG, float(jnp.finfo(bias.dtype).max) / 4.0), bias.dtype)
+          bias = bias.at[..., K:].set(neg)
       if mask is not None:
-        if mask.shape[-1] == K:
-          mask = jnp.pad(mask, zc(mask.ndim - 1) + [(0, padk)])  # pad key False
+        mq = padq if (mask.ndim >= 2 and mask.shape[-2] == Q) else 0
+        mk = padk if mask.shape[-1] == K else 0
+        if mq:
+          mask = jnp.pad(
+              mask, zc(mask.ndim - 2) + [(0, mq), (0, 0)], constant_values=True)
+        if mk:
+          mask = jnp.pad(
+              mask, zc(mask.ndim - 1) + [(0, mk)], constant_values=False)
+        elif padk and not bk:
+          mask = mask & (jnp.arange(K + padk) < K)
+      elif padk and not bk:
+        mask = jnp.arange(K + padk) < K
       out = tokamax.dot_product_attention(
           q, k, v, mask=mask, bias=bias, implementation=implementation, scale=scale)
       return out[..., :Q, :, :]

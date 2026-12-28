@@ -92,7 +92,8 @@ def _per_atom_conditioning(
   act += hm.Linear(c.per_atom_channels, name=f'{name}_embed_ref_atom_name')(
       atom_name_chars_1hot.reshape(num_token, num_dense, -1)
   )
-  if global_config.model == 'boltz2':
+  model_name = None if global_config is None else global_config.model
+  if model_name == 'boltz2':
     # Boltz builds this as ONE Linear over the concatenated 388-d atom feature vector,
     # and it is `Linear`, not `LinearNoBias` -- so it carries a bias that AF3's
     # per-feature bias-free Linears have no slot for. Dropping it removed a constant
@@ -101,7 +102,7 @@ def _per_atom_conditioning(
     # Everything downstream inherited it -- `a` 0.949, s_inputs 0.934, trunk z 0.969.
     act += hk.get_parameter(f'{name}_embed_atom_features_bias',
                             [c.per_atom_channels], act.dtype, init=jnp.zeros)
-  if global_config.model == 'rosettafold3':
+  if model_name == 'rosettafold3':
     # RF3 also adds process_atom_level_embedding(f['atom_level_embedding']) to the
     # atom single rep (mlff.ConformerEmbeddingWeightedAverage). Without conformer
     # embeddings that input is all zeros, but the MLP has biases and its tail has a
@@ -112,7 +113,7 @@ def _per_atom_conditioning(
     act += hk.get_parameter(f'{name}_conformer_embedding_bias',
                             [c.per_atom_channels], dtype=act.dtype,
                             init=hk.initializers.Constant(0.0))
-  if global_config.model in model_config.NORMED_ATOM_FEATURES:
+  if model_name in model_config.NORMED_ATOM_FEATURES:
     # ESMFold2 builds this as ONE Linear over the concatenated 389-d atom
     # features and then LAYER-NORMS the result (atom_linear -> atom_norm). AF3
     # sums bias-free per-feature Linears and does not normalise. The sum is the
