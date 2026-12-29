@@ -43,6 +43,7 @@ from atomworks.io import CIFWriteConfig, atom_array_to_file
 from atomworks.io._pipeline import _retype_metal_bonds_to_coordination
 from atomworks.io.transforms.atom_array import add_pn_unit_id_annotation
 from atomworks.io.transforms.atomize import compute_standard_atomize_mask
+from atomworks.io.utils.altloc import has_multiple_altlocs_per_residue
 from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.atom_array import chain_identifier
 from atomworks.io.utils.atom_array_plus import as_atom_array
@@ -68,6 +69,12 @@ from rdkit import Chem
 _ATOMIZED_CODE_FORMAT = "L:{index}"
 
 
+def _normalize_ins_code(code: object) -> str:
+    """Normalize empty mmCIF insertion-code sentinels to an empty string."""
+    text = str(code)
+    return "" if text in ("", ".", "?") else text
+
+
 def explicit_bond_categories(array: AtomArray) -> dict[str, dict[str, np.ndarray]]:
     """Serialize actual inter-residue bonds without inferring or omitting canonical links."""
     if array.bonds is None:
@@ -78,6 +85,12 @@ def explicit_bond_categories(array: AtomArray) -> dict[str, dict[str, np.ndarray
     left, right, order = left[inter], right[inter], order[inter]
     if not len(left):
         return {}
+    alt_ids = (
+        np.asarray(array.label_alt_id, dtype=str)
+        if "label_alt_id" in array.get_annotation_categories()
+        and has_multiple_altlocs_per_residue(array)
+        else np.full(len(array), ".")
+    )
     columns = {
         "id": np.arange(1, len(left) + 1),
         "conn_type_id": np.array([PDBX_BOND_TYPE_TO_TYPE_ID[o] for o in order]),
@@ -90,6 +103,7 @@ def explicit_bond_categories(array: AtomArray) -> dict[str, dict[str, np.ndarray
             ("label_asym_id", "chain_id"),
             ("label_comp_id", "res_name"),
             ("label_seq_id", "res_id"),
+            ("auth_seq_id", "res_id"),
             ("label_atom_id", "atom_name"),
         ):
             columns[f"ptnr{partner}_{field}"] = array.get_annotation(annotation)[
@@ -98,6 +112,7 @@ def explicit_bond_categories(array: AtomArray) -> dict[str, dict[str, np.ndarray
         columns[f"pdbx_ptnr{partner}_PDB_ins_code"] = np.where(
             array.ins_code[indices] == "", ".", array.ins_code[indices]
         )
+        columns[f"pdbx_ptnr{partner}_label_alt_id"] = alt_ids[indices]
         if "transformation_id" in array.get_annotation_categories():
             columns[f"ptnr{partner}_transformation_id"] = array.transformation_id[
                 indices
@@ -963,7 +978,12 @@ def _model_residue_numbering(atoms: AtomArray, fold_input: folding_input.Input) 
         for left, right, order in atoms.bonds.as_array():
             if order == struc.BondType.SINGLE:
                 bonds.add(frozenset(
-                    (str(atoms.chain_id[i]), int(atoms.res_id[i]), str(atoms.atom_name[i]))
+                    (
+                        str(atoms.chain_id[i]),
+                        int(atoms.res_id[i]),
+                        _normalize_ins_code(atoms.ins_code[i]),
+                        str(atoms.atom_name[i]),
+                    )
                     for i in (left, right)
                 ))
     result = {}
@@ -971,11 +991,24 @@ def _model_residue_numbering(atoms: AtomArray, fold_input: folding_input.Input) 
         numbers = (fold_input.residue_numbering or {}).get(chain.id)
         if not numbers:
             continue
+        chain_atoms = atoms[atoms.chain_id == chain.id]
+        starts = struc.get_residue_starts(chain_atoms)
+        residue_keys = [
+            (int(chain_atoms.res_id[start]), _normalize_ins_code(chain_atoms.ins_code[start]))
+            for start in starts
+        ]
+        if len(residue_keys) != len(numbers) or any(
+            res_id != int(num) for (res_id, _), num in zip(residue_keys, numbers, strict=True)
+        ):
+            residue_keys = [(int(num), "") for num in numbers]
         tail, head = ('C', 'N') if isinstance(chain, folding_input.ProteinChain) else ("O3'", 'P')
         positions = [1]
-        for left, right in zip(numbers, numbers[1:]):
-            linked = frozenset(((chain.id, left, tail), (chain.id, right, head))) in bonds
-            positions.append(positions[-1] + (1 if linked else right - left))
+        for (left, left_ins), (right, right_ins) in zip(residue_keys, residue_keys[1:]):
+            linked = frozenset((
+                (chain.id, left, left_ins, tail),
+                (chain.id, right, right_ins, head),
+            )) in bonds
+            positions.append(positions[-1] + (1 if linked else max(1, right - left)))
         result[chain.id] = tuple(positions)
     return result or None
 
@@ -1337,7 +1370,8 @@ def annotated_cif_to_input(
         links = cif.block["struct_conn"]
         endpoints = [list(zip(
             map(str, links[f"ptnr{i}_label_asym_id"].as_array(str)),
-            map(int, links[f"ptnr{i}_label_seq_id"].as_array(int)),
+            map(int, links[f"ptnr{i}_auth_seq_id"].as_array(int)),
+            map(_normalize_ins_code, links[f"pdbx_ptnr{i}_PDB_ins_code"].as_array(str)),
             map(str, links[f"ptnr{i}_label_atom_id"].as_array(str)), strict=True,
         )) for i in (1, 2)]
         declared_bonds = tuple(zip(*endpoints, strict=True))
@@ -1376,6 +1410,19 @@ def annotated_cif_to_input(
         chain._unpaired_msa = msas.get(chain.id, "")
     for chain in fold_input.rna_chains:
         chain._unpaired_msa = msas.get(chain.id, "")
+    # Saved model aliases retain their source identity across preparation.
+    parents = {str(code): saved_aliases.get(parents.get(code, code), parents.get(code, code))
+               for code in dict.fromkeys(atoms.res_name) if code in parents or code in saved_aliases}
+    # Atomization changes token chemistry, not the query's amino-acid sequence.
+    # Restore standard parent letters before template self-hit filtering.
+    for chain in fold_input.protein_chains:
+        sequence = list(chain._sequence)
+        for code, position in chain.ptms:
+            if parents.get(code) in STANDARD_AA:
+                sequence[position - 1] = residue_names.PROTEIN_COMMON_THREE_TO_ONE[
+                    parents[code]
+                ]
+        chain._sequence = "".join(sequence)
     for chain_id, ref_path in parsed.references.get("template_hits_by_chain_id", {}).items():
         chain = next((c for c in fold_input.protein_chains if c.id == chain_id), None)
         if chain is None:
@@ -1398,7 +1445,7 @@ def annotated_cif_to_input(
             with open_compressed(source, "rt") as handle:
                 structures[code] = handle.read()
         hits = template_search.Templates.from_hmmsearch_a3m(
-            query_sequence=chain.sequence, a3m=a3m, max_template_date=max_template_date,
+            query_sequence=chain._sequence, a3m=a3m, max_template_date=max_template_date,
             structure_store=structure_stores.StructureStore(structures),
         ).filter(max_subsequence_ratio=0.95, min_align_ratio=0.1, min_hit_length=10,
                  deduplicate_sequences=True, max_hits=4)
@@ -1411,19 +1458,30 @@ def annotated_cif_to_input(
     missing_chains = set(atoms.chain_id) - {chain.id for chain in fold_input.chains}
     if missing_chains:
         raise ValueError(f"CIF conversion cannot represent chains with unsupported types: {sorted(map(str, missing_chains))}")
-    ligand_numbering = None
     if requested_bonds is not None or coordination_bonds or bond_orders:
-        # Native ligand residues use 1..N even when source author IDs differ.
+        # Native ligand residues use 1..N even when source author IDs or insertion codes differ.
         ligand_numbering = {
-            chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
-                atoms.res_id[atoms.chain_id == chain.id]
-            ))} for chain in fold_input.ligands
+            chain.id: {
+                key: i + 1
+                for i, key in enumerate(dict.fromkeys(
+                    (int(res_id), _normalize_ins_code(ins_code))
+                    for res_id, ins_code in zip(
+                        atoms.res_id[atoms.chain_id == chain.id],
+                        atoms.ins_code[atoms.chain_id == chain.id],
+                        strict=True,
+                    )
+                ))
+            } for chain in fold_input.ligands
         }
-    if requested_bonds is not None or coordination_bonds:
-        def native_pair(pair: tuple[folding_input.BondAtomId, folding_input.BondAtomId]) -> tuple[folding_input.BondAtomId, ...]:
-            """Translate source ligand numbering into native sequence positions."""
-            return tuple((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
-                         for chain, res_id, atom in pair)
+
+        def native_pair(
+            pair: tuple[tuple[str, int, str, str], tuple[str, int, str, str]],
+        ) -> tuple[folding_input.BondAtomId, ...]:
+            """Translate source ligand numbering and insertion codes into native sequence positions."""
+            return tuple(
+                (chain, ligand_numbering.get(chain, {}).get((res_id, ins_code), res_id), atom)
+                for chain, res_id, ins_code, atom in pair
+            )
 
         if requested_bonds is not None:
             fold_input = dataclasses.replace(fold_input, bonded_atom_pairs=tuple(map(native_pair, requested_bonds)))
@@ -1434,24 +1492,10 @@ def annotated_cif_to_input(
             if types.count("metalc") != len(coordination):
                 raise ValueError("Native input cannot retain every declared coordination bond")
             fold_input = dataclasses.replace(fold_input, bonded_atom_types=types)
-    # Saved model aliases retain their source identity across preparation.
-    parents = {str(code): saved_aliases.get(parents.get(code, code), parents.get(code, code))
-               for code in dict.fromkeys(atoms.res_name) if code in parents or code in saved_aliases}
-    # Atomization changes token chemistry, not the query's amino-acid sequence.
-    for chain in fold_input.protein_chains:
-        sequence = list(chain._sequence)
-        for code, position in chain.ptms:
-            if parents.get(code) in STANDARD_AA:
-                sequence[position - 1] = residue_names.PROTEIN_COMMON_THREE_TO_ONE[
-                    parents[code]
-                ]
-        chain._sequence = "".join(sequence)
-    if bond_orders:
-        orders = {tuple(sorted((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
-                               for chain, res_id, atom in pair)): value
-                  for pair, value in bond_orders.items()}
-        fold_input = dataclasses.replace(fold_input, bonded_atom_orders=tuple(
-            orders.get(tuple(sorted(pair)), '?') for pair in fold_input.bonded_atom_pairs or ()))
+        if bond_orders:
+            orders = {tuple(sorted(native_pair(pair))): value for pair, value in bond_orders.items()}
+            fold_input = dataclasses.replace(fold_input, bonded_atom_orders=tuple(
+                orders.get(tuple(sorted(pair)), '?') for pair in fold_input.bonded_atom_pairs or ()))
     if spec.engine == 'af2':
         from alphafold3.af2.features import protein_chains
         fold_input = _af2_implicit_peptide_bonds(atoms, fold_input)
