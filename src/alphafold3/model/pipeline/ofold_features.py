@@ -678,6 +678,8 @@ def _a3m_records(text):
 
 def _read_a3m(text):
   recs = _a3m_records(text)
+  if not recs:
+    return [], np.zeros((0, 0), np.int64)
   seqs, dels = [], []
   for r, (_, s) in enumerate(recs):
     q, d = _project_a3m(s, r == 0)
@@ -722,13 +724,24 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
     if not used[ci] or chain_kind[ci] not in ('protein', 'rna', 'dna'):
       continue
     a3m = getattr(ch, 'unpaired_msa', None)
-    if not a3m:
-      continue
-    seqs, dels = _read_a3m(a3m)
-    expected = ''.join(_class_letter(token_class_[t]) for t in np.flatnonzero(token_chain == ci)
-                       if True)
     paired = getattr(ch, 'paired_msa', None)
-    pseqs, pdels = ([seqs[0]], dels[:1]) if not paired else _read_a3m(paired)
+    seqs, dels = _read_a3m(a3m) if a3m else ([], np.zeros((0, 0), np.int64))
+    pseqs, pdels = _read_a3m(paired) if paired else ([], np.zeros((0, 0), np.int64))
+    if not seqs and not pseqs:
+      continue
+    expected_width = int(lengths[ci])
+    if seqs and len(seqs[0]) != expected_width:
+      raise ValueError(
+          f'OFold: unpaired MSA width {len(seqs[0])} does not match chain {ch.id!r} length {expected_width}'
+      )
+    if pseqs and len(pseqs[0]) != expected_width:
+      raise ValueError(
+          f'OFold: paired MSA width {len(pseqs[0])} does not match chain {ch.id!r} length {expected_width}'
+      )
+    if not pseqs:
+      pseqs, pdels = [seqs[0]], dels[:1]
+    if not seqs:
+      seqs, dels = [pseqs[0]], pdels[:1]
     pools[ci] = dict(useqs=seqs, udels=dels, pseqs=pseqs, pdels=pdels)
   if pools:
     cols = sorted(pools)
@@ -800,15 +813,6 @@ def _msa_features(chains, chain_kind, chain_entity, comps, comp_chain, comp_res,
   return token, dele, profile, deletion_mean
 
 
-def _class_letter(t):
-  name = TOKENS[int(t)]
-  if not CLASS_MONOMER[int(t)]:
-    return ''
-  if name in ('RNA_X', 'DNA_X'):
-    return 'N'
-  return name.removeprefix('RNA_').removeprefix('DNA_')
-
-
 # --- templates (processor._template_features) ---------------------------------------------
 
 def _template_features(fold_input, chains, chain_kind, token_chain, position, T):
@@ -833,8 +837,13 @@ def _template_features(fold_input, chains, chain_kind, token_chain, position, T)
       residue[slot, toks] = GAP
       frame = packed.setdefault((ci, slot), len(packed))
       xyz, mask, classes = _template_chain(tmpl, chain_kind[ci])
+      n_tmpl = len(xyz)
       for q, s in tmpl.query_to_template_map.items():
+        if not (0 <= s < n_tmpl):
+          continue
         hit = toks[position[toks] == q]
+        if hit.size == 0:
+          continue
         pos[slot, hit] = xyz[s]
         present[slot, hit] = mask[s]
         residue[slot, hit] = classes[s]
@@ -860,12 +869,23 @@ def _template_features(fold_input, chains, chain_kind, token_chain, position, T)
 def _template_chain(tmpl, kind):
   """The template chain's N, CA, C, CB (C4', C1', C3', C1' for a nucleic chain)
   and token classes, per template residue (the AF3 map's index: every residue
-  of the template's first polymer chain, unresolved ones included)."""
+  of the template's first matching polymer chain, unresolved ones included)."""
   from alphafold3 import structure
   from alphafold3.constants import decoded_ccd
+  from alphafold3.constants import mmcif_names
   s = structure.from_mmcif(tmpl.mmcif)
-  chain_ids = list(dict.fromkeys(s.chain_id))
-  s = s.filter(chain_id=chain_ids[0])
+  wanted = {
+      'protein': mmcif_names.PEPTIDE_CHAIN_TYPES,
+      'rna': (mmcif_names.RNA_CHAIN, mmcif_names.DNA_RNA_HYBRID_CHAIN),
+      'dna': (mmcif_names.DNA_CHAIN, mmcif_names.DNA_RNA_HYBRID_CHAIN),
+  }[kind]
+  polymer_ids = [
+      cid for cid, ctype in zip(s.chains_table.id, s.chains_table.type)
+      if ctype in wanted
+  ]
+  if not polymer_ids:
+    return np.zeros((0, 4, 3)), np.zeros((0, 4), bool), np.zeros((0,), np.int64)
+  s = s.filter(chain_id=polymer_ids[0])
   names = ("C4'", "C1'", "C3'", "C1'") if kind in ('rna', 'dna') else ('N', 'CA', 'C', 'CB')
   coords = {(int(r), str(an)): (x, y, z) for r, an, x, y, z in zip(
       s.res_id, s.atom_name, s.atom_x, s.atom_y, s.atom_z)}
