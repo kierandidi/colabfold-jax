@@ -413,8 +413,11 @@ def annotate(inference_results, fold_input, ccd=None, mode=None):
   bonds = st.Graph(topo, ccd).bonds
   where = {k: i for i, k in enumerate(keys)}
   # (a cyclic chain's head-to-tail bond is one more declared bond: the featuriser declared it)
-  declared = [(where[a], where[b]) for a, b in
-              (*(fold_input.bonded_atom_pairs or []), *bf.ring_bonds(fold_input, rings))]
+  declared = [
+      (where[a], where[b])
+      for a, b in (*fold_input.covalent_bond_pairs, *bf.ring_bonds(fold_input, rings))
+      if a in where and b in where
+  ]
   frames = []
   for r in inference_results:
     s = r.predicted_structure

@@ -201,8 +201,7 @@ class Graph:
         (i, j) for i, j in self.bonds
         if self.residue[i] != self.residue[j] and self.residue[i][0] == self.residue[j][0]
         and self.mol[i] == self.mol[j] == PROTEIN
-        and {self.labels[i][1], self.labels[j][1]} == {'C', 'N'}
-        and abs(self.residue[i][1] - self.residue[j][1]) == 1}
+        and {self.labels[i][1], self.labels[j][1]} == {'C', 'N'}}
 
   def peptide_following_residue(self, i, j):
     if (min(i, j), max(i, j)) not in self.peptide_edges:
