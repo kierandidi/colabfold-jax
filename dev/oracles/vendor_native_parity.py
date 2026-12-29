@@ -319,7 +319,10 @@ def featurise_ours(model, j, recycles, bf16):
   # trunk storage policy from a port bug.
   batch, cfg, model_dir = fold_check._fold_setup(
       model, None, model_dir=os.environ.get('MODEL_DIR'), chains=list(fi.chains),
-      bonded_atom_pairs=fi.bonded_atom_pairs, seed=1, cyclic=cyclic,
+      bonded_atom_pairs=fi.bonded_atom_pairs,
+      bonded_atom_types=fi.bonded_atom_types,
+      bonded_atom_orders=fi.bonded_atom_orders,
+      user_ccd=fi.user_ccd, seed=1, cyclic=cyclic,
       # OURS_NO_CONSTRAINTS=1: the negative control -- the vendor conditioned, ours not; a constraint case must FAIL
       constraints=() if os.environ.get('OURS_NO_CONSTRAINTS') else fi.constraints,
       # OURS_BUCKET=256: pad ours to the vendor's token bucket (chai always runs
