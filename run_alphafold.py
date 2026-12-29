@@ -1274,28 +1274,9 @@ def _embed_proteins(fold_input, model_dir, family, *tower):
   tabulated letters. Keep the CCD sequence for both retained and omitted
   residues so each tower sees the same input as an uncropped run.
   """
-  from alphafold3.constants import chai1_esm_letters, residue_names
   from alphafold3.model import esm
 
-  sequences, rows = [], []
-  offset = 0
-  for chain in fold_input.protein_chains:
-    if chain.id in fold_input.protein_context:
-      codes, indices = fold_input.protein_context[chain.id]
-    else:
-      codes = chain.to_ccd_sequence()
-      indices = range(len(codes))
-    letters = [
-        residue_names.PROTEIN_COMMON_THREE_TO_ONE.get(code)
-        or (chai1_esm_letters.esm_letter(code) if family == 'esm2' else 'X')
-        for code in codes]
-    # The structural adapter can atomize a retained linked product even
-    # when its source CCD name was a standard amino acid.
-    for code, position in chain.ptms:
-      letters[indices[position - 1]] = chai1_esm_letters.esm_letter(code) if family == 'esm2' else 'X'
-    sequences.append(''.join(letters))
-    rows.extend(offset + i for i in indices)
-    offset += len(codes)
+  sequences, rows = esm.language_model_sequences(fold_input, family)
   hidden = esm.embed(sequences, model_dir, family, *tower)
   return hidden[rows] if fold_input.protein_context else hidden
 

@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import functools
 import os
+import pathlib
 
 import numpy as np
 
@@ -706,14 +707,51 @@ def embed(sequences, model_dir=None, family='esmc', tower=None,
   return np.concatenate(rows, axis=0).astype(np.float32)
 
 
-def protein_sequences(json_path):
-  """The protein chain sequences of an AlphaFold 3 input JSON, in chain order."""
+def language_model_sequences(fold_input, family='esmc'):
+  """-> (the protein chains as the language model reads them, the rows to keep), in chain order.
+
+  Each chain is read WHOLE: with a `proteinContext` its original CCD residues,
+  and the returned row indices select the retained ones from the concatenated
+  per-residue output (every row without a context). A modified residue is not
+  its parent letter: ESM-C (`family='esmc'`) reads it as 'X', as stock
+  ESMFold2's input preparation does; chai-lab's ESM2 (`family='esm2'`) reads
+  gemmi's one-letter code where that is one of the twenty (SEP -> S) and 'X'
+  otherwise (constants/chai1_esm_letters.py). The fold path
+  (run_alphafold._embed_proteins) and the --json CLI below both read this, so
+  a cached embedding is the one a fold computes.
+  """
+  from alphafold3.constants import chai1_esm_letters, residue_names
+
+  def modified(code):
+    return chai1_esm_letters.esm_letter(code) if family == 'esm2' else 'X'
+
+  sequences, rows = [], []
+  offset = 0
+  for chain in fold_input.protein_chains:
+    if chain.id in fold_input.protein_context:
+      codes, indices = fold_input.protein_context[chain.id]
+    else:
+      codes = chain.to_ccd_sequence()
+      indices = range(len(codes))
+    letters = [residue_names.PROTEIN_COMMON_THREE_TO_ONE.get(code) or modified(code)
+               for code in codes]
+    # The structural adapter can atomize a retained linked product even
+    # when its source CCD name was a standard amino acid.
+    for code, position in chain.ptms:
+      letters[indices[position - 1]] = modified(code)
+    sequences.append(''.join(letters))
+    rows.extend(offset + i for i in indices)
+    offset += len(codes)
+  return sequences, rows
+
+
+def protein_sequences(json_path, family='esmc'):
+  """-> (sequences, rows to keep) of an AlphaFold 3 input JSON's protein chains, as `family` reads them."""
   from alphafold3.common import folding_input
 
   fold_input = folding_input.Input.from_json(
       pathlib.Path(json_path).read_text())
-  return [chain.sequence for chain in fold_input.chains
-          if isinstance(chain, folding_input.ProteinChain)]
+  return language_model_sequences(fold_input, family)
 
 
 def main(argv=None):
@@ -732,12 +770,15 @@ def main(argv=None):
   a = ap.parse_args(argv)
 
   seqs = list(a.sequence)
+  keep = list(range(sum(map(len, seqs))))
   if a.json:
-    seqs += protein_sequences(a.json)
+    json_seqs, json_rows = protein_sequences(a.json, a.family)
+    keep += [len(keep) + r for r in json_rows]
+    seqs += json_seqs
   if not seqs:
     raise SystemExit('pass --sequence or --json')
 
-  rows = embed(seqs, a.model_dir, a.family, a.tower)
+  rows = embed(seqs, a.model_dir, a.family, a.tower)[keep]
   out = os.path.expanduser(a.out)
   if a.family == 'esmc':
     np.savez_compressed(out, lm_hidden=rows.astype(np.float32))
