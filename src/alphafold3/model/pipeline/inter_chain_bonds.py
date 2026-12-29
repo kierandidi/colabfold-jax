@@ -123,10 +123,10 @@ def _remove_multi_bonds(
   ):
     key1 = (chain_id[0], res_id[0], atom_name[0])
     key2 = (chain_id[1], res_id[1], atom_name[1])
-    keep_indx.append(bool(key1 not in uids) and bool(key2 not in uids))
-    if key1 not in uids:
+    keep = key1 not in uids and key2 not in uids
+    keep_indx.append(keep)
+    if keep:
       uids[key1] = None
-    if key2 not in uids:
       uids[key2] = None
   return bond_layout[np.array(keep_indx, dtype=bool)]
 

@@ -86,10 +86,11 @@ def _mol_type(comp):
 
 def _leaving_groups(comp):
   """ccd._map_central_to_leaving_groups on the heavy atoms: central atom -> number of leaving groups, or None"""
+  atom_ids = comp['_chem_comp_atom.atom_id']
   heavy = [e.upper() not in ('H', 'D') for e in comp['_chem_comp_atom.type_symbol']]
-  names = [n for n, h in zip(comp['_chem_comp_atom.atom_id'], heavy) if h]
-  leaving = {n for n, f, h in zip(comp['_chem_comp_atom.atom_id'], comp['_chem_comp_atom.pdbx_leaving_atom_flag'], heavy)
-             if h and f == 'Y'}
+  names = [n for n, h in zip(atom_ids, heavy) if h]
+  leaving_flags = comp.get('_chem_comp_atom.pdbx_leaving_atom_flag', ('N',) * len(atom_ids))
+  leaving = {n for n, f, h in zip(atom_ids, leaving_flags, heavy) if h and f == 'Y'}
   adj = {n: [] for n in names}
   for a, b in zip(comp.get('_chem_comp_bond.atom_id_1', ()), comp.get('_chem_comp_bond.atom_id_2', ())):
     if a in adj and b in adj:

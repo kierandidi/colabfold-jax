@@ -31,7 +31,7 @@ import dataclasses
 
 
 # atomworks.constants
-_DEFAULT_VALENCE = {'H': 1, 'C': 4, 'N': 3, 'O': 2, 'F': 1, 'Cl': 1, 'Br': 1, 'B': 3}
+_DEFAULT_VALENCE = {'H': 1, 'C': 4, 'N': 3, 'O': 2, 'F': 1, 'CL': 1, 'BR': 1, 'B': 3}
 _HYDROGEN = ('H', 'H2', 'D', 'T')
 # link_chemistry._LINK_PRODUCT_CHARGES
 _LINK_PRODUCT_CHARGES = {

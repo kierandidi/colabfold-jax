@@ -42,6 +42,18 @@ class ProtenixRngTest(absltest.TestCase):
     draws = protenix_rng.leaving_group_draws([['AAA', 'BBB', 'AAA', 'CAP']], _CCD)
     self.assertEqual(draws, [(1, 1), (2, 1)])
 
+  def test_leaving_groups_without_leaving_flag_column(self):
+    comp = {
+        '_chem_comp.type': ['L-PEPTIDE LINKING'],
+        '_chem_comp_atom.atom_id': ['N', 'C', 'H'],
+        '_chem_comp_atom.type_symbol': ['N', 'C', 'H'],
+        '_chem_comp_bond.atom_id_1': ['N', 'N'],
+        '_chem_comp_bond.atom_id_2': ['C', 'H'],
+    }
+    self.assertEqual(protenix_rng._leaving_groups(comp), {})
+    ccd = {**_CCD, 'NOL': comp}
+    self.assertEqual(protenix_rng.leaving_group_draws([['AAA', 'NOL']], ccd), [(1, 1)])
+
 
 if __name__ == '__main__':
   absltest.main()
