@@ -10,6 +10,7 @@ code and checkpoints, so it runs only on a machine that has them.
 
 | path | purpose |
 |---|---|
+| [`atomworks_matrix/`](atomworks_matrix/README.md) | optional all-model annotated CIF, template, feature and prediction checks |
 | [`oracles/`](oracles/README.md) | parity harnesses: each port against its stock vendor (`vendor_native_parity.py`), AlphaFold 3 against DeepMind's repository (`af3_native_parity.py`), the module-level gates driven by `run_all_parity.sh`, and `fold_check.py` |
 | [`bench/`](bench/README.md) | runtime, memory and gradient benchmarks, ours and native |
 | [`live/`](live/README.md) | the live-fold display helpers and their GPU smoke tests |

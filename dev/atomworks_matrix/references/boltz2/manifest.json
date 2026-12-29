@@ -1,0 +1,80 @@
+{
+  "engine": "upstream",
+  "model": "boltz2",
+  "seed": 1,
+  "revision": "b1ebfc46ecf57f5414e0d1a6f9027bbb122c53bc",
+  "weights": "boltz2_conf.ckpt sha256:090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
+  "settings": {
+    "recycles": 3,
+    "sampling_steps": 200,
+    "samples": 1
+  },
+  "cases": {
+    "linear_protein": {
+      "sha256": "87f7ff15a9404d3cfd8db9ed313f1b10cabc1a6ee140f6a10465bce4040b3acc",
+      "prediction": "linear_protein.cif",
+      "prediction_sha256": "1417db9474811c4b444bd9b0ce61afc28d885fe4ac95dcae11c535572ba429ad",
+      "metrics": {
+        "clashing_pairs": 0,
+        "unreasonable_bonds": 0,
+        "bad_disulfides": 0,
+        "inverted_ca": 0,
+        "inconsistent_ccd_stereo": 0,
+        "max_peptide": 1.3445937633514404,
+        "ca_sites": 20,
+        "ca_rmsd": 0.5303543210029602
+      },
+      "failures": []
+    },
+    "crambin": {
+      "sha256": "d7c23269175025225961fe3e1de951eb913fd05b9f11c712719b18e837420769",
+      "prediction": "crambin.cif",
+      "prediction_sha256": "fd0d2b87bb5672335d6ae7e134c0e90cd4dbb75985331c7740f70cc122dc37a1",
+      "metrics": {
+        "clashing_pairs": 0,
+        "unreasonable_bonds": 0,
+        "bad_disulfides": 1,
+        "inverted_ca": 0,
+        "inconsistent_ccd_stereo": 0,
+        "max_peptide": 1.3403902053833008,
+        "ca_sites": 46,
+        "ca_rmsd": 6.183786869049072
+      },
+      "failures": [
+        "bad_disulfides"
+      ]
+    },
+    "crambin_template": {
+      "sha256": "1cd8c672a26ca1890271e3f94866d8bac587c9e2314686bb07abfe4db1ca45d3",
+      "prediction": "crambin_template.cif",
+      "prediction_sha256": "fbb6997370c50ac4f8a0477b6c53d0ff94e74180960565cae0e7feddda1062f7",
+      "metrics": {
+        "clashing_pairs": 0,
+        "unreasonable_bonds": 0,
+        "bad_disulfides": 0,
+        "inverted_ca": 0,
+        "inconsistent_ccd_stereo": 0,
+        "max_peptide": 1.3504925966262817,
+        "ca_sites": 46,
+        "ca_rmsd": 0.3269888162612915
+      },
+      "failures": []
+    },
+    "internal_backbone": {
+      "sha256": "c210ebc56bc910afd4d564cf1ecba269d7f0cffceaecd6661d5a1a2f789ead8a",
+      "prediction": "internal_backbone.cif",
+      "prediction_sha256": "d4d6dc42f9502c947b479cac7440110bf9377eaea87ae9846c1afc81dd3b327d",
+      "metrics": {
+        "clashing_pairs": 0,
+        "unreasonable_bonds": 0,
+        "bad_disulfides": 0,
+        "inverted_ca": 0,
+        "inconsistent_ccd_stereo": 0,
+        "max_peptide": 1.3434536457061768,
+        "ca_sites": 46,
+        "ca_rmsd": 0.4782279431819916
+      },
+      "failures": []
+    }
+  }
+}

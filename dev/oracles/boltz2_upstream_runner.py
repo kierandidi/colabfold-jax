@@ -165,6 +165,25 @@ def featurise(model, case_json, out_dir):
            **{'feat.' + k: v[0].numpy() for k, v in feats.items()
               if hasattr(v, 'numpy') and v.dtype != torch.bool
               and v.ndim >= 1})
+  return feats
+
+
+def template_features(case_json, out_dir):
+  """Save the exact features supplied to TemplateV2Module before projection."""
+  import torch
+  from boltz.model.modules.trunkv2 import TemplateV2Module
+
+  feats = featurise('boltz2', case_json, out_dir)
+  n = feats['template_mask'].shape[-1]
+  # No learned operation precedes the projection. Skip all pairformer blocks.
+  module = TemplateV2Module(token_z=8, template_dim=8, template_blocks=0).eval()
+
+  def capture(_module, inputs):
+    np.save(os.path.join(out_dir, 'a_tij.npy'), inputs[0][0].cpu().numpy())
+
+  module.a_proj.register_forward_pre_hook(capture)
+  with torch.no_grad():
+    module(torch.zeros(1, n, n, 8), feats, torch.ones(1, n, n))
 
 
 def forward(model, out_dir, in_npz, out_npz):
@@ -330,4 +349,5 @@ def trajectory(model, out_dir, in_npz, out_npz):
 
 if __name__ == '__main__':
   cmd, *rest = sys.argv[1:]
-  {'featurise': featurise, 'forward': forward, 'trajectory': trajectory}[cmd](*rest)
+  {'featurise': featurise, 'forward': forward, 'trajectory': trajectory,
+   'template_features': template_features}[cmd](*rest)

@@ -26,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from confidence_parity import _cmp  # noqa: E402
+from confidence_parity import _cmp, protenix_input_columns  # noqa: E402
 from diffusion_parity import _stub_layer_norm  # noqa: E402
 
 _PROTENIX_CKPT = {
@@ -58,11 +58,8 @@ def native_protenix(model, batch, rng, n, noise):
   print('  checkpoint: c_z %d, c_s %d, c_s_inputs %d, c_noise %d'
         % (c_z, c_s, c_s_inputs, c_noise))
 
-  from converters.openfold3 import _AF3_TO_OF3_AATYPE as _remap
-  idx = np.concatenate([384 + np.asarray(_remap), 416 + np.asarray(_remap),
-                        [448], np.arange(384)])
+  idx = protenix_input_columns()
   s_inputs = (rng.normal(size=(n, c_s_inputs)) * 0.5).astype(np.float32)
-  s_inputs[:, np.setdiff1d(np.arange(c_s_inputs), idx)] = 0.0
   s_inputs_ours = s_inputs[:, idx]
   s = (rng.normal(size=(n, c_s)) * 0.5).astype(np.float32)
   z = (rng.normal(size=(n, n, c_z)) * 0.5).astype(np.float32)
@@ -312,11 +309,8 @@ def native_opendde(model, batch, rng, n, noise):
   print('  checkpoint: c_z %d, c_z_pair_diffusion %d, c_s %d, c_s_inputs %d, '
         'c_noise %d' % (c_z, c_z_pair, c_s, c_s_inputs, c_noise))
 
-  from converters.openfold3 import _AF3_TO_OF3_AATYPE as _remap
-  idx = np.concatenate([384 + np.asarray(_remap), 416 + np.asarray(_remap),
-                        [448], np.arange(384)])
+  idx = protenix_input_columns()
   s_inputs = (rng.normal(size=(n, c_s_inputs)) * 0.5).astype(np.float32)
-  s_inputs[:, np.setdiff1d(np.arange(c_s_inputs), idx)] = 0.0
   s_inputs_ours = s_inputs[:, idx]
   s = (rng.normal(size=(n, c_s)) * 0.5).astype(np.float32)
   z = (rng.normal(size=(n, n, c_z)) * 0.5).astype(np.float32)

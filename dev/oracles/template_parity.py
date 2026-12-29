@@ -57,10 +57,7 @@ def _self_template(cif, chain):
 def our_features(model, cfg, single, asym_mask_2d):  # noqa: C901
   """The 108 template channels, from the MODEL'S OWN feature builder.
 
-  Not a re-derivation: this runs `Protenix2TemplateEmbedding._features`, the
-  same code the graph runs, so a difference found downstream cannot be an
-  artefact of the harness rebuilding the features differently. The documented
-  column order is
+  Run the same feature builder as the model graph. Protenix's column order is
   [dgram(39), pb_mask(1), restype_i(32), restype_j(32), uvec(3), bb_mask(1)],
   and it is split back out here into the names native takes.
   """
@@ -80,6 +77,7 @@ def our_features(model, cfg, single, asym_mask_2d):  # noqa: C901
 
   cls = {'rosettafold3': T.RoseTTAFold3TemplateEmbedding,
          'boltz2': T.Boltz2TemplateEmbedding,
+         'helixfold3': T.HelixFold3TemplateEmbedding,
          'openfold3': T.TemplateEmbedding, 'openbind0': T.TemplateEmbedding,
          'intellifold2': T.TemplateEmbedding,
          'opendde': T.TemplateEmbedding}.get(
@@ -130,10 +128,15 @@ def our_features(model, cfg, single, asym_mask_2d):  # noqa: C901
   assert a.shape[-1] == 108, 'expected 108 or 66 template channels, got %d' % a.shape[-1]
   o = 0
   out = {}
-  for name, w in (('template_distogram', 39), ('template_pseudo_beta_mask', 1),
-                  ('restype_i', 32), ('restype_j', 32),
-                  ('template_unit_vector', 3),
-                  ('template_backbone_frame_mask', 1)):
+  widths = (('template_distogram', 39), ('template_pseudo_beta_mask', 1),
+            ('restype_i', 32), ('restype_j', 32), ('template_unit_vector', 3),
+            ('template_backbone_frame_mask', 1))
+  if model == 'helixfold3':
+    # HelixFold3 places all geometry before the two restype blocks.
+    widths = (('template_distogram', 39), ('template_backbone_frame_mask', 1),
+              ('template_unit_vector', 3), ('template_pseudo_beta_mask', 1),
+              ('restype_i', 32), ('restype_j', 32))
+  for name, w in widths:
     out[name] = a[..., o:o + w] if w > 1 else a[..., o]
     o += w
   assert o == 108
@@ -872,6 +875,7 @@ def ours(model, cfg, model_dir, templates, z, pair_mask, multichain):
     # does not have, 50 unmapped). evoformer.py picks a per-family class.
     cls = {'rosettafold3': template_modules.RoseTTAFold3TemplateEmbedding,
            'boltz2': template_modules.Boltz2TemplateEmbedding,
+           'helixfold3': template_modules.HelixFold3TemplateEmbedding,
            'openfold3': template_modules.TemplateEmbedding,
            'openbind0': template_modules.TemplateEmbedding,
            'intellifold2': template_modules.TemplateEmbedding,

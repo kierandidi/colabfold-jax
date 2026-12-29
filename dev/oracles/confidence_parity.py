@@ -36,6 +36,13 @@ _PROTENIX_CKPT = {
 }
 
 
+def protenix_input_columns():
+  """Protenix and OpenDDE keep all 449 columns, with DNA unknowns last."""
+  from converters.openfold3 import _AF3_TO_OF3_AATYPE as perm
+  from converters.openfold3 import _OF3_UNK_DNA_AATYPE as dn
+  return np.r_[384 + perm, 416 + perm, 448, :384, 384 + dn, 416 + dn]
+
+
 def _cmp(tag, got, ref, mask=None, note=''):
   a = np.asarray(got, np.float64)
   b = np.asarray(ref, np.float64)
@@ -132,23 +139,10 @@ def native_protenix(model, batch, pos, rng, n, max_atoms):
     raise SystemExit('batch has %d atom slots, checkpoint has %d'
                      % (max_atoms, slots))
 
-  # s_inputs IS NOT SHARED. protenix's 449 columns are
-  # [atom(384), restype(32), profile(32), del_mean(1)]; ours are 447,
-  # [restype(31), profile(31), del_mean(1), atom(384)] with the residue alphabet
-  # permuted -- converters/openfold3.py `_reorder_target_feat_weights` is what
-  # the weights went through. So draw NATIVE's vector and derive ours with the
-  # same row selection, and ZERO the two native columns our layout drops: they
-  # are the nucleic classes, exactly zero on a protein input, and left random
-  # they would feed native rows that have no counterpart on our side at all.
-  from converters.openfold3 import _AF3_TO_OF3_AATYPE as _remap
-  idx = np.concatenate([384 + np.asarray(_remap), 416 + np.asarray(_remap),
-                        [448], np.arange(384)])
-  assert len(idx) == 447 and len(set(idx.tolist())) == 447
+  # All columns, including the DNA unknowns, must reach both sides.
+  idx = protenix_input_columns()
+  assert sorted(idx.tolist()) == list(range(c_s_inputs))
   s_inputs = (rng.normal(size=(n, c_s_inputs)) * 0.5).astype(np.float32)
-  drop = np.setdiff1d(np.arange(c_s_inputs), idx)
-  print('  s_inputs: %d native columns, %d ours, zeroing %d dropped %s'
-        % (c_s_inputs, len(idx), len(drop), drop.tolist()))
-  s_inputs[:, drop] = 0.0
   # EMBED_ABLATE isolates ONE term of the embedding path, which is otherwise
   # three terms summed into one tensor: the left/right target-feat projections,
   # the binned distance, and the unbinned distance. Zeroing s_inputs on BOTH
@@ -599,11 +593,8 @@ def native_opendde(model, batch, pos, rng, n, max_atoms):
         '%d slots, %d plddt bins'
         % (n_blocks, c_s, c_z, c_s_inputs, slots, b_plddt))
 
-  from converters.opendde import RESTYPE_PERM as _remap
-  idx = np.concatenate([384 + np.asarray(_remap), 416 + np.asarray(_remap),
-                        [448], np.arange(384)])
+  idx = protenix_input_columns()
   s_inputs = (rng.normal(size=(n, c_s_inputs)) * 0.5).astype(np.float32)
-  s_inputs[:, np.setdiff1d(np.arange(c_s_inputs), idx)] = 0.0
   s_inputs_ours = s_inputs[:, idx]
   s = (rng.normal(size=(n, c_s)) * 0.5).astype(np.float32)
   z = (rng.normal(size=(n, n, c_z)) * 0.5).astype(np.float32)

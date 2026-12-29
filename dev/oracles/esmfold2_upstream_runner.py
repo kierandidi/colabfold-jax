@@ -285,6 +285,27 @@ def _tower_precision():
   return 'fp32' if os.environ.get('ESM_TOWER_FP32') else 'bf16'
 
 
+def load_fastplms(model_name, checkpoint, *, load_esmc):
+  """Use the checked-out FastPLMs package in lieu of Hub remote code."""
+  from fastplms.models.esmfold2 import ESMFold2ExperimentalModel
+  import torch
+
+  if model_name not in _SYNTHYRA:
+    raise ValueError(f'Not a FastPLMs model: {model_name}')
+  if model_name in _LOADED:
+    if load_esmc and _LOADED[model_name]._esmc is None:
+      raise ValueError('Feature-only reference loaded. Start fold in a fresh interpreter.')
+    return _LOADED[model_name]
+  m, info = ESMFold2ExperimentalModel.from_pretrained(
+      checkpoint, local_files_only=True, output_loading_info=True,
+      dtype=torch.float32, load_esmc=load_esmc, esmc_precision=_tower_precision(),
+      attn_implementation='sdpa')
+  if any(info.values()):
+    raise ValueError(f'Unexpected FastPLMs checkpoint diagnostics: {info}')
+  _LOADED[model_name] = m.to(_dev()).eval()
+  return m
+
+
 def _model(model_name):
   if model_name in _LOADED:
     return _LOADED[model_name]

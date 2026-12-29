@@ -171,10 +171,9 @@ def _vendor(model, *args):
 def _s_inputs_to_ours(model, x):
   """The vendor's s_inputs in OUR column order, where the layouts differ.
 
-  The OF3-derived families (protenix, opendde, ...) are 449 wide with their own
-  restype order; ours is 447 = their two 32-class one-hots permuted to AF3's
-  order, the deletion mean, and the 384 atom-pooled channels -- the same map
-  denoise_parity and conditioning_parity build their inputs with.
+  OF3-derived families have 449 channels with their own residue order. Our
+  first 447 contain two AF3-ordered one-hots, the deletion mean and 384 atom
+  channels. Protenix, OpenDDE and HelixFold3 retain both DNA unknowns last.
   """
   if x.shape[-1] == 451 and model.startswith('esmfold2'):
     # ESMFold2: 384 atom channels, then 33-class restype and profile one-hots
@@ -191,9 +190,12 @@ def _s_inputs_to_ours(model, x):
     # row reads as a disagreement.
     if model == 'rosettafold3':
       from converters.rosettafold3 import _AF3_TO_RF3_AATYPE as remap
-    if model == 'helixfold3':
-      # its DN rides two trailing columns of ours (model.hf3_dn_columns)
-      from converters.helixfold3 import AF3_TO_HF3 as remap, HF3_UNK_DNA as dn
+    if model in ('protenix1', 'protenix2', 'mol1', 'opendde', 'opendde_v2', 'helixfold3'):
+      # The DNA unknown has its own two trailing columns (model.hf3_dn_columns).
+      if model == 'helixfold3':
+        from converters.helixfold3 import AF3_TO_HF3 as remap, HF3_UNK_DNA as dn
+      else:
+        from converters.openfold3 import _OF3_UNK_DNA_AATYPE as dn
       return x[..., np.concatenate([384 + remap, 416 + remap, [448], np.arange(384),
                                     [384 + dn, 416 + dn]])]
     idx = np.concatenate([384 + np.asarray(remap), 416 + np.asarray(remap),

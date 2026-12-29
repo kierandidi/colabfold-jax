@@ -27,7 +27,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from confidence_parity import _cmp                      # noqa: E402
+from confidence_parity import _cmp, protenix_input_columns  # noqa: E402
 from diffusion_parity import _stub_layer_norm           # noqa: E402
 
 
@@ -406,12 +406,9 @@ def native_protenix(model, batch, s_inputs, bonds, bond_types, n):
   c_s, c_s_inputs = g('linear_no_bias_sinit.weight').shape
   c_z = g('linear_no_bias_zinit1.weight').shape[0]
   print('  checkpoint: c_z %d, c_s %d, c_s_inputs %d' % (c_z, c_s, c_s_inputs))
-  from converters.openfold3 import _AF3_TO_OF3_AATYPE as _remap
-  idx = np.concatenate([384 + np.asarray(_remap), 416 + np.asarray(_remap),
-                        [448], np.arange(384)])
+  idx = protenix_input_columns()
   rng = np.random.default_rng(0)
   s449 = (rng.normal(size=(n, c_s_inputs)) * 0.5).astype(np.float32)
-  s449[:, np.setdiff1d(np.arange(c_s_inputs), idx)] = 0.0
   _OURS['s_inputs'] = s449[:, idx]
 
   tf = batch.token_features

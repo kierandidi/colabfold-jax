@@ -26,7 +26,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from atom_parity import flat_atom_features                 # noqa: E402
-from confidence_parity import _cmp                         # noqa: E402
+from confidence_parity import _cmp, protenix_input_columns  # noqa: E402
 from diffusion_parity import _stub_einx, _stub_layer_norm  # noqa: E402
 
 _PROTENIX_CKPT = {
@@ -816,12 +816,14 @@ def main(argv=None):
   from converters.openfold3 import _AF3_TO_OF3_AATYPE as _remap
   idx = np.concatenate([384 + np.asarray(_remap), 416 + np.asarray(_remap),
                         [448], np.arange(384)])
+  if args.model in _DIFF_SRC:
+    idx = protenix_input_columns()
   s449 = (rng.normal(size=(n_tok, 449)) * 0.5).astype(np.float32)
   s449[:, np.setdiff1d(np.arange(449), idx)] = 0.0
-  s447 = s449[:, idx]
+  s_ours = s449[:, idx]
   if args.model == 'boltz2':
     w = cfg.evoformer.seq_channel
-    s449 = s447 = (rng.normal(size=(n_tok, w)) * 0.5).astype(np.float32)
+    s449 = s_ours = (rng.normal(size=(n_tok, w)) * 0.5).astype(np.float32)
     print('  s_inputs is %d wide for this model (s_trunk is concatenated with '
           'it, not with a 449-channel target_feat), and both sides get the '
           'same array' % w)
@@ -831,7 +833,7 @@ def main(argv=None):
     s = g('s', 'score.in.s_trunk').reshape(n_tok, -1)
     z = g('z', 'dc.in.z_trunk').reshape(n_tok, n_tok, -1)
     if args.model == 'boltz2':
-      s449 = s447 = g('s_inputs', 'score.in.s_inputs').reshape(n_tok, -1)
+      s449 = s_ours = g('s_inputs', 'score.in.s_inputs').reshape(n_tok, -1)
     print('  REAL conditioning from %s: s %s, z %s'
           % (args.cond_npz, s.shape, z.shape))
   # Noisy coordinates, dense and flat, the same numbers either way.
@@ -841,7 +843,7 @@ def main(argv=None):
 
   x_ref = NATIVES[args.model](args.model, fb, feats, pos_flat, args.noise,
                               s449, s, z)
-  x_got = ours(args.model, cfg, model_dir, fb, pos_dense, args.noise, s447, s,
+  x_got = ours(args.model, cfg, model_dir, fb, pos_dense, args.noise, s_ours, s,
                z)
   x_got_flat = np.asarray(x_got)[feats['mask']]
   print('  shapes: ours %s -> flat %s | native %s'
@@ -857,7 +859,7 @@ def main(argv=None):
   pert = lambda x: (np.asarray(x) * (1 + 1e-6 * rng_f.normal(
       size=np.shape(x)))).astype(np.asarray(x).dtype)
   x_p = ours(args.model, cfg, model_dir, fb, pos_dense, args.noise,
-             pert(s447), pert(s), pert(z))
+             pert(s_ours), pert(s), pert(z))
   _cmp('x_denoised_floor', np.asarray(x_p)[feats['mask']], x_got_flat)
   d = np.sqrt(((x_got_flat - x_ref) ** 2).sum(-1))
   print('  per-atom distance: mean %.4f A, max %.4f A, rms(native) %.2f'

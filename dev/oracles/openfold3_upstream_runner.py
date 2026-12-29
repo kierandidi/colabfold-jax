@@ -159,6 +159,40 @@ def _trivial_msa(msa, seq):
   return (not msa) or msa.strip() == '>q\n%s' % seq
 
 
+def _write_template(mmcif, path):
+  """Give the upstream CIF reader the template's canonical sequence.
+
+  An exported search hit can retain the full entity_poly_seq table but
+  omit entity_poly.pdbx_seq_one_letter_code_can. OpenFold's CIF-direct
+  parser skips such files, yielding an empty template batch. Derive the
+  missing field from SEQRES, including unresolved residues. Atom sites
+  alone can have gaps, and the query can differ from the hit.
+  """
+  from biotite.sequence import ProteinSequence
+  from biotite.structure.io.pdbx import CIFFile
+
+  cif = CIFFile.deserialize(mmcif)
+  poly = cif.block['entity_poly']
+  key = 'pdbx_seq_one_letter_code_can'
+  if key not in poly:
+    seq = cif.block['entity_poly_seq']
+    canonical = []
+    ids = seq['entity_id'].as_array(str)
+    for entity in poly['entity_id'].as_array(str):
+      selected = ids == entity
+      numbers = seq['num'].as_array(int)[selected]
+      order = np.argsort(numbers)
+      if not len(order) or not np.array_equal(numbers[order], np.arange(1, len(order) + 1)):
+        raise ValueError(f'Incomplete or ambiguous template sequence for entity {entity}')
+      codes = seq['mon_id'].as_array(str)[selected][order]
+      canonical.append(''.join(ProteinSequence.convert_letter_3to1(code) for code in codes))
+    poly[key] = canonical
+    mmcif = cif.serialize()
+  with open(path, 'w') as f:
+    f.write(mmcif)
+  return poly['pdbx_strand_id'].as_array(str)[0].split(',')[0].strip()
+
+
 def _of3_query(j, msa_root):
   """AF3 fold-input JSON -> OF3's InferenceQuerySet JSON.
 
@@ -211,11 +245,8 @@ def _of3_query(j, msa_root):
         paths, tchains = [], []
         for k, t in enumerate(e['templates']):
           p = os.path.join(d, 't%s%d.cif' % (ids[0].lower(), k))
-          with open(p, 'w') as f:
-            f.write(t['mmcif'])
-          import gemmi
+          tchains.append(_write_template(t['mmcif'], p))
           paths.append(p)
-          tchains.append(gemmi.cif.read(p).sole_block().find_value('_entity_poly.pdbx_strand_id').split(',')[0].strip())
         c['template_cif_paths'] = paths
         c['template_cif_chain_ids'] = tchains
     elif kind == 'ligand':

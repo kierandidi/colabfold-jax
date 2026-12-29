@@ -110,12 +110,13 @@ def _opendde_json(j, out_dir=None):
   InferenceMSAFeaturizer reads before the *Path fields), exactly as the AF3
   JSON carries them; a query-only MSA is treated as none, as for protenix.
   """
-  seqs, entity_of = [], {}
+  seqs, entity_of, copy_of = [], {}, {}
   for entry in j['sequences']:
     (kind, e), = entry.items()
     ids = e['id'] if isinstance(e['id'], list) else [e['id']]
-    for cid in ids:
+    for copy, cid in enumerate(ids, 1):
       entity_of[cid] = len(seqs) + 1
+      copy_of[cid] = copy
     if kind == 'protein':
       d = {'sequence': e['sequence'], 'count': len(ids)}
       mods = [{'ptmType': 'CCD_' + m['ptmType'], 'ptmPosition': m['ptmPosition']}
@@ -136,6 +137,8 @@ def _opendde_json(j, out_dir=None):
               for m in e.get('modifications', [])]
       if mods:
         d['modifications'] = mods
+      if kind == 'rna' and not _trivial_msa(e.get('unpairedMsa'), e['sequence']):
+        d['unpairedMsa'] = e['unpairedMsa']
       seqs.append({'rnaSequence' if kind == 'rna' else 'dnaSequence': d})
     elif kind == 'ligand':
       if 'smiles' in e:
@@ -148,20 +151,23 @@ def _opendde_json(j, out_dir=None):
             ['CCD'] + list(e['ccdCodes'])), 'count': len(ids)}})
     else:
       raise NotImplementedError(kind)
+    next(iter(seqs[-1].values()))['id'] = ids
   out = {'sequences': seqs, 'name': j['name']}
   if j.get('bondedAtomPairs'):
     out['covalent_bonds'] = [
-        {'entity1': entity_of[a[0]], 'position1': a[1], 'atom1': a[2],
-         'entity2': entity_of[b[0]], 'position2': b[1], 'atom2': b[2]}
+        {'entity1': entity_of[a[0]], 'copy1': copy_of[a[0]], 'position1': a[1], 'atom1': a[2],
+         'entity2': entity_of[b[0]], 'copy2': copy_of[b[0]], 'position2': b[1], 'atom2': b[2]}
         for a, b in j['bondedAtomPairs']]
   return [out]
 
 
-def _has_msa(out_dir):
+def _msa_flags(out_dir):
   with open(os.path.join(out_dir, 'opendde.json')) as f:
     job, = json.load(f)
-  return any('unpairedMsa' in e.get('proteinChain', {}) or
-             'pairedMsa' in e.get('proteinChain', {}) for e in job['sequences'])
+  protein = any('unpairedMsa' in e.get('proteinChain', {}) or
+                'pairedMsa' in e.get('proteinChain', {}) for e in job['sequences'])
+  rna = any('unpairedMsa' in e.get('rnaSequence', {}) for e in job['sequences'])
+  return protein or rna, rna
 
 
 def _configs(model, out_dir, dtype='fp32', n_cycle=None, n_sample=None):
@@ -179,11 +185,14 @@ def _configs(model, out_dir, dtype='fp32', n_cycle=None, n_sample=None):
   # then the CLI args again on top), driven by an arg string as its CLI is.
   # Kernels are an implementation choice, not the model: torch everywhere
   # (no cuequivariance; OpenDDE has no deepspeed path).
+  use_msa, use_rna_msa = _msa_flags(out_dir)
   args = ('--model_name %s --input_json_path %s --dump_dir %s '
           '--load_checkpoint_path %s --dtype %s --triangle_attention torch '
           '--triangle_multiplicative torch --seeds 1 --use_msa %s'
           % (NAMES[model], os.path.join(out_dir, 'opendde.json'), out_dir,
-             _ckpt(model), dtype, 'true' if _has_msa(out_dir) else 'false'))
+             _ckpt(model), dtype, 'true' if use_msa else 'false'))
+  if use_rna_msa:
+    args += ' --use_rna_msa true'
   # TF32: OpenDDE's inference defaults turn it on (inference_defaults.py,
   # enable_tf32=True -> OpenDDE.__init__ sets torch.backends.cuda.matmul /
   # cudnn.allow_tf32), so on a GPU every matmul rounds to a 10-bit mantissa
@@ -213,6 +222,9 @@ def _configs(model, out_dir, dtype='fp32', n_cycle=None, n_sample=None):
     import shutil
     tdir = _template_dir(out_dir)
     c.data.template.prot_template_mmcif_dir = os.path.join(tdir, 'mmcif')
+    # The stock cache keys on PDB and chain alone. Keep independently
+    # supplied copies of a chain from reusing one another's parsed mmCIF.
+    c.data.template.prot_template_cache_dir = os.path.join(tdir, 'cache')
     c.data.template.release_dates_path = os.path.join(tdir, 'release_dates.json')
     c.data.template.obsolete_pdbs_path = os.path.join(tdir, 'obsolete.json')
     c.data.template.kalign_binary_path = shutil.which('kalign') or dev_path('~/.local/bin/kalign')
@@ -271,9 +283,11 @@ def featurise(model, case_json, out_dir):
            token_pad=np.ones(f['residue_index'].shape[-1], bool),
            **{'feat.ref_pos': f['ref_pos'].numpy(),
               'feat.ref_space_uid': f['ref_space_uid'].numpy()},
-           # the template features OpenDDE built (for a field-by-field diff against ours)
+           # Raw alignment, template and structural features for direct comparison.
            **{'feat.' + k: np.asarray(v) for k, v in f.items()
-              if k.startswith('template') and hasattr(v, 'shape')})
+              if (k.startswith('template') or k in ('msa', 'parent_residue_idx', 'subtoken_role_id',
+                                                     'twin_token_idx'))
+              and hasattr(v, 'shape')})
 
 
 def forward(model, out_dir, in_npz, out_npz):
