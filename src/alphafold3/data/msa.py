@@ -40,8 +40,10 @@ class Error(Exception):
 
 def _featurize(seq: str, chain_poly_type: str) -> str | list[int]:
   if mmcif_names.is_standard_polymer_type(chain_poly_type):
+    # Stockholm/HHsuite-padded A3Ms use '.' as insertion-column padding, which
+    # is neither a match-column gap ('-') nor a residue insertion ([a-z]).
     featurized_seqs, _ = msa_features.extract_msa_features(
-        msa_sequences=[seq], chain_poly_type=chain_poly_type
+        msa_sequences=[seq.replace('.', '')], chain_poly_type=chain_poly_type
     )
     return featurized_seqs[0].tolist()
   # For anything else simply require an identical match.
@@ -85,8 +87,16 @@ class Msa:
     if len(sequences) != len(descriptions):
       raise ValueError('The number of sequences and descriptions must match.')
 
-    self.query_sequence = query_sequence
     self.chain_poly_type = chain_poly_type
+
+    if mmcif_names.is_standard_polymer_type(chain_poly_type):
+      # Strip Stockholm/HHsuite insertion-column '.' padding so deduplication,
+      # query comparison, empty fallback, and C++ A3M featurisation see
+      # canonical A3M rows.
+      query_sequence = query_sequence.replace('.', '')
+      sequences = [seq.replace('.', '') for seq in sequences]
+
+    self.query_sequence = query_sequence
 
     if not deduplicate:
       self.sequences = sequences
@@ -184,14 +194,16 @@ class Msa:
     all_sequences = []
     all_descriptions = []
 
+    strip_dots = mmcif_names.is_standard_polymer_type(chain_poly_type)
     for a3m in a3ms:
       sequences, descriptions = parsers.parse_fasta(a3m)
+      first_seq = sequences[0].replace('.', '') if strip_dots else sequences[0]
       if query_sequence is None:
-        query_sequence = sequences[0]
+        query_sequence = first_seq
 
-      if sequences[0] != query_sequence:
+      if first_seq != query_sequence:
         raise ValueError(
-            f'Query sequences must match: {sequences[0]=} != {query_sequence=}'
+            f'Query sequences must match: {first_seq=} != {query_sequence=}'
         )
       all_sequences.extend(sequences)
       all_descriptions.extend(descriptions)

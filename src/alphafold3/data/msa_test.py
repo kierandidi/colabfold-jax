@@ -160,6 +160,98 @@ class MsaTest(parameterized.TestCase):
     self.assertEqual(single_msa.sequences, ['ADXXCXE', 'DEF'])
     self.assertEqual(single_msa.descriptions, ['seq1', 'seq2'])
 
+  def test_stockholm_dot_insertion_gaps_ignored(self):
+    a3m = '>q\nAC..DE\n>h1\nAc.gC-E..\n>h2\n..AC..DE\n>h3\nACDE\n'
+    ref_a3m = '>q\nACDE\n>h1\nAcgC-E\n'
+    parsed = msa.Msa.from_a3m(
+        query_sequence='ACDE',
+        chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+        a3m=a3m,
+        deduplicate=True,
+    )
+    ref = msa.Msa.from_a3m(
+        query_sequence='ACDE',
+        chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+        a3m=ref_a3m,
+        deduplicate=True,
+    )
+    # h2 ('..AC..DE') and h3 ('ACDE') deduplicate against q ('AC..DE').
+    self.assertEqual(parsed.depth, 2)
+    self.assertEqual(parsed.sequences, ['ACDE', 'AcgC-E'])
+    self.assertNotIn('.', parsed.to_a3m())
+    feats = parsed.featurize()
+    ref_feats = ref.featurize()
+    self.assertEqual(feats['msa'].tolist(), ref_feats['msa'].tolist())
+    # '.' must not count as an insertion in deletion_matrix (only 'c' and 'g').
+    self.assertEqual(feats['deletion_matrix'].tolist(), [[0, 0, 0, 0], [0, 2, 0, 0]])
+    # Dotted query_sequence is normalized consistently across empty/merge paths.
+    empty = msa.Msa.from_empty('AC..DE', mmcif_names.PROTEIN_CHAIN)
+    self.assertEqual(empty.query_sequence, 'ACDE')
+    self.assertEqual(empty.sequences, ['ACDE'])
+    self.assertEqual(empty.featurize()['msa'].tolist(), ref_feats['msa'][:1].tolist())
+    empty_a3m = msa.Msa.from_a3m('AC..DE', mmcif_names.PROTEIN_CHAIN, a3m='')
+    self.assertEqual(empty_a3m.sequences, ['ACDE'])
+    self.assertEqual(empty_a3m.featurize()['msa'].tolist(), ref_feats['msa'][:1].tolist())
+    merged_msas = msa.Msa.from_multiple_msas([
+        msa.Msa('AC..DE', mmcif_names.PROTEIN_CHAIN, ['AC..DE'], ['q']),
+        msa.Msa('ACDE', mmcif_names.PROTEIN_CHAIN, ['ACDE', 'A-DE'], ['q', 'h']),
+    ])
+    self.assertEqual(merged_msas.query_sequence, 'ACDE')
+    self.assertEqual(merged_msas.depth, 2)
+    # deduplicate=False and from_multiple_a3ms also strip Stockholm dots.
+    raw = msa.Msa.from_a3m(
+        query_sequence='ACDE',
+        chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+        a3m=a3m,
+        deduplicate=False,
+    )
+    self.assertEqual(raw.depth, 4)
+    self.assertEqual(raw.featurize()['deletion_matrix'].tolist()[1], [0, 2, 0, 0])
+    merged = msa.Msa.from_multiple_a3ms(
+        a3ms=['>q\nAC..DE\n>h1\nAc.C-E\n', '>q\nACDE\n>h2\nA-D.E\n'],
+        chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+        deduplicate=True,
+    )
+    self.assertEqual(merged.depth, 3)
+    self.assertTrue(
+        msa.sequences_are_feature_equivalent(
+            'AC..DE', 'ACDE', mmcif_names.PROTEIN_CHAIN
+        )
+    )
+    # Nucleic (RNA and DNA) A3Ms with Stockholm dots should match dot-free refs.
+    rna = msa.Msa.from_a3m(
+        query_sequence='ACGU',
+        chain_poly_type=mmcif_names.RNA_CHAIN,
+        a3m='>q\nAC.GU\n>h\nAa..C-U\n',
+    )
+    rna_ref = msa.Msa.from_a3m(
+        query_sequence='ACGU',
+        chain_poly_type=mmcif_names.RNA_CHAIN,
+        a3m='>q\nACGU\n>h\nAaC-U\n',
+    )
+    self.assertEqual(rna.featurize()['msa'].tolist(), rna_ref.featurize()['msa'].tolist())
+    self.assertEqual(rna.featurize()['deletion_matrix'].tolist(), [[0, 0, 0, 0], [0, 1, 0, 0]])
+    dna = msa.Msa.from_a3m(
+        query_sequence='ACGT',
+        chain_poly_type=mmcif_names.DNA_CHAIN,
+        a3m='>q\nAC.GT\n>h\nAa..C-T\n',
+    )
+    dna_ref = msa.Msa.from_a3m(
+        query_sequence='ACGT',
+        chain_poly_type=mmcif_names.DNA_CHAIN,
+        a3m='>q\nACGT\n>h\nAaC-T\n',
+    )
+    self.assertEqual(dna.featurize()['msa'].tolist(), dna_ref.featurize()['msa'].tolist())
+    self.assertEqual(dna.featurize()['deletion_matrix'].tolist(), [[0, 0, 0, 0], [0, 1, 0, 0]])
+    # Non-standard polymer types keep '.' unchanged.
+    other = msa.Msa(
+        query_sequence='A.B',
+        chain_poly_type=mmcif_names.OTHER_CHAIN,
+        sequences=['A.B'],
+        descriptions=['q'],
+    )
+    self.assertEqual(other.sequences, ['A.B'])
+
   @parameterized.named_parameters(
       ('bad_lengths', 'A', ['A', 'B'], ['1', '2', '3']),
       ('bad_first_seq', 'AGA', ['A', 'B'], ['1', '2']),
