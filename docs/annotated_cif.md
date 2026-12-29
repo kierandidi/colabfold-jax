@@ -179,6 +179,29 @@ normalized coordinate annotations and chemistry. It retains search requests
 that have not yet run. Its controls no longer depend on the source MSA or
 external template files.
 
+## Protein crops
+
+For each cropped protein chain, supply the original CCD residue names and the
+zero-based source index of every retained residue in structural order. For
+example, a chain containing only ALA and GLY can carry these controls.
+
+```json
+{"chains": {"A": {"proteinContext": {
+  "residues": ["LYS", "ALA", "SEP", "GLY", "SER"], "indices": [1, 3]
+}}}}
+```
+
+All ESMFold2 variants run ESM-C on the original chain. Chai-1 does the same
+with ESM2. Each tower uses its own modified-residue alphabet. The model then
+gathers the retained rows before projection. Atom sites, templates and MSAs
+still describe the cropped query. Other model families keep their existing
+feature paths. Without `proteinContext` the tower embeds the visible chain,
+since gaps in author numbering cannot specify missing residues.
+
+The indices must increase strictly, remain in bounds and match the retained
+CCD identities exactly. The prepared CIF preserves this mapping.
+`proteinContext` is also a ColabFold extension on the JSON `protein` object.
+
 ## Sequence-only requests
 
 Use `write_fold_input_cif(fold_input, path)` for an ordinary JSON `Input` without
