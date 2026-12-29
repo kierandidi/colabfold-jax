@@ -243,11 +243,12 @@ def _esm2_forward_block(x, w, pos, heads, head_dim, scale, dtype):
 
 _BLOCKS = {'esmc': _esmc_forward_block, 'esm2': _esm2_forward_block}
 
-# ESM2 is trained with token_dropout, which rescales the embedding by
-# (1 - mask_ratio_train) / (1 - mask_ratio_observed). At inference there are no
-# <mask> tokens, so the observed ratio is 0 and this collapses to a constant
-# 1 - 0.15*0.8. It is a plain scalar on the tower's INPUT and easy to miss;
-# dropping it shifts every hidden state.
+# ESM2 is trained with token_dropout: <mask> embeddings are zeroed and the
+# remaining embeddings are rescaled by
+# (1 - mask_ratio_train) / (1 - mask_ratio_observed), where
+# mask_ratio_train = 0.15 * 0.8 and mask_ratio_observed is the fraction of
+# non-pad tokens equal to <mask> (facebookresearch/esm/esm/model/esm2.py).
+# With no <mask> tokens, mask_ratio_observed is 0 and this reduces to * 0.88.
 _ESM2_TOKEN_DROPOUT = 1.0 - 0.15 * 0.8
 
 
@@ -274,11 +275,24 @@ def _forward_impl(ids, p, *, family, heads, head_dim, scale, all_states):
   # scale 0.209, ~4e-03 relative. The gather is exact, so the soft path has to
   # be too or it is a different tower.
   if ids.ndim == 2:
+    if family == 'esm2':
+      table = table.at[MASK].set(0.0)
     embed = jnp.matmul(ids.astype(dtype), table, precision='highest')
   else:
     embed = table[ids]
   if family == 'esm2':
-    embed = embed * _ESM2_TOKEN_DROPOUT
+    if ids.ndim == 2:
+      mask_count = jnp.sum(ids[:, MASK].astype(dtype))
+      src_len = jnp.sum(1.0 - ids[:, PAD].astype(dtype))
+    else:
+      is_mask = ids == MASK
+      embed = jnp.where(is_mask[:, None], jnp.zeros_like(embed), embed)
+      mask_count = jnp.sum(is_mask).astype(dtype)
+      src_len = jnp.sum(ids != PAD).astype(dtype)
+    mask_ratio_observed = mask_count / jnp.where(src_len > 0.0, src_len, 1.0)
+    denom = 1.0 - mask_ratio_observed
+    safe_denom = jnp.where(denom > 0.0, denom, 1.0)
+    embed = (embed * _ESM2_TOKEN_DROPOUT) / safe_denom
   pos = jnp.arange(n_len, dtype=jnp.float32)
   xs = {k[len('blocks/'):]: v for k, v in p.items() if k.startswith('blocks/')}
   block = _BLOCKS[family]
@@ -704,6 +718,13 @@ def embed(sequences, model_dir=None, family='esmc', tower=None,
     # This used to raise rather than fold: the wrapping was described in a
     # docstring and never implemented, while a comment in run_alphafold said it
     # WAS implemented but ungated. It was neither.
+  if not rows:
+    shape = (
+        (0, dims['n_layers'] + 1, dims['d_model'])
+        if family == 'esmc'
+        else (0, dims['d_model'])
+    )
+    return np.zeros(shape, dtype=np.float32)
   return np.concatenate(rows, axis=0).astype(np.float32)
 
 
