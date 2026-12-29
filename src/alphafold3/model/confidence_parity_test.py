@@ -98,3 +98,24 @@ def test_confidence_head_positional_token_features_stays_compatible():
   params = list(inspect.signature(confidence_head.ConfidenceHead.__call__).parameters)
   assert params.index('token_features') == 6
   assert params[-1] == 'output_asym_id'
+
+
+def test_has_clash_rf3_ratio_is_over_the_number_of_samples():
+  # foundry CountClashingChains divides a chain pair's clashing-atom-pair count by
+  # max(chain_i.coord.shape[0], chain_j.coord.shape[0]) of an AtomArrayStack: D, the
+  # number of samples. Two chains of 40 atoms with 3 clashing pairs: with 5 samples
+  # 3 / 5 > 0.5 clashes, with 6 samples 3 / 6 does not (and HelixFold3's
+  # per-smaller-chain ratio, 3 / 40, never would).
+  a = np.stack([np.arange(40, dtype=np.float32) * 5.0, np.zeros(40), np.zeros(40)], -1)
+  b = a + np.array([0.0, 50.0, 0.0], dtype=np.float32)
+  b[:3] = a[:3] + np.array([0.5, 0.0, 0.0], dtype=np.float32)
+  coords = np.concatenate([a, b]).astype(np.float32)
+  chain_id = np.array(['A'] * 40 + ['B'] * 40, dtype=object)
+  chain_type = np.array([mmcif_names.PROTEIN_CHAIN] * 80, dtype=object)
+  struc = SimpleNamespace(coords=coords, chain_id=chain_id, chain_type=chain_type)
+  assert confidences.has_clash_rf3(struc, num_samples=5) == 1.0
+  assert confidences.has_clash_rf3(struc, num_samples=6) == 0.0
+  assert confidences.has_clash_helixfold3(struc) == 0.0
+  # one polymer chain never clashes
+  one = SimpleNamespace(coords=a, chain_id=chain_id[:40], chain_type=chain_type[:40])
+  assert confidences.has_clash_rf3(one, num_samples=1) == 0.0

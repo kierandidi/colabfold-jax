@@ -1840,9 +1840,11 @@ class Model(hk.Module):
     ) as executor:
       # helixfold3, protenix, and chai-1 flag clashes over polymer chain pairs only
       # (chai-1 uses inclusive >= 100 / >= 0.5 thresholds)
+      # rf3: foundry's CountClashingChains, whose ratio is over the number of samples (see has_clash_rf3)
       clash_fn = (
           confidences.has_clash_chai1 if chai1 else
           confidences.has_clash_helixfold3 if hf3 or px else
+          functools.partial(confidences.has_clash_rf3, num_samples=len(pred_structures)) if rf3 else
           confidences.has_clash
       )
       has_clash = list(executor.map(clash_fn, pred_structures))
@@ -1864,9 +1866,13 @@ class Model(hk.Module):
           0.8 * iptm[idx] + 0.2 * ptm[idx] - 1.0 * has_clash[idx] if hf3 else
           # protenix family and chai-1: 0.8 * ipTM + 0.2 * pTM - 100 * has_clash (no disorder bonus)
           0.8 * iptm[idx] + 0.2 * ptm[idx] - 100.0 * has_clash[idx] if (px or chai1) else
+          # RoseTTAFold3's (foundry rf3/inference_engines/rf3.py compute_ranking_score): 0.8 * ipTM +
+          # 0.2 * pTM - 100 * has_clash, no disorder term; one chain's ipTM is 0 there (ComputeIPTM over
+          # an empty interface mask), so a single chain ranks 0.2 * pTM
+          0.8 * iptm[idx] + 0.2 * ptm[idx] - 100.0 * has_clash[idx] if rf3 else
           confidences.get_ranking_score(
               ptm=ptm[idx],
-              iptm=np.nan if ((rf3 or ef2) and empty_global_interface) else iptm[idx],
+              iptm=np.nan if (ef2 and empty_global_interface) else iptm[idx],
               fraction_disordered_=fraction_disordered[idx],
               has_clash_=has_clash[idx],
           ))

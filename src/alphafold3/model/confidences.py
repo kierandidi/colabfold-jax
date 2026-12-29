@@ -577,7 +577,7 @@ def get_iptm_xchain(chain_pair_iptm: np.ndarray) -> np.ndarray:
   return iptm_xchain
 
 
-def _has_polymer_pair_clash(struc, *, inclusive: bool) -> float:
+def _has_polymer_pair_clash(struc, *, inclusive: bool, ratio_over=None) -> float:
   polymer = ~np.isin(struc.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))
   coords = np.asarray(struc.coords)[polymer]
   chains = np.asarray(struc.chain_id)[polymer]
@@ -594,7 +594,7 @@ def _has_polymer_pair_clash(struc, *, inclusive: bool) -> float:
       if not len(pb):
         continue
       n_clash = float((np.linalg.norm(pa[None] - pb[:, None], axis=-1) < 1.1).sum())
-      ratio = n_clash / min(len(pa), len(pb))
+      ratio = n_clash / (min(len(pa), len(pb)) if ratio_over is None else ratio_over)
       if inclusive:
         if n_clash >= 100 or ratio >= 0.5:
           return 1.0
@@ -615,6 +615,16 @@ def has_clash_chai1(struc) -> float:
   a pair of chains clashes when at least 100 atom PAIRS sit closer than 1.1 A, or at least
   half of the smaller chain's atom count; one polymer chain never clashes."""
   return _has_polymer_pair_clash(struc, inclusive=True)
+
+
+def has_clash_rf3(struc, num_samples: int) -> float:
+  """RoseTTAFold3's clash test (foundry rf3/metrics/clashing_chains.py CountClashingChains): over
+  pairs of POLYMER units, a clash when more than 100 atom pairs sit closer than 1.1 A, or when that
+  count over `max(chain_i.coord.shape[0], chain_j.coord.shape[0])` exceeds 0.5. The coords there are
+  an AtomArrayStack's, [D, atoms, 3], so shape[0] is D - the number of diffusion samples in the
+  batch, not an atom count - and the second test reads `count > D / 2`. Reproduced as written:
+  this is the test whose verdict RF3's ranking_score carries."""
+  return _has_polymer_pair_clash(struc, inclusive=False, ratio_over=num_samples + 1e-6)
 
 
 def predicted_tm_score(
