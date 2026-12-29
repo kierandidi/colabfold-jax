@@ -526,7 +526,9 @@ class Boltz2TemplateEmbedding(hk.Module):
       res_type_i(33) + res_type_j(33) one-hots.
     * frame = Boltz compute_frame(N,CA,C): e1=(C-CA)^, e2=orth(N-CA)^, e3=e1xe2, t=CA.
       unit_vector[i,j] = R_j^T @ (ca_i - t_j) (exact matmul).
-    * res_type token = aatype + 2 (AF3->Boltz vocab), token 0 where not covered.
+    * res_type token = aatype + 2 (AF3->Boltz vocab) wherever the template maps the residue, resolved or not
+      (stock compute_template_features sets res_type for every mapped token); token 0 (pad) where unmapped, which
+      the boltz2 featuriser pads with GAP (template_padding_restype=21).
     * forward: v = z_proj(z_norm(z)) + a_proj(a_tij); v = v + pairformer(v) x2;
       v = v_norm(v); aggregate over templates (mean of present); u = u_proj(relu(u)).
   N/CA/C come from RESTYPE_RIGIDGROUP_DENSE_ATOM_IDX group 0, whose atom order is
@@ -543,6 +545,7 @@ class Boltz2TemplateEmbedding(hk.Module):
     (N,24,3), atom_mask (N,24), asym_mask_2d (N,N). Returns (N,N,109)."""
     N = aatype.shape[0]
     covered = (atom_mask.sum(-1) > 0)                                   # (N,)
+    mapped = (aatype != 21)                                             # (N,), GAP=21 is unmapped/padded
     # CB (pseudo-beta) + mask
     cb, cb_mask = scoring.pseudo_beta_fn(aatype, atom_positions, atom_mask, use_jax=True)
     # backbone N/CA/C via group 0 (order [C, CA, N])
@@ -562,13 +565,13 @@ class Boltz2TemplateEmbedding(hk.Module):
     e3 = jnp.cross(e1, e2)
     rot = jnp.stack([e1, e2, e3], axis=-1)                             # (N,3,3), columns e1,e2,e3
     t = ca                                                             # (N,3)
-    # A covered UNK is boltz's ATOMISED template residue (a modified amino acid; model_features.
-    # _boltz_template_mmcif): its token has no frame -- mask 0, frame_rot identity, frame_t 0 -- and boltz does not
-    # mask the unit vector by the frame mask, so R_j = I, t_j = 0 still enter it. Its CA/CB are its one atom (N).
+    # Modified (UNK/atomised) or missing-backbone template tokens have no valid N/CA/C frame:
+    # stock sets frame_mask=0, identity rotation, and zero translation, while keeping direction channels active.
     atomised = covered & (aatype == 20)
     frame_mask = jnp.where(atomised, 0.0, frame_mask)
-    rot = jnp.where(atomised[:, None, None], jnp.eye(3, dtype=rot.dtype), rot)
-    t = jnp.where(atomised[:, None], 0.0, t)
+    valid_frame = frame_mask > 0
+    rot = jnp.where(valid_frame[:, None, None], rot, jnp.eye(3, dtype=rot.dtype))
+    t = jnp.where(valid_frame[:, None], t, 0.0)
     # distogram (38) over CB-CB
     cb_d = jnp.sqrt(jnp.sum((cb[:, None] - cb[None]) ** 2, -1) + 1e-10)
     bnd = jnp.linspace(3.25, 50.75, 37)
@@ -583,7 +586,7 @@ class Boltz2TemplateEmbedding(hk.Module):
     b_cb = (cb_mask[:, None] * cb_mask[None])[..., None]
     b_fr = (frame_mask[:, None] * frame_mask[None])[..., None]
     a_geo = jnp.concatenate([disto, b_cb, uvec, b_fr], -1) * asym_mask_2d[..., None]
-    tok = jnp.where(covered, aatype + 2, 0)
+    tok = jnp.where(mapped, aatype + 2, 0)
     rt = jax.nn.one_hot(tok, 33)                                       # (N,33)
     rt_i = jnp.broadcast_to(rt[:, None, :], (N, N, 33))
     rt_j = jnp.broadcast_to(rt[None, :, :], (N, N, 33))

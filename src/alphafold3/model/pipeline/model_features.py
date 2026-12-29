@@ -3700,7 +3700,12 @@ def cyclic_period(batch, chains=True, fold_input=None):
     period[selected] = len(np.unique(residue_index[selected]))
 
   if chains is True:
-    for a in np.unique(asym_id[asym_id > 0]):
+    is_ligand = (np.asarray(batch['is_ligand']).astype(bool)
+                 if 'is_ligand' in batch else np.zeros(asym_id.shape, bool))
+    is_water = (np.asarray(batch['is_water']).astype(bool)
+                if 'is_water' in batch else np.zeros(asym_id.shape, bool))
+    polymer = (asym_id > 0) & ~is_ligand & ~is_water
+    for a in np.unique(asym_id[polymer]):
       wrap_at_own_length(a)
   elif isinstance(chains, dict):
     for key, value in chains.items():
