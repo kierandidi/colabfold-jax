@@ -234,6 +234,8 @@ def unknown_restype_templates(batch, fold_input):
     grp = asym_of.get(str(chain.id))
     if grp is None:
       continue                  # the cleaning dropped this chain
+    if int((asym == grp).sum()) <= 4:
+      continue                  # four tokens or fewer: no template (AF3 features.py; OF3 min_n_tokens_per_chain 5)
     for k, t in enumerate(chain.templates[:aatype.shape[0]]):
       struc = structure.from_mmcif(t.mmcif, fix_mse_residues=False, fix_arginines=False, include_bonds=False,
                                    include_water=False, include_other=True).filter_to_entity_type(protein=True)
