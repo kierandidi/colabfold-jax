@@ -353,12 +353,10 @@ class Hit:
     ):
       return False
 
-    # Exclude hits with unresolved residues.
-    if not self.is_valid:
-      return False
-
-    # Exclude hits with too few alignments.
+    # Exclude hits with unresolved residues or too few alignments.
     try:
+      if not self.is_valid:
+        return False
       if min_align_ratio is not None and self.align_ratio <= min_align_ratio:
         return False
     except template_realign.AlignmentError as e:
@@ -560,9 +558,16 @@ class Templates:
     if filter_config is None:
       hits = tuple(hit_generator(a3m))
     else:
+      cutoffs = [max_template_date]
+      if query_release_date is not None:
+        cutoffs.append(
+            query_release_date - datetime.timedelta(days=_DAYS_BEFORE_QUERY_DATE)
+        )
+      if filter_config.max_template_date is not None:
+        cutoffs.append(filter_config.max_template_date)
       hits = _filter_hits(
           hit_generator(a3m),
-          release_date_cutoff=filter_config.max_template_date,
+          release_date_cutoff=min(cutoffs),
           max_subsequence_ratio=filter_config.max_subsequence_ratio,
           min_align_ratio=filter_config.min_align_ratio,
           min_hit_length=filter_config.min_hit_length,

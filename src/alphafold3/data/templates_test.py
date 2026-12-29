@@ -786,6 +786,89 @@ class TemplatesV2Test(test_utils.StructureTestCase):
       hits_and_strucs = found_templates.get_hits_with_structures()
     self.assertLen(hits_and_strucs, 2)
 
+  @parameterized.parameters(None, 0.5)
+  def test_hit_keep_returns_false_on_alignment_error(self, min_align_ratio):
+    hit = templates.Hit(
+        pdb_id='bad1',
+        auth_chain_id='A',
+        hmmsearch_sequence='ABCDEFGH',
+        structure_sequence='XABCDEFGHIJ',
+        query_sequence=_ARTIFICIAL_QUERY_SEQUENCE,
+        unresolved_res_indices=[],
+        start_index=0,
+        end_index=8,
+        full_length=8,
+        release_date=datetime.date(2010, 1, 1),
+        chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+    )
+    self.assertFalse(
+        hit.keep(
+            release_date_cutoff=None,
+            max_subsequence_ratio=None,
+            min_hit_length=None,
+            min_align_ratio=min_align_ratio,
+        )
+    )
+
+  @parameterized.named_parameters(
+      (
+          'max_template_date_stricter_than_filter_config',
+          datetime.date(2015, 1, 1),
+          None,
+          datetime.date(3000, 1, 1),
+          {'abcd'},
+      ),
+      (
+          'query_release_date_cutoff_enforced',
+          datetime.date(3000, 1, 1),
+          datetime.date(2015, 1, 1),
+          datetime.date(3000, 1, 1),
+          {'abcd'},
+      ),
+      (
+          'filter_config_date_stricter_than_max_template_date',
+          datetime.date(3000, 1, 1),
+          None,
+          datetime.date(2015, 1, 1),
+          {'abcd'},
+      ),
+  )
+  def test_from_hmmsearch_a3m_enforces_release_date_cutoff(
+      self,
+      max_template_date,
+      query_release_date,
+      filter_max_date,
+      expected_pdb_ids,
+  ):
+    def mocked_parse_hit_metadata(structure_store, pdb_id, auth_chain_id):
+      del structure_store
+      if pdb_id == 'noex':
+        return None, None, None
+      if pdb_id == 'abcd' and auth_chain_id == 'A':
+        return '2010-01-01', 'ABCDEFGH', []
+      if pdb_id == 'abcd' and auth_chain_id == 'B':
+        return '2010-01-01', 'ABCDEFIIIIIIIIGH', []
+      return '2020-01-01', 'ABGH', []
+
+    filter_config = dataclasses.replace(
+        msa_config.TemplateFilterConfig.no_op_filter(),
+        max_template_date=filter_max_date,
+    )
+    with mock.patch.object(
+        templates, '_parse_hit_metadata', new=mocked_parse_hit_metadata
+    ):
+      found = templates.Templates.from_hmmsearch_a3m(
+          query_sequence=_ARTIFICIAL_QUERY_SEQUENCE,
+          a3m=_EXAMPLE_A3M,
+          max_template_date=max_template_date,
+          query_release_date=query_release_date,
+          structure_store=structure_stores.StructureStore(_STRUCTURE_PATH),
+          filter_config=filter_config,
+      )
+    self.assertSetEqual({h.pdb_id for h in found.hits}, expected_pdb_ids)
+    for hit in found.hits:
+      self.assertLessEqual(hit.release_date, found.release_date_cutoff)
+
 
 def _get_struc(
     *,
