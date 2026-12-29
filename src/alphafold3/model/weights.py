@@ -17,7 +17,10 @@ your own copy.
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import glob
+import math
 import os
 import sys
 import tarfile
@@ -67,6 +70,32 @@ def _download(url: str, dst: str, log=print) -> None:
       os.remove(tmp)
 
 
+def _parse_retry_after(header: str | None, fallback: float) -> float:
+  """Parse RFC 9110 Retry-After (delta-seconds or HTTP-date); fall back on error."""
+  if not header:
+    return fallback
+  raw = header.strip()
+  if not raw:
+    return fallback
+  try:
+    secs = float(raw)
+  except ValueError:
+    pass
+  else:
+    if math.isfinite(secs):
+      return max(0.0, secs)
+    return fallback
+  try:
+    dt = email.utils.parsedate_to_datetime(raw)
+  except (TypeError, ValueError, IndexError, OverflowError):
+    return fallback
+  if dt is None:
+    return fallback
+  if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+  return max(0.0, dt.timestamp() - time.time())
+
+
 def _download_to_temporary(url: str, tmp: str, log) -> None:
 
   def hook(blocks, bsize, total):
@@ -90,7 +119,8 @@ def _download_to_temporary(url: str, tmp: str, log) -> None:
     except urllib.error.HTTPError as err:
       if err.code not in (429, 500, 502, 503, 504) or attempt == _DOWNLOAD_ATTEMPTS:
         raise
-      wait = float(err.headers.get('Retry-After') or delay)
+      header = err.headers.get('Retry-After') if err.headers else None
+      wait = _parse_retry_after(header, delay)
       sys.stderr.write('\n')
       log(f'  HTTP {err.code} from the weights host; retrying in {wait:.0f} s '
           f'(attempt {attempt} of {_DOWNLOAD_ATTEMPTS - 1})')
