@@ -334,6 +334,8 @@ def angle_reference(g, oi, c, ok, tables, pooled):
 
 def geometry_bounds(reference, tolerance, angle=False):
   """compute_geometry_bounds, in float32 as the vendor's torch arithmetic."""
+  if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not math.isfinite(tolerance) or tolerance < 0:
+    raise ValueError(f'sigma_tolerance must be finite and nonnegative, got {tolerance!r}')
   lo, hi, sigma = (tuple(math.radians(v) for v in reference) if angle else reference)
   width = np.float32(sigma) * np.float32(tolerance)
   lower = float(np.float32(lo) - width)

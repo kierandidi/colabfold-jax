@@ -677,13 +677,22 @@ def _msa_features(chain_order, chain_info, f, centre, T):
       raise ValueError(f'MSA query of chain {chain_info[i][0].id} is not its sequence')
     return rows
 
+  def paired_rows_for(i):
+    a3m = chain_info[i][0].paired_msa
+    if not a3m:
+      return []
+    rows = _a3m_rows(a3m)
+    if not rows:
+      return []
+    if _query_of(rows[0]) != seqs[i].upper():
+      raise ValueError(f'Paired MSA query of chain {chain_info[i][0].id} is not its sequence')
+    return [r for r in rows[:MAX_PAIRED_SEQS + 1][1:] if r.replace('-', '')][:MAX_PAIRED_SEQS]
+
   heteromeric = len(set(seqs.values())) > 1
   n_chains = len(chain_info)
   msas, pairing, is_paired = {}, [], []
   if heteromeric:
-    paired_rows = {i: ([r for r in _a3m_rows(chain_info[i][0].paired_msa)[:MAX_PAIRED_SEQS + 1][1:]
-                        if r.replace('-', '')][:MAX_PAIRED_SEQS]
-                       if chain_info[i][0].paired_msa else []) for i in protein}
+    paired_rows = {i: paired_rows_for(i) for i in protein}
     unpaired = {i: unpaired_rows(i)[:MAX_SEQS] for i in protein}
     depth = min(min(len(r) for r in paired_rows.values()), MAX_SEQS - 1)
     for i in protein:
