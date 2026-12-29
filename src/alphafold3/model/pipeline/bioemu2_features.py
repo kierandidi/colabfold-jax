@@ -301,9 +301,25 @@ def _polymer_residues(ccd, kind, sequence, mods):
   return out
 
 
-def _entities(fold_input):
+def _ion_entity(code, aliases, ccd):
+  """A generated alias for the same monatomic ion is still the same entity."""
+  parent = aliases.get(code)
+  if parent is None or parent not in ccd:
+    return code
+  a, b = ccd[code], ccd[parent]
+  # Compare the complete atom identity of a single ion. Its centred position
+  # is always zero, even when one CCD entry omits the ideal coordinates.
+  for field in ('atom_id', 'type_symbol', 'charge'):
+    key = '_chem_comp_atom.' + field
+    if len(a.get(key, ())) != 1 or tuple(a[key]) != tuple(b.get(key, ())):
+      return code
+  return parent
+
+
+def _entities(fold_input, ccd):
   """BioEmu2 entities from AF3 chains: [(kind, payload, [chain ids])], in order."""
   bonds = fold_input.covalent_bond_pairs
+  aliases = dict(fold_input.residue_type_aliases)
   bonded = {a[0] for pair in bonds for a in pair}
   ents, index = [], {}
   for ch in fold_input.chains:
@@ -316,7 +332,7 @@ def _entities(fold_input):
     elif ch.smiles is not None:
       key = ('smiles', ch.smiles, ())
     elif len(ch.ccd_ids) == 1 and ch.id not in bonded:
-      key = ('ccd', ch.ccd_ids[0], ())
+      key = ('ccd', _ion_entity(ch.ccd_ids[0], aliases, ccd), ())
     else:
       key = ('branched', tuple(ch.ccd_ids), ())
     if key not in index:
@@ -349,14 +365,15 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   labels, ligand_ccd = [], {}
   n_atoms = n_tokens = n_res = 0
   chain_order = []
-  for entity_id, ((kind, payload, mods), chains) in enumerate(_entities(fold_input)):
+  for entity_id, ((kind, payload, mods), chains) in enumerate(_entities(fold_input, ccd)):
     for sym_id, ch in enumerate(chains):
       chain_order.append(ch)
       if kind in ('protein', 'rna', 'dna'):
         residues = _polymer_residues(ccd, kind, payload, mods)
         mol = {'protein': 0, 'dna': 1, 'rna': 2}[kind]
       elif kind == 'ccd':
-        residues = [_Residue(ccd_template(ccd, payload), UNK_PROT, True, None, payload)]
+        code = ch.ccd_ids[0]
+        residues = [_Residue(ccd_template(ccd, code), UNK_PROT, True, None, code)]
         mol = 3
       elif kind == 'smiles':
         t = smiles_templates.get(ch.id) or smiles_template(payload)
@@ -383,7 +400,7 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
                     for i, code in enumerate(payload)]
         mol = 3
       if kind == 'ccd':
-        ligand_ccd[len(chain_order) - 1] = payload
+        ligand_ccd[len(chain_order) - 1] = ch.ccd_ids[0]
       chain_tokens_start = n_tokens
       numbering = (fold_input.residue_numbering or {}).get(ch.id, range(1, len(residues) + 1))
       model_origin = fold_input.model_residue_id(ch.id, numbering[0])

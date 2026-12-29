@@ -208,6 +208,53 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     af3_keys = set(zip(s.chain_id.tolist(), s.res_id.astype(int).tolist(), s.atom_name.tolist()))
     self.assertEqual(set(keys) - af3_keys, set())
 
+  def test_aliased_monatomic_ion_shares_entity_with_free_copy(self):
+    def ion_cif(code: str, charge: int) -> str:
+      return '\n'.join([
+          f'data_{code}',
+          f'_chem_comp.id {code}',
+          f"_chem_comp.name '{code}'",
+          "_chem_comp.type 'NON-POLYMER'",
+          '_chem_comp.mon_nstd_parent_comp_id ?',
+          '_chem_comp.formula Ca',
+          '_chem_comp.formula_weight 40.078',
+          '_chem_comp.pdbx_synonyms ?',
+          'loop_',
+          '_chem_comp_atom.comp_id',
+          '_chem_comp_atom.atom_id',
+          '_chem_comp_atom.type_symbol',
+          '_chem_comp_atom.charge',
+          '_chem_comp_atom.pdbx_leaving_atom_flag',
+          '_chem_comp_atom.pdbx_model_Cartn_x_ideal',
+          '_chem_comp_atom.pdbx_model_Cartn_y_ideal',
+          '_chem_comp_atom.pdbx_model_Cartn_z_ideal',
+          f'{code} CA CA {charge} N 0.0 0.0 0.0',
+      ])
+
+    user_ccd = ion_cif('L:0', 2) + '\n' + ion_cif('L:1', 1) + '\n'
+    fi = _input([
+        {'protein': {'id': 'A', 'sequence': 'GGG', 'unpairedMsa': '>q\nGGG\n',
+                     'pairedMsa': '', 'templates': []}},
+        {'ligand': {'id': 'E', 'ccdCodes': ['L:0']}},
+        {'ligand': {'id': 'F', 'ccdCodes': ['CA']}},
+        {'ligand': {'id': 'G', 'ccdCodes': ['L:1']}},
+    ])
+    fi = dataclasses.replace(
+        fi,
+        user_ccd=user_ccd,
+        residue_type_aliases=(('L:0', 'CA'), ('L:1', 'CA')),
+    )
+    ccd = chemical_components.Ccd(user_ccd=user_ccd)
+    feats, keys = bf.featurise(fi, ccd)
+    e_tok = feats['token_idx_at_atom'][keys.index(('E', 1, 'CA'))]
+    f_tok = feats['token_idx_at_atom'][keys.index(('F', 1, 'CA'))]
+    g_tok = feats['token_idx_at_atom'][keys.index(('G', 1, 'CA'))]
+    # Identical monatomic ion alias L:0 merges with free CA into one entity.
+    self.assertEqual(int(feats['entity_id'][e_tok]), int(feats['entity_id'][f_tok]))
+    np.testing.assert_array_equal(feats['sym_id'][[e_tok, f_tok]], [0, 1])
+    # Charge-mismatched alias L:1 stays a distinct entity.
+    self.assertNotEqual(int(feats['entity_id'][g_tok]), int(feats['entity_id'][f_tok]))
+
 
 if __name__ == '__main__':
   absltest.main()
