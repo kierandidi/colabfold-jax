@@ -1081,6 +1081,12 @@ class TokenFeatures:
   # sets it (model_features._modified_self_bonds). LAST, defaulted to None.
   self_bond_type: xnp_ndarray | None = None
 
+  # (num_tokens,) original job-chain asym_id preserved when a model family
+  # merges/renumbers `asym_id` for network features (e.g. RF3's bonded
+  # pn_units). Confidence TM d0 normalization and interface selection use this
+  # while trunk/diffusion features keep `asym_id`. LAST, defaulted to None.
+  output_asym_id: xnp_ndarray | None = None
+
   @classmethod
   def compute_features(
       cls,
@@ -1180,10 +1186,11 @@ class TokenFeatures:
         cyclic_period=batch.get('cyclic_period'),
         is_modified=batch.get('is_modified'),
         self_bond_type=batch.get('self_bond_type'),
+        output_asym_id=batch.get('output_asym_id'),
     )
 
   def as_data_dict(self) -> BatchDict:
-    return {
+    out = {
         'residue_index': self.residue_index,
         'token_index': self.token_index,
         'aatype': self.aatype,
@@ -1199,6 +1206,9 @@ class TokenFeatures:
         'is_nonstandard_polymer_chain': self.is_nonstandard_polymer_chain,
         'is_water': self.is_water,
     }
+    if self.output_asym_id is not None:
+      out['output_asym_id'] = self.output_asym_id
+    return out
 
 
 jax.tree_util.register_dataclass(
