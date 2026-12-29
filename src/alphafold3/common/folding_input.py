@@ -26,6 +26,7 @@ import itertools
 import json
 import logging
 import lzma
+import math
 import random
 import re
 import string
@@ -111,8 +112,11 @@ def _parse_constraint(raw, i):
   if 'maxDistance' not in body:
     raise ValueError(f'{where}: {kind} needs maxDistance (Angstrom)')
   d = body['maxDistance']
-  if isinstance(d, bool) or not isinstance(d, (int, float)) or not d > 0:
-    raise ValueError(f'{where}: maxDistance must be a positive number of Angstrom, got {d!r}')
+  if (isinstance(d, bool) or not isinstance(d, (int, float))
+      or not math.isfinite(d) or not 0 < float(d) <= 3.4028234663852886e38):
+    raise ValueError(
+        f'{where}: maxDistance must be a finite positive float32 number of Angstrom, got {d!r}'
+    )
   force = body.get('force', False)
   if not isinstance(force, bool):
     raise ValueError(f'{where}: force must be true or false, got {force!r}')
@@ -1243,9 +1247,19 @@ class Input:
       if tok[0] not in lengths:
         raise ValueError(f'{what}: no chain {tok[0]!r} in the input')
       n = lengths[tok[0]]
+      if isinstance(tok[1], bool) or not isinstance(tok[1], int) or tok[1] < 1:
+        raise ValueError(
+            f'{what}: residue {tok[1]} must be a positive integer for chain {tok[0]!r}'
+        )
       if n is not None and tok[1] > n:
         raise ValueError(f'{what}: residue {tok[1]} is beyond chain {tok[0]!r} ({n} residues)')
     for k, c in enumerate(self.constraints):
+      d = c.max_distance
+      if (isinstance(d, bool) or not isinstance(d, (int, float))
+          or not math.isfinite(d) or not 0 < float(d) <= 3.4028234663852886e38):
+        raise ValueError(
+            f'constraints[{k}]: maxDistance must be a finite positive float32 number of Angstrom, got {d!r}'
+        )
       if isinstance(c, PocketConstraint):
         _check((c.binder, 1), f'constraints[{k}] binder')
         for t in c.contacts:
