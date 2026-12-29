@@ -652,3 +652,163 @@ def test_rf3_four_neighbour_centre_rows_sorted_as_native() -> None:
       (('C1', 'C3', 'C4', 'C2'), -1), (('C1', 'C3', 'C4', 'C5'), 1), (('C1', 'C3', 'C5', 'C2'), 1),
       (('C1', 'C3', 'C5', 'C4'), -1), (('C1', 'C4', 'C5', 'C2'), -1), (('C1', 'C4', 'C5', 'C3'), 1),
   ]
+
+
+def _rf3_template_has_cond(batch: dict[str, np.ndarray], monkeypatch) -> np.ndarray:
+  import haiku as hk
+  import jax
+  import jax.numpy as jnp
+  from alphafold3.model import feat_batch, model_config
+  from alphafold3.model.components import utils
+  from alphafold3.model.network import evoformer, template_modules
+
+  inputs = utils.remove_invalidly_typed_feats(batch)
+  n = len(inputs['seq_mask'])
+
+  def capture(self, *, templates, multichain_mask_2d, **kwargs):
+    return self._features(
+        templates.aatype[0], templates.atom_positions[0],
+        templates.atom_mask[0], multichain_mask_2d,
+    )
+
+  monkeypatch.setattr(template_modules.RoseTTAFold3TemplateEmbedding, '__call__', capture)
+
+  def embed():
+    typed = feat_batch.Batch.from_data_dict(jax.tree.map(jnp.asarray, inputs))
+    module = evoformer.Evoformer(
+        evoformer.Evoformer.Config(),
+        model_config.GlobalConfig(model='rosettafold3'),
+    )
+    return module._embed_template_pair(
+        typed, jnp.zeros((n, n, 66)), jnp.ones((n, n)), jax.random.PRNGKey(1)
+    )[0]
+
+  result = np.asarray(hk.transform(embed).apply({}, None))
+  return result[..., 64].astype(bool)
+
+
+def test_rf3_template_pairs_preserve_source_chain_for_moved_residues(monkeypatch) -> None:
+  # When a polymer residue moves into a ligand pn_unit (covalent bond), its
+  # asym_id joins the ligand unit for relative positions while RF3 template
+  # distances must remain masked by original source chain (AtomWorks chain_id).
+  from alphafold3.constants import chemical_components
+
+  inp = fi.Input(
+      name='rf3_template_moved_res',
+      rng_seeds=(1,),
+      chains=(
+          fi.ProteinChain(id='A', sequence='ACDEF', ptms=(), unpaired_msa='', paired_msa='', templates=()),
+          fi.Ligand(id='B', ccd_ids=('EDO',)),
+      ),
+      bonded_atom_pairs=((('A', 2, 'SG'), ('B', 1, 'C1')),),
+  )
+  batch = _featurise_rf3(inp)
+  assert 'template_asym_id' not in batch
+  lay = batch['token_atoms_layout'].item()
+  ch = lay.chain_id[:, 0].astype(str)
+  ri = lay.res_id[:, 0].astype(int)
+  moved = (ch == 'A') & (ri == 2)
+  # Confirm A:2 moved into B's pn_unit while output_asym_id preserved source chains.
+  assert set(batch['asym_id'][moved]) == set(batch['asym_id'][ch == 'B'])
+  assert set(batch['output_asym_id'][moved]) == set(batch['output_asym_id'][(ch == 'A') & (ri != 2)])
+
+  # Build fresh AF3 batch with template atoms on chain A so _ligand_bonded_units sees them.
+  spec = model_registry.get('rosettafold3')
+  ccd = chemical_components.Ccd()
+  raw = featurisation.featurise_input(
+      inp, ccd=ccd, buckets=None, **model_registry.featurise_kwargs(spec)
+  )[0]
+  raw_lay = raw['token_atoms_layout'].item()
+  raw_ch = raw_lay.chain_id[:, 0].astype(str)
+  t_mask = np.zeros_like(raw['template_atom_mask'])
+  t_pos = np.zeros_like(raw['template_atom_positions'])
+  prot_idx = np.flatnonzero(raw_ch == 'A')
+  # Mark CA (dense slot 1) present at distinct 3.8 A steps along x for all chain A tokens.
+  t_mask[0, prot_idx, 1] = 1
+  for k, tok in enumerate(prot_idx):
+    t_pos[0, tok, 1] = [3.8 * k, 0.0, 0.0]
+  raw['template_atom_mask'] = t_mask
+  raw['template_atom_positions'] = t_pos
+  raw['template_aatype'] = np.broadcast_to(raw['aatype'][None], raw['template_aatype'].shape).copy()
+  batch_t = model_features.apply(raw, spec, fold_input=inp)
+
+  has_cond = _rf3_template_has_cond(batch_t, monkeypatch)
+  chains = batch_t['token_atoms_layout'].item().chain_id[:, 0].astype(str)
+  covered = np.diag(has_cond)
+  assert covered[prot_idx].all()
+  np.testing.assert_array_equal(
+      has_cond, np.equal.outer(chains, chains) & np.outer(covered, covered)
+  )
+
+
+def test_rf3_template_pairs_preserve_source_chain_for_non_atom37_coordinate_target(
+    monkeypatch,
+) -> None:
+  # A coordinate_target=True template covering only non-ATOM37 atoms (SEP:P)
+  # leaves template_atom_mask all False until atomized_template_centers runs
+  # after _ligand_bonded_units; template_asym_id must still be emitted so
+  # same-chain pairs across split pn_units stay conditioned.
+  import datetime
+  from alphafold3 import structure
+  from alphafold3.constants import mmcif_names
+
+  tpl_struc = structure.from_atom_arrays(
+      name='sep_p_only',
+      release_date=datetime.date(2020, 1, 1),
+      chain_id=np.array(['A', 'A'], dtype=object),
+      chain_type=np.array([mmcif_names.PROTEIN_CHAIN, mmcif_names.PROTEIN_CHAIN], dtype=object),
+      res_id=np.array([1, 2], np.int32),
+      res_name=np.array(['SEP', 'SEP'], dtype=object),
+      atom_name=np.array(['P', 'P'], dtype=object),
+      atom_element=np.array(['P', 'P'], dtype=object),
+      atom_x=np.array([0.0, 7.5], np.float32),
+      atom_y=np.zeros(2, np.float32),
+      atom_z=np.zeros(2, np.float32),
+  )
+  tpl = fi.Template(
+      mmcif=tpl_struc.to_mmcif(),
+      query_to_template_map={1: 0, 3: 1},
+      coordinate_target=True,
+  )
+  inp = fi.Input(
+      name='rf3_non_atom37_coord_target',
+      rng_seeds=(1,),
+      chains=(
+          fi.ProteinChain(
+              id='A',
+              sequence='ASASA',
+              ptms=(('SEP', 2), ('SEP', 4)),
+              unpaired_msa='',
+              paired_msa='',
+              templates=(tpl,),
+          ),
+          fi.Ligand(id='B', ccd_ids=('EDO',)),
+      ),
+      bonded_atom_pairs=((('A', 2, 'O1P'), ('B', 1, 'C1')),),
+  )
+  spec = model_registry.get('rosettafold3')
+  prepared = model_features.prepare_input(inp, spec)
+  ccd = decoded_ccd.get_ccd(user_ccd=prepared.user_ccd)
+  (raw,) = featurisation.featurise_input(
+      prepared, ccd, buckets=None, **model_registry.featurise_kwargs(spec)
+  )
+  assert not np.any(raw['template_atom_mask'])
+  batch = model_features.apply(raw, spec, fold_input=prepared, has_msa=False, seed=7)
+  assert 'template_asym_id' in batch
+
+  lay = batch['token_atoms_layout'].item()
+  ch = lay.chain_id[:, 0].astype(str)
+  ri = lay.res_id[:, 0].astype(int)
+  an = lay.atom_name[:, 0].astype(str)
+  (p2,) = np.flatnonzero((ch == 'A') & (ri == 2) & (an == 'P'))
+  (p4,) = np.flatnonzero((ch == 'A') & (ri == 4) & (an == 'P'))
+  assert batch['asym_id'][p2] != batch['asym_id'][p4]
+  assert batch['template_asym_id'][p2] == batch['template_asym_id'][p4]
+
+  has_cond = _rf3_template_has_cond(batch, monkeypatch)
+  covered = np.diag(has_cond)
+  assert set(np.flatnonzero(covered)) == {int(p2), int(p4)}
+  assert has_cond[p2, p4] and has_cond[p4, p2]
+  np.testing.assert_array_equal(
+      has_cond, np.equal.outer(ch, ch) & np.outer(covered, covered)
+  )

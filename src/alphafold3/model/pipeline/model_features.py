@@ -3078,8 +3078,9 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     _mark_modified_residues(batch, fold_input, unknown_restype=True)
     _modified_self_bonds(batch, fold_input)
 
+  template_asym_id = None
   if knobs.get('atomize_ligand_bonded') and knobs['atomize_ligand_bonded'] != 'of3':
-    _ligand_bonded_units(batch, fold_input)        # atomworks' pn_unit move; OpenFold3 keeps the residue in its chain
+    template_asym_id = _ligand_bonded_units(batch, fold_input)  # atomworks' pn_unit move; OpenFold3 keeps the residue in its chain
   if knobs.get('atomized_backbone_bonds'):
     _atomized_backbone_bonds(batch, fold_input, mode=knobs['atomized_backbone_bonds'])
     if knobs['atomized_backbone_bonds'] == 'both_atomized':
@@ -3242,6 +3243,11 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('template_atomized_centers') and fold_input is not None:
     from alphafold3.model.pipeline import template_policy
     template_policy.atomized_template_centers(batch, fold_input)
+  # Foundry masks template distances by molecule. Moving an atomized
+  # residue to a ligand unit must preserve its source-chain distances;
+  # check after atomized_template_centers so non-ATOM37 centers count too.
+  if template_asym_id is not None and np.any(batch.get('template_atom_mask', False)):
+    batch['template_asym_id'] = template_asym_id
   # 'no_msa': helixfold3 builds its GAP-typed mock templates only in its no-MSA mode; when it
   # runs its MSA pipeline an absent template is four zero slots typed ALA, AF3's own padding
   # (its MSA pipeline runs whenever a chain carries an alignment OR templates)
@@ -3925,7 +3931,7 @@ def _ligand_bonded_units(batch, fold_input):
   from alphafold3.model import features as af3_features
   layout = batch.get('token_atoms_layout')
   if layout is None or fold_input is None:
-    return batch
+    return None
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   real = np.asarray(batch['seq_mask']).astype(bool).reshape(-1)
   amask = np.asarray(batch['ref_mask']).astype(bool)
@@ -3997,14 +4003,15 @@ def _ligand_bonded_units(batch, fold_input):
       sym_rank[(e, u)] = k
   # Preserve original job-chain asym_id for TM d0 normalization and interface
   # selection while network features keep RF3's merged pn_unit asym_id.
-  batch.setdefault('output_asym_id', np.array(batch['asym_id'], copy=True))
+  orig_asym = np.array(batch['asym_id'], copy=True)
+  batch.setdefault('output_asym_id', orig_asym.copy())
   asym, entity, sym = (np.array(batch[k], copy=True) for k in ('asym_id', 'entity_id', 'sym_id'))
   for t in np.flatnonzero(real):
     asym[t] = asym_rank[tok_iid[t]]
     entity[t] = tok_entity[t]
     sym[t] = sym_rank[(tok_entity[t], tok_iid[t])]
   batch['asym_id'], batch['entity_id'], batch['sym_id'] = asym, entity, sym
-  return batch
+  return orig_asym if moved else None
 
 
 def _drop_metal_token_bonds(batch, fold_input):

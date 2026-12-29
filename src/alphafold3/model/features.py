@@ -1084,8 +1084,12 @@ class TokenFeatures:
   # (num_tokens,) original job-chain asym_id preserved when a model family
   # merges/renumbers `asym_id` for network features (e.g. RF3's bonded
   # pn_units). Confidence TM d0 normalization and interface selection use this
-  # while trunk/diffusion features keep `asym_id`. LAST, defaulted to None.
+  # while trunk/diffusion features keep `asym_id`. Defaulted to None.
   output_asym_id: xnp_ndarray | None = None
+
+  # RF3 keeps intrachain template distances after atoms join a ligand unit.
+  # LAST, defaulted to None.
+  template_asym_id: xnp_ndarray | None = None
 
   @classmethod
   def compute_features(
@@ -1187,6 +1191,7 @@ class TokenFeatures:
         is_modified=batch.get('is_modified'),
         self_bond_type=batch.get('self_bond_type'),
         output_asym_id=batch.get('output_asym_id'),
+        template_asym_id=batch.get('template_asym_id'),
     )
 
   def as_data_dict(self) -> BatchDict:
@@ -1208,6 +1213,8 @@ class TokenFeatures:
     }
     if self.output_asym_id is not None:
       out['output_asym_id'] = self.output_asym_id
+    if self.template_asym_id is not None:
+      out['template_asym_id'] = self.template_asym_id
     return out
 
 
