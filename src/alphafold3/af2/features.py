@@ -143,7 +143,7 @@ def blank_features(L: int, N: int = 1, T: int = 1, eN: int = 1) -> dict:
       'asym_id': np.zeros(L),
       'sym_id': np.zeros(L),
       'entity_id': np.zeros(L),
-      'all_atom_positions': np.zeros((N, NUM_ATOM37, 3)),
+      'all_atom_positions': np.zeros((L, NUM_ATOM37, 3)),
   }
 
 
@@ -344,17 +344,18 @@ def cyclic_offset(residue_index, period):
   """The relative-position offset i - j, wrapped around each cyclic chain.
 
   ColabFold's and ColabDesign's `add_cyclic_offset` (the signed shortest way
-  round the ring), written as the AF3-lineage encoding writes it
-  (featurization.create_relative_encoding): `d - p * round(d / p)` with the
-  period of token j, 10000 (a no-op) where it is 0. numpy's round is half to
-  even, as jnp's and torch's are, so a pair exactly half way round keeps its
-  sign, as ColabDesign's `c_offset < |offset|` test does.
+  round the ring): `d - p * round(d / p)` where `period > 0`, and the exact
+  unwrapped `d` where `period <= 0`. numpy's round is half to even, as jnp's
+  and torch's are, so a pair exactly half way round keeps its sign, as
+  ColabDesign's `c_offset < |offset|` test does.
   """
   residue_index = np.asarray(residue_index, np.int64)
   period = np.asarray(period, np.int64)
   offset = residue_index[:, None] - residue_index[None, :]
-  p = np.where(period > 0, period, 10000)[None, :]
-  return (offset - p * np.round(offset / p)).astype(np.int64)
+  positive = (period > 0)[None, :]
+  p = np.where(positive, period[None, :], 1)
+  wrapped = offset - p * np.round(offset / p)
+  return np.where(positive, wrapped, offset).astype(np.int64)
 
 
 def set_cyclic_offset(inputs, tok, L):
@@ -383,11 +384,32 @@ def featurise_input(fold_input, num_seq: int = 1, num_templates: int = 1,
   from ..constants import decoded_ccd
   from ..data import featurisation
   from ..model import feat_batch
+  from ..model.pipeline import model_features
 
   protein_chains(fold_input)
   batch_dict = featurisation.featurise_input(
       fold_input=fold_input, ccd=ccd or decoded_ccd.get_ccd(),
       buckets=buckets)[0]
+  cyclic = getattr(fold_input, 'cyclic_chains', ())
+  if cyclic:
+    asym = np.asarray(batch_dict['asym_id'])
+    res_idx = np.asarray(
+        batch_dict.get('model_residue_index', batch_dict['residue_index']),
+        np.int64,
+    )
+    period = np.zeros(asym.shape, np.int32)
+    by_id = model_features._chain_asym_ids(batch_dict, fold_input)
+    chain_ids = list(by_id) if cyclic is True else [str(c) for c in cyclic]
+    unknown = set(chain_ids) - set(by_id)
+    if unknown:
+      raise ValueError(
+          f'no chain(s) {sorted(unknown)} in this input; it has {sorted(by_id)}'
+      )
+    for chain_id in chain_ids:
+      selected = asym == by_id[chain_id]
+      if np.any(selected):
+        period[selected] = int(res_idx[selected].max() - res_idx[selected].min() + 1)
+    batch_dict['cyclic_period'] = period
   batch = feat_batch.Batch.from_data_dict(batch_dict)
   inputs, seq = from_af3_batch(batch, num_seq=num_seq,
                                num_templates=num_templates, use_msa=use_msa,

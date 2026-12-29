@@ -56,8 +56,9 @@ def _import_v1():
   return config, data, model
 
 
-def load_params(model_names, data_dir, use_templates=False, use_multimer=False):
-  '''load AF2 haiku parameters by name'''
+def _load_params_with_names(model_names, data_dir, use_templates=False,
+                            use_multimer=False):
+  '''load AF2 haiku parameters by name, returning (loaded_names, params).'''
   _config, data, _model = _import_v1()
   # gamma's loader takes rm_templates to drop the template weights; main's does
   # not. Adapt rather than assume a branch.
@@ -66,17 +67,30 @@ def load_params(model_names, data_dir, use_templates=False, use_multimer=False):
   if 'rm_templates' in inspect.signature(data.get_model_haiku_params).parameters:
     extra['rm_templates'] = (not use_templates and not use_multimer)
 
+  loaded_names = []
   out = []
   for name in model_names:
     p = data.get_model_haiku_params(model_name=name, data_dir=data_dir,
                                     fuse=True, **extra)
     if p is not None:
+      loaded_names.append(name)
       out.append(fit_to_multimer_graph(p))
   if not out:
     raise FileNotFoundError(
         f'no AF2 params loaded from {data_dir!r} for {model_names}; expected '
         f'{data_dir}/params/params_<name>.npz')
+  return loaded_names, out
+
+
+def load_params(model_names, data_dir, use_templates=False, use_multimer=False):
+  '''load AF2 haiku parameters by name'''
+  _, out = _load_params_with_names(
+      model_names, data_dir, use_templates=use_templates,
+      use_multimer=use_multimer)
   return out
+
+
+_DEFAULT_LOAD_PARAMS = load_params
 
 
 def fit_to_multimer_graph(params):
@@ -124,6 +138,8 @@ def make_config(model_type='alphafold2_ptm', use_templates=False,
   # silently corrupts a later native-multimer runner in the same process.
   import copy
   cfg = copy.deepcopy(cfg)
+  if not use_templates:
+    cfg.model.embeddings_and_evoformer.template.enabled = False
 
   # ColabDesign2: AF3's attention kernel on AF2's tensors. AF2 materialises the
   # full (batch, heads, q, k) logits matrix, which is quadratic in sequence
@@ -310,13 +326,18 @@ class AF2Runner:
     self.default_pssm_hard = not self.on_multimer_graph
 
     if model_params is None:
-      names = model_names or default_model_names(model_type, use_templates)
-      model_params = load_params(names, data_dir, use_templates,
-                                 'multimer' in model_type)
+      names = list(model_names or default_model_names(model_type, use_templates))
+      if load_params is _DEFAULT_LOAD_PARAMS:
+        loaded_names, model_params = _load_params_with_names(
+            names, data_dir, use_templates, 'multimer' in model_type)
+      else:
+        model_params = load_params(names, data_dir, use_templates,
+                                   'multimer' in model_type)
+        loaded_names = names[:len(model_params)]
       if self.on_multimer_graph:
         from .convert import convert_monomer_params
         model_params = [convert_monomer_params(p) for p in model_params]
-      self.model_names = names[:len(model_params)]
+      self.model_names = loaded_names
     else:
       self.model_names = model_names or [f'model_{i}' for i in range(len(model_params))]
       # SUPPLIED params get the same treatment as loaded ones. Handing a monomer
@@ -538,12 +559,28 @@ class AF2Runner:
     else:
       prev['prev_pos'] = np.zeros([length, 37, 3], np.float32)
 
+    if init not in ('zeros', 'positions', 'dgram'):
+      raise ValueError(f'unknown prev init {init!r}: expected zeros/positions/dgram')
+
     if init == 'positions' and batch is not None:
       prev['prev_pos'] = np.asarray(batch['all_atom_positions'], np.float32)
-    elif init == 'zeros' or batch is None:
-      pass
-    elif init != 'positions':
-      raise ValueError(f'unknown prev init {init!r}: expected zeros/positions/dgram')
+    elif init == 'dgram' and batch is not None:
+      from .model import modules
+      aatype = jnp.asarray(batch['aatype'])
+      positions = jnp.asarray(batch['all_atom_positions'], jnp.float32)
+      all_atom_mask = batch.get('all_atom_mask')
+      if all_atom_mask is not None:
+        pb, pb_mask = modules.pseudo_beta_fn(
+            aatype, positions, jnp.asarray(all_atom_mask, jnp.float32))
+      else:
+        pb = modules.pseudo_beta_fn(aatype, positions)
+        pb_mask = None
+      dgram = modules.dgram_from_positions(
+          pb, **self.cfg.model.embeddings_and_evoformer.prev_pos)
+      if pb_mask is not None:
+        dgram = dgram * (pb_mask[:, None] * pb_mask[None, :])[:, :, None]
+      prev.pop('prev_pos', None)
+      prev['prev_dgram'] = np.asarray(dgram, np.float32)
     return prev
 
   def features(self, params, inputs, key=None):

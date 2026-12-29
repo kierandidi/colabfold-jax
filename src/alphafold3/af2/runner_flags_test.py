@@ -126,3 +126,88 @@ def test_multimer_keeps_cross_chain_template_pairs_unless_asked(monkeypatch, opt
   seq = {'seq': jnp.eye(20, dtype=jnp.float32)[:3][None]}
   runner.apply(seq, inputs, jax.random.PRNGKey(0))
   assert bool(captured['mask_template_interchain']) is expected
+
+
+@pytest.mark.parametrize('use_templates', [False, True])
+def test_make_config_multimer_respects_use_templates(use_templates):
+  cfg = make_config('alphafold2_multimer_v3', use_templates=use_templates)
+  assert bool(cfg.model.embeddings_and_evoformer.template.enabled) is use_templates
+
+
+@pytest.mark.parametrize('use_dgram', [False, True])
+def test_init_prev_dgram_builds_distogram_from_positions(use_dgram):
+  from alphafold3.af2.common import residue_constants as rc
+  from alphafold3.af2.model import modules
+
+  runner = object.__new__(AF2Runner)
+  runner.cfg = make_config('alphafold2_ptm', use_bfloat16=False)
+  L = 3
+  aatype = np.array([rc.restype_order['A'], rc.restype_order['G'], rc.restype_order['L']], dtype=np.int32)
+  pos = np.zeros((L, 37, 3), dtype=np.float32)
+  # Non-Gly residues use CB; Gly uses CA.
+  pos[0, rc.atom_order['CB']] = [0.0, 0.0, 0.0]
+  pos[1, rc.atom_order['CA']] = [5.0, 0.0, 0.0]
+  pos[1, rc.atom_order['CB']] = [50.0, 0.0, 0.0]  # must be ignored for Gly
+  pos[2, rc.atom_order['CB']] = [12.0, 0.0, 0.0]
+
+  prev = runner.init_prev(
+      L, use_dgram=use_dgram, init='dgram',
+      batch={'all_atom_positions': pos, 'aatype': aatype},
+  )
+  assert 'prev_dgram' in prev
+  assert 'prev_pos' not in prev
+  expected_pb = modules.pseudo_beta_fn(jnp.asarray(aatype), jnp.asarray(pos))
+  expected_dgram = np.asarray(
+      modules.dgram_from_positions(
+          expected_pb, **runner.cfg.model.embeddings_and_evoformer.prev_pos),
+      np.float32,
+  )
+  np.testing.assert_allclose(prev['prev_dgram'], expected_dgram)
+  assert prev['prev_dgram'].sum() > 0
+
+  # Masked atoms zero out their distogram pairs.
+  mask = np.ones((L, 37), dtype=np.float32)
+  mask[2, :] = 0.0
+  prev_masked = runner.init_prev(
+      L, use_dgram=True, init='dgram',
+      batch={'all_atom_positions': pos, 'aatype': aatype, 'all_atom_mask': mask},
+  )
+  np.testing.assert_allclose(prev_masked['prev_dgram'][2, :, :], 0.0)
+  np.testing.assert_allclose(prev_masked['prev_dgram'][:, 2, :], 0.0)
+  np.testing.assert_allclose(prev_masked['prev_dgram'][:2, :2, :], expected_dgram[:2, :2, :])
+
+  with pytest.raises(ValueError, match='unknown prev init'):
+    runner.init_prev(L, init='invalid', batch=None)
+
+
+def test_load_params_tracks_actually_loaded_model_names(monkeypatch):
+  from alphafold3.af2 import runner as af2_runner
+  from alphafold3.af2.model import data as af2_data
+
+  present = {
+      'model_2_multimer_v3': {'tag': {'weights': np.array([2.0], np.float32)}},
+      'model_4_multimer_v3': {'tag': {'weights': np.array([4.0], np.float32)}},
+  }
+
+  def fake_get(model_name, data_dir, fuse=None, rm_templates=False):
+    del data_dir, fuse, rm_templates
+    return present.get(model_name)
+
+  monkeypatch.setattr(af2_data, 'get_model_haiku_params', fake_get)
+  names = ['model_1_multimer_v3', 'model_2_multimer_v3', 'model_3_multimer_v3', 'model_4_multimer_v3']
+
+  # Backwards-compatible list return from load_params.
+  loaded = af2_runner.load_params(names, '/unused', use_multimer=True)
+  assert isinstance(loaded, list)
+  assert len(loaded) == 2
+
+  # Runner records the actual loaded checkpoint names, not names[:2].
+  r = AF2Runner(
+      model_type='alphafold2_multimer_v3',
+      data_dir='/unused',
+      model_names=names,
+      use_bfloat16=False,
+  )
+  assert r.model_names == ['model_2_multimer_v3', 'model_4_multimer_v3']
+  assert float(r.model_params[0]['tag']['weights'][0]) == 2.0
+  assert float(r.model_params[1]['tag']['weights'][0]) == 4.0

@@ -172,6 +172,53 @@ class CyclicOffsetTest(absltest.TestCase):
     np.testing.assert_array_equal(off[L:, L:], ri[L:, None] - ri[None, L:])
     self.assertEqual(off[L - 1, 0], -1)   # the C terminus precedes the N
 
+  def test_non_cyclic_large_residue_span_never_wraps(self):
+    ri = np.array([1, 6000, 12000], dtype=np.int64)
+    period = np.zeros(3, dtype=np.int64)
+    off = af2_features.cyclic_offset(ri, period)
+    np.testing.assert_array_equal(off, ri[:, None] - ri[None, :])
+
+    # Mixed cyclic chain (period 5) and non-cyclic chain spanning > 5000.
+    ri_mix = np.array([1, 2, 3, 4, 5, 1, 6001], dtype=np.int64)
+    per_mix = np.array([5, 5, 5, 5, 5, 0, 0], dtype=np.int64)
+    off_mix = af2_features.cyclic_offset(ri_mix, per_mix)
+    np.testing.assert_array_equal(off_mix[:5, :5], self._colabdesign(5))
+    np.testing.assert_array_equal(
+        off_mix[5:, 5:], ri_mix[5:, None] - ri_mix[None, 5:])
+
+  def test_featurise_input_wires_cyclic_chains_and_gapped_span(self):
+    inp = folding_input.Input(
+        name='cyclic_gapped',
+        rng_seeds=[1],
+        chains=[
+            folding_input.ProteinChain(
+                id='A', sequence=_SEQ[:6], ptms=(),
+                unpaired_msa='', paired_msa='', templates=()),
+            folding_input.ProteinChain(
+                id='B', sequence=_SEQ[:4], ptms=(),
+                unpaired_msa='', paired_msa='', templates=()),
+        ],
+        cyclic_chains=('A',),
+        residue_numbering={'A': (101, 102, 103, 107, 108, 109)},
+        model_residue_numbering={'A': (1, 2, 3, 7, 8, 9)},
+    )
+    inputs, seq, _ = af2_features.featurise_input(inp, num_templates=1)
+    self.assertEqual(len(seq), 10)
+    self.assertIn('offset', inputs)
+    off = inputs['offset']
+    # Span for chain A is 9 - 1 + 1 = 9: residue 9 wraps to offset -1 from residue 1.
+    self.assertEqual(off[5, 0], -1)
+    self.assertEqual(off[0, 5], 1)
+    # Internal gap 3 -> 7 stays +4 (shorter than wrapping -5).
+    self.assertEqual(off[3, 2], 4)
+    # Non-cyclic chain B stays unwrapped.
+    ri_b = inputs['residue_index'][6:]
+    np.testing.assert_array_equal(off[6:, 6:], ri_b[:, None] - ri_b[None, :])
+
+  def test_blank_features_all_atom_positions_shape_is_L_not_N(self):
+    feats = af2_features.blank_features(L=7, N=3, T=2, eN=4)
+    self.assertEqual(feats['all_atom_positions'].shape, (7, 37, 3))
+
 
 if __name__ == '__main__':
   absltest.main()
