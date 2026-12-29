@@ -359,4 +359,8 @@ def featurise_input(fold_input, num_seq: int = 1, num_templates: int = 1,
   inputs, seq = from_af3_batch(batch, num_seq=num_seq,
                                num_templates=num_templates, use_msa=use_msa,
                                template_alphabet=template_alphabet)
+  # As in AF2ModelRunner.run_inference, preserve author IDs in the output
+  # batch but use topology-derived positions in the network inputs.
+  if 'model_residue_index' in batch_dict:
+    inputs['residue_index'] = np.asarray(batch_dict['model_residue_index'])[:len(seq)].astype(int)
   return inputs, seq, batch
