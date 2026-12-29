@@ -14,17 +14,13 @@
 
 """A collection of JAX utility functions for use in protein folding."""
 
-import collections
 import contextlib
 import functools
 import numbers
-from typing import Mapping
 
 import haiku as hk
 import jax
 import jax.numpy as jnp
-import numpy as np
-import io
 
 def bfloat16_creator(next_creator, shape, dtype, init, context):
   """Creates float32 variables when bfloat16 is requested."""

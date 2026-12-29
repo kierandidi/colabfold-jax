@@ -62,19 +62,6 @@ def T(w):
   return np.asarray(w).T
 
 
-def fuse_glu(a, b):
-  """Fuse two torch Linears (each (out=c, in=c)) into our GLU 'projection'/'gate'
-  weight (in=c, 2c). Our TriangleMultiplication/TransitionBlock reads the 2c axis
-  as reshape(c, 2) -- an INTERLEAVE (a=even, b=odd), NOT a block [a|b] (validated:
-  block is 4.6 off, interleave 1.8e-3)."""
-  a, b = np.asarray(a), np.asarray(b)
-  cin = a.shape[1]
-  w = np.zeros((cin, a.shape[0], 2), np.float32)
-  w[:, :, 0] = a.T
-  w[:, :, 1] = b.T
-  return w.reshape(cin, 2 * a.shape[0])
-
-
 def _k(prefix, name):
   """join a torch state_dict prefix with a name (prefix='' -> bare name)."""
   return f'{prefix}.{name}' if prefix else name

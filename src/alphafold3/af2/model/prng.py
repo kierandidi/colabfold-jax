@@ -14,7 +14,6 @@
 
 """A collection of utilities surrounding PRNG usage in protein folding."""
 
-import haiku as hk
 import jax
 
 def safe_dropout(*, tensor, safe_key, rate):

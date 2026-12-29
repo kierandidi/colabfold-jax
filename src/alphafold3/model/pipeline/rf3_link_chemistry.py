@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import dataclasses
 
-import numpy as np
 
 # atomworks.constants
 _DEFAULT_VALENCE = {'H': 1, 'C': 4, 'N': 3, 'O': 2, 'F': 1, 'Cl': 1, 'Br': 1, 'B': 3}

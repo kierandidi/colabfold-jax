@@ -19,7 +19,6 @@
 
 """Diffusion transformer model."""
 
-import os
 
 from absl import logging
 from alphafold3.common import base_config

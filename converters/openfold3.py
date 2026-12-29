@@ -206,31 +206,6 @@ def _t(w: np.ndarray) -> np.ndarray:
     return w.T
 
 
-def _q_k_trunk(w: np.ndarray, H: int, D: int) -> np.ndarray:
-    """Trunk GridSelfAttention Q or K: (H*D, in) → (H, D, in)."""
-    return w.reshape(H, D, -1)
-
-
-def _v_standard(w: np.ndarray, H: int, D: int) -> np.ndarray:
-    """V projection (all attention types): (H*D, in) → (in, H, D)."""
-    return w.T.reshape(-1, H, D)
-
-
-def _gating_trunk(w: np.ndarray) -> np.ndarray:
-    """Trunk GridSelfAttention gating: keep as (H*D, in) — already transposed."""
-    return w
-
-
-def _gating_standard(w: np.ndarray) -> np.ndarray:
-    """Standard self_attention gating: (H*D, in) → (in, H*D)."""
-    return w.T
-
-
-def _q_k_standard(w: np.ndarray, H: int, D: int) -> np.ndarray:
-    """Standard (non-transposed) Q/K: (H*D, in) → (in, H, D)."""
-    return w.T.reshape(-1, H, D)
-
-
 # ─── State dict helpers ────────────────────────────────────────────────────────
 
 def _pfx(prefix: str, field: str) -> str:
