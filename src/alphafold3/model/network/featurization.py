@@ -399,12 +399,26 @@ def create_msa_feat(msa: features.MSA, soft_seq=None,
     #    featuriser carried it (msa.source), else 2.
     n_row = msa_1hot.shape[0]
     is_paired = jnp.zeros(msa_1hot.shape[:2], msa_1hot.dtype)
-    if asym_id is not None and msa.num_paired is not None:
-      n_ch = 16          # bound: more chains than any complex this runs on
-      oh = jax.nn.one_hot(jnp.clip(asym_id, 0, n_ch - 1), n_ch)
-      hit = (msa.rows != residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(residue_names.GAP)) & msa.mask.astype(bool)
-      chain_hit = jnp.einsum('rt,tc->rc', hit.astype(jnp.float32), oh) > 0
-      tok_hit = jnp.einsum('rc,tc->rt', chain_hit.astype(jnp.float32), oh) > 0
+    if asym_id is not None and msa.num_paired is not None and asym_id.shape[0] > 0:
+      n_tok = asym_id.shape[0]
+      order = jnp.argsort(asym_id)
+      sorted_id = asym_id[order]
+      is_new = jnp.concatenate(
+          [jnp.array([True]), sorted_id[1:] != sorted_id[:-1]]
+      )
+      dense_id = jnp.zeros(n_tok, dtype=jnp.int32).at[order].set(
+          jnp.cumsum(is_new, dtype=jnp.int32) - 1
+      )
+      live_tok = msa.mask.astype(bool).any(axis=0)
+      dense_id = jnp.where(live_tok, dense_id, n_tok)
+      gap_id = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(
+          residue_names.GAP
+      )
+      hit = (msa.rows != gap_id) & msa.mask.astype(bool)
+      chain_hit = jax.vmap(
+          lambda row: jax.ops.segment_sum(row, dense_id, num_segments=n_tok + 1)
+      )(hit.astype(jnp.int32)) > 0
+      tok_hit = chain_hit[:, dense_id]
       r = jnp.arange(n_row)[:, None]
       paired = (r > 0) & (r < msa.num_paired) & tok_hit & tok_hit[:, :1] & msa.mask.astype(bool)
       # The QUERY row too, as chai's ColabFold path writes it (the reference chosen 2026-10-19): the query is
@@ -412,8 +426,12 @@ def create_msa_feat(msa: features.MSA, soft_seq=None,
       # token, key set) marks it wherever both that token's chain and the first token's chain have a ColabFold MSA
       # -- i.e. live homolog rows; a chain in chai's single-sequence context has none and stays unpaired.
       # Stock chai (vendor_native_parity msa): query row paired, our IsPairedMSA column was the whole MSA-stream gap.
-      chain_msa = jnp.einsum('rt,tc->c', (hit & (r > 0)).astype(jnp.float32), oh) > 0
-      tok_msa = jnp.einsum('c,tc->t', chain_msa.astype(jnp.float32), oh) > 0
+      chain_msa = jax.ops.segment_sum(
+          (hit & (r > 0)).any(axis=0).astype(jnp.int32),
+          dense_id,
+          num_segments=n_tok + 1,
+      ) > 0
+      tok_msa = chain_msa[dense_id]
       query = (r == 0) & tok_msa[None, :] & tok_msa[None, :1] & msa.mask.astype(bool)
       is_paired = (paired | query).astype(msa_1hot.dtype)
     is_paired = is_paired[..., None]
