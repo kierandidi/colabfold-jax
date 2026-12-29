@@ -200,15 +200,27 @@ def _distance(c, idx):
   return _norm(c[:, idx[0]] - c[:, idx[1]])
 
 
-def _dihedral(c, idx):
+def _dihedral(c, idx, eps=1e-12):
   r_ij = c[:, idx[0]] - c[:, idx[1]]
   r_kj = c[:, idx[2]] - c[:, idx[1]]
   r_kl = c[:, idx[2]] - c[:, idx[3]]
   n_ijk = jnp.cross(r_ij, r_kj)
   n_jkl = jnp.cross(r_kj, r_kl)
-  sin = (r_kj * jnp.cross(n_ijk, n_jkl)).sum(-1) / _norm(r_kj)
+  kj_norm = _norm(r_kj)
+  safe_kj = jnp.where(kj_norm > eps, kj_norm, 1.0)
+  sin = (r_kj * jnp.cross(n_ijk, n_jkl)).sum(-1) / safe_kj
   cos = (n_ijk * n_jkl).sum(-1)
-  return jnp.arctan2(sin, cos)
+  valid = (kj_norm > eps) & ((sin * sin + cos * cos) > eps * eps)
+  safe_sin = jnp.where(valid, sin, 0.0)
+  safe_cos = jnp.where(valid, cos, 1.0)
+  finite = (
+      jnp.isfinite(r_ij).all(-1)
+      & jnp.isfinite(r_kj).all(-1)
+      & jnp.isfinite(r_kl).all(-1)
+  )
+  return jnp.where(
+      finite, jnp.where(valid, jnp.arctan2(safe_sin, safe_cos), 0.0), jnp.nan
+  )
 
 
 def _angle(c, idx, eps=1e-6):

@@ -61,6 +61,71 @@ class BioEmu2SteeringTest(absltest.TestCase):
                                    scan=jax.lax.scan, grad=jax.value_and_grad)
       self.assertEqual(int(bad), want)
 
+  def test_dihedral_gradient_finite_on_degenerate_atoms(self):
+    idx = jnp.array([[0], [1], [2], [3]], dtype=jnp.int32)
+    degenerate_cases = [
+        # Collinear (i, j, k)
+        np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0]]], np.float32),
+        # Collinear (j, k, l)
+        np.array([[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]], np.float32),
+        # All 4 collinear
+        np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]], np.float32),
+        # Coincident j == k
+        np.array([[[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.0]]], np.float32),
+        # Coincident i == j
+        np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]], np.float32),
+        # Coincident k == l
+        np.array([[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], np.float32),
+    ]
+    for coords in degenerate_cases:
+      val, grad = jax.value_and_grad(
+          lambda c: steering._dihedral(c, idx).sum()
+      )(jnp.asarray(coords))
+      self.assertTrue(np.isfinite(np.asarray(val)).all())
+      self.assertTrue(np.isfinite(np.asarray(grad)).all())
+
+  def test_dihedral_parity_on_non_degenerate_geometries(self):
+    def ref_dihedral(c, idx):
+      r_ij = c[:, idx[0]] - c[:, idx[1]]
+      r_kj = c[:, idx[2]] - c[:, idx[1]]
+      r_kl = c[:, idx[2]] - c[:, idx[3]]
+      n_ijk = jnp.cross(r_ij, r_kj)
+      n_jkl = jnp.cross(r_kj, r_kl)
+      sin = (r_kj * jnp.cross(n_ijk, n_jkl)).sum(-1) / steering._norm(r_kj)
+      cos = (n_ijk * n_jkl).sum(-1)
+      return jnp.arctan2(sin, cos)
+
+    idx = jnp.array([[0], [1], [2], [3]], dtype=jnp.int32)
+    coords = jnp.array([
+        [[0.0, 1.0, 0.2], [0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [1.4, 0.6, 0.9]],
+        [[0.1, -1.2, 0.4], [0.0, 0.0, 0.0], [1.5, 0.2, -0.1], [2.1, 0.8, -1.0]],
+        [[-0.5, 0.8, -0.3], [0.2, -0.1, 0.4], [1.3, 0.5, 0.2], [1.0, -0.9, 0.6]],
+    ], dtype=jnp.float32)
+    got_val, got_grad = jax.value_and_grad(
+        lambda c: steering._dihedral(c, idx).sum()
+    )(coords)
+    ref_val, ref_grad = jax.value_and_grad(
+        lambda c: ref_dihedral(c, idx).sum()
+    )(coords)
+    np.testing.assert_array_equal(np.asarray(got_val), np.asarray(ref_val))
+    np.testing.assert_array_equal(np.asarray(got_grad), np.asarray(ref_grad))
+
+  def test_dihedral_propagates_non_finite_inputs(self):
+    idx = jnp.array([[0], [1], [2], [3]], dtype=jnp.int32)
+    base = np.array(
+        [[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]]],
+        np.float32,
+    )
+    for atom_idx in range(4):
+      for bad_val in (np.nan, np.inf, -np.inf):
+        coords = base.copy()
+        coords[0, atom_idx, 0] = bad_val
+        out = np.asarray(steering._dihedral(jnp.asarray(coords), idx))
+        self.assertTrue(
+            np.isnan(out).all(),
+            f'Expected NaN for atom {atom_idx} with {bad_val}, got {out}',
+        )
+
 
 if __name__ == '__main__':
   absltest.main()

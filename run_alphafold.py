@@ -37,6 +37,7 @@ import enum
 import functools
 import io
 import logging
+import math
 import os
 import pickle
 import pathlib
@@ -410,6 +411,7 @@ _GPU_DEVICE = flags.DEFINE_integer(
     ' pre-filtered by the environment (e.g. by using CUDA_VISIBLE_DEVICES),'
     ' this flag refers to the GPU index after the filtering has been done.'
     ' Contrary to its name, this flag is also used for CPU and MPS devices.',
+    lower_bound=0,
 )
 _JAX_BACKEND = flags.DEFINE_enum_class(
     'jax_backend',
@@ -613,6 +615,7 @@ _SAMPLE_CROSSLINK_COMBINATIONS = flags.DEFINE_integer(
     'Fold every combination of this many of an input\'s crosslinks, each as its'
     ' own job named after the pairs it keeps (af3x\'s option). Unset: every'
     ' crosslink in one job.',
+    lower_bound=1,
 )
 
 _FEATURISE_OFF = flags.DEFINE_list(
@@ -1656,7 +1659,10 @@ def write_outputs(
       if isinstance(model_tag, bytes):
         model_tag = model_tag.rstrip(b'\x00').decode('ascii', 'replace')
       ranking_scores.append((seed, sample_idx, ranking_score, model_tag))
-      if max_ranking_score is None or ranking_score > max_ranking_score:
+      if max_ranking_score is None or (
+          math.isfinite(ranking_score)
+          and (not math.isfinite(max_ranking_score) or ranking_score > max_ranking_score)
+      ):
         max_ranking_score = ranking_score
         max_ranking_result = result
         max_ranking_input = results_for_seed.full_fold_input
@@ -1979,6 +1985,14 @@ def main(_):
   # template-trained 1 and 2 rather than 1-5). Fold inputs are JSON specs, so
   # this holds specs, not features.
   fold_inputs = list(fold_inputs)
+  if (
+      _SAMPLE_CROSSLINK_COMBINATIONS.value is not None
+      and _SAMPLE_CROSSLINK_COMBINATIONS.value < 1
+  ):
+    raise ValueError(
+        '--sample_crosslink_combinations must be >= 1, got'
+        f' {_SAMPLE_CROSSLINK_COMBINATIONS.value}'
+    )
   # crosslinks -> ligands and bonds, before anything reads the chains (the data pipeline, the checks below)
   expanded = []
   for fold_input in fold_inputs:
@@ -2071,6 +2085,10 @@ def main(_):
     elif jax_backend == JaxBackend.GPU:
       gpu_devices = jax.local_devices(backend='gpu')
       if gpu_devices:
+        if not 0 <= _GPU_DEVICE.value < len(gpu_devices):
+          raise ValueError(
+              f'--gpu_device={_GPU_DEVICE.value} is out of range for {len(gpu_devices)} GPU device(s).'
+          )
         compute_capability = gpu_devices[_GPU_DEVICE.value].compute_capability
         if compute_capability.startswith('gfx'):
           raise NotImplementedError(
@@ -2197,6 +2215,10 @@ def main(_):
 
   if _RUN_INFERENCE.value:
     devices = jax.local_devices(backend=jax_backend)
+    if jax_backend in (JaxBackend.CPU, JaxBackend.MPS, JaxBackend.GPU) and not 0 <= _GPU_DEVICE.value < len(devices):
+      raise ValueError(
+          f'--gpu_device={_GPU_DEVICE.value} is out of range for {len(devices)} {str(jax_backend).upper()} device(s).'
+      )
     if jax_backend in (JaxBackend.CPU, JaxBackend.MPS):
       # --gpu_device indexes CPU and MPS devices too, as upstream's help says.
       device = devices[_GPU_DEVICE.value]
