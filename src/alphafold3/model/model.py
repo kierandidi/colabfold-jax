@@ -1237,8 +1237,15 @@ class Model(hk.Module):
         batch = feat_batch.Batch.from_data_dict(
             {k[len('struct/'):]: v for k, v in _struct.items()
              if k.startswith('struct/')})
+      denoise_emb = recycle_carry
+      if 'target_feat_structure' in recycle_carry:
+        denoise_emb = {
+            k: v for k, v in recycle_carry.items()
+            if k != 'target_feat_structure'
+        }
+        denoise_emb['target_feat'] = recycle_carry['target_feat_structure']
       return self._sample_diffusion(  # pyrefly: ignore[bad-return]
-          batch, recycle_carry,
+          batch, denoise_emb,
           sample_config=self.config.heads.diffusion.eval,
           diffusion_state=diffusion_state)
 
@@ -1257,8 +1264,12 @@ class Model(hk.Module):
     # stages -- six times in a default fold -- and the value was then
     # overwritten by the carry's own copy anyway. Measured at 32 tokens: 7.1 s
     # of live mode against 2.4 s fused, almost all of it this.
-    if recycle_carry is not None and 'target_feat' in recycle_carry:
+    target_feat_structure = None
+    if (recycle_carry is not None and 'target_feat' in recycle_carry
+        and (self.global_config.model not in model_config.SEPARATE_STRUCTURE_TARGET_FEAT
+             or 'target_feat_structure' in recycle_carry)):
       target_feat = recycle_carry['target_feat']
+      target_feat_structure = recycle_carry.get('target_feat_structure')
     else:
       target_feat = create_target_feat_embedding(
           batch=batch,  # pyrefly: ignore[bad-argument-type]
@@ -1267,12 +1278,11 @@ class Model(hk.Module):
           soft_seq=soft_seq,
           design_mask=design_mask,
       )
-    # chai projects the token embedding twice -- see
-    # model_config.SEPARATE_STRUCTURE_TARGET_FEAT. The trunk gets the first and
-    # the diffusion module the second, applied to `diff_emb` below.
-    target_feat_structure = None
-    if isinstance(target_feat, tuple):
-      target_feat, target_feat_structure = target_feat
+      # chai projects the token embedding twice -- see
+      # model_config.SEPARATE_STRUCTURE_TARGET_FEAT. The trunk gets the first and
+      # the diffusion module the second, applied to `diff_emb` below.
+      if isinstance(target_feat, tuple):
+        target_feat, target_feat_structure = target_feat
 
     # The pair rides the loop in the trunk's compute dtype: every pass casts it to that dtype before reading it
     # (evoformer _add_prev), so float32 only held an extra 35 GiB at 6k tokens. Readers after the loop upcast.
@@ -1290,6 +1300,8 @@ class Model(hk.Module):
       )
       embeddings['pair'] = embeddings['pair'].astype(pair_dtype)
       embeddings['single'] = embeddings['single'].astype(jnp.float32)
+      if target_feat_structure is not None:
+        embeddings['target_feat_structure'] = target_feat_structure
       return embeddings, key
 
     num_res = batch.num_res  # pyrefly: ignore[missing-attribute]
@@ -1304,6 +1316,8 @@ class Model(hk.Module):
         ),
         'target_feat': target_feat,
     }
+    if target_feat_structure is not None:
+      embeddings['target_feat_structure'] = target_feat_structure
     if self.global_config.model in model_config.PAIR_ONLY_TRUNK:
       # ESMFold2's parcae recurrence carries the trunk stack's output, while the
       # `pair` the trunk RETURNS has been through parcae_readout + the coda. Two
@@ -1513,6 +1527,7 @@ class Model(hk.Module):
         # create_target_feat_embedding).
         diff_emb = dict(embeddings)
         diff_emb['target_feat'] = target_feat_structure
+        diff_emb.pop('target_feat_structure', None)
 
     if stage in ('diff_cond', 'denoise'):
       # Either hand back the conditioning, or apply one denoise step to the
@@ -1522,8 +1537,11 @@ class Model(hk.Module):
           sample_config=self.config.heads.diffusion.eval,
           diffusion_state=diffusion_state)
       # ...and the embeddings a structural-token model's steps must denoise
-      # on, so the per-step path need not run the expander and refiner again.
-      if has_structural and stage == 'diff_cond' and 'init' in out:
+      # on, so the per-step path need not run the expander and refiner again,
+      # or any model whose diffusion module takes a distinct target_feat
+      # (model_config.SEPARATE_STRUCTURE_TARGET_FEAT).
+      if ((has_structural or target_feat_structure is not None)
+          and stage == 'diff_cond' and 'init' in out):
         out = {**out, 'denoise_carry': diff_emb}
       return out
 
