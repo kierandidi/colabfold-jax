@@ -148,7 +148,7 @@ A case is N/A only when the **stock** vendor has no way to express the input. It
 | `bioemu2` | `template`, `template_std`, `multi_template` | BioEmu2 has no template input |
 | all but `boltz2` | `cyclic` | no cyclic input at all |
 
-`--cyclic` is a feature of this fork: every model here honours it, but only boltz2 was trained with it.
+`--cyclic` is a feature of this fork: every model here honours it, but only boltz2 was trained with it. BioEmu2 takes it as the ring's head-to-tail bond, not as a wrapped residue offset (`bioemu2_features.ring_bonds`).
 
 ## Vendor bugs the harness patches
 

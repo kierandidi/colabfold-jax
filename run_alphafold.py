@@ -1368,6 +1368,12 @@ def prepare_structure_examples(
   # join --cyclic's: a job file that asks for a ring is folded as one.
   if cyclic is not True and fold_input.cyclic_chains:
     cyclic = list(dict.fromkeys([*(cyclic or ()), *fold_input.cyclic_chains]))
+  if cyclic:
+    # and the prepared input names every ring --cyclic added, for what reads the
+    # input after the forward (BioEmu2's physicality report, told of each ring's bond)
+    fold_input = dataclasses.replace(fold_input, cyclic_chains=tuple(
+        c.id for c in fold_input.chains if not isinstance(c, folding_input.Ligand)
+        and (cyclic is True or c.id in cyclic)))
   ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   original_user_ccd = fold_input.user_ccd
   fold_input, dropped = fold_input.expand_crosslinks(ccd=ccd)

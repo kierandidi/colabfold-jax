@@ -281,12 +281,9 @@ def _relpos(p, f, r_max=32, s_max=2):
   same_chain = asym[:, None] == asym[None, :]
   same_res = res[:, None] == res[None, :]
   same_ent = ent[:, None] == ent[None, :]
+  # (never wrapped for a cyclic chain: BioEmu2 is told of a ring by its bond, in
+  # token_bonds -- pipeline/bioemu2_features.py ring_bonds says why)
   d = res[:, None] - res[None, :]
-  if 'cyclic_period' in f:
-    # a cyclic chain's offset wraps, as AF3's shared encoding wraps it
-    # (featurization.create_relative_encoding); absent, nothing changes
-    period = jnp.where(f['cyclic_period'] > 0, f['cyclic_period'], 10000)
-    d = (d - period[None, :] * jnp.round(d / period[None, :])).astype(res.dtype)
   d_res = jnp.clip(d + r_max, 0, 2 * r_max)
   d_res = jnp.where(same_chain, d_res, 2 * r_max + 1)
   d_tok = jnp.clip(tok[:, None] - tok[None, :] + r_max, 0, 2 * r_max)

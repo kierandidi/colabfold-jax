@@ -2917,7 +2917,8 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   if preset not in ('edm', 'edm_gd', 'edm_fk', 'edm_fkc'):
     raise ValueError(f'BIOEMU2_SAMPLER={preset!r}: want edm, edm_gd, edm_fk or edm_fkc')
   f, keys, topo = bf.featurise(fold_input, ccd, mode=mode, smiles_templates=bf.SMILES_TEMPLATES,
-                               contacts=contacts, return_topology=True)
+                               contacts=contacts, return_topology=True,
+                               cyclic_chains=_cyclic_chain_ids(cyclic, fold_input) if cyclic else ())
   if os.environ.get('BIOEMU2_X0'):
     # propagation: from this frame, BIOEMU2_LAG_NS later, BIOEMU2_STEPS times
     f = bf.add_propagation(f, bf.x0_from_mmcif(os.environ['BIOEMU2_X0'], keys),
@@ -2954,13 +2955,7 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   first = np.where(af3_index >= 0, af3_index, np.iinfo(np.int32).max).min(1)
   af3_token = np.where(first < np.iinfo(np.int32).max,
                        tok_of_atom[np.minimum(first, len(tok_of_atom) - 1)], -1).astype(np.int32)
-  if cyclic:
-    # its FusedRelativePositionEncoder takes the residue offset as AF3's does,
-    # so a cyclic chain wraps there the same way (network/bioemu2.py _relpos)
-    f['cyclic_period'] = _cyclic_period_by_chain_id(
-        [keys[i][0] if 0 <= i < len(keys) else None
-         for i in _first_atom_of_token(tok_of_atom, len(f['residue_index']))],
-        f['residue_index'], cyclic, fold_input)
+  # (a cyclic chain is not wrapped here: it reaches BioEmu2 as its ring's bond, bf.ring_bonds)
   for k, v in f.items():
     batch['bioemu2/' + k] = np.asarray(v)
   if preset != 'edm':
@@ -2990,12 +2985,8 @@ def _first_atom_of_token(tok_of_atom, num_tokens):
   return first
 
 
-def _cyclic_period_by_chain_id(token_chain_ids, residue_index, cyclic, fold_input):
-  """cyclic_period (see cyclic_period) for a model with its own token axis.
-
-  token_chain_ids names each token's chain (None for padding); cyclic is True
-  (every polymer chain) or chain ids. A chain's period is its residue count.
-  """
+def _cyclic_chain_ids(cyclic, fold_input):
+  """cyclic (True: every polymer chain, or chain ids) as a set of chain ids, refused by name."""
   polymer = {c.id for c in fold_input.chains if not isinstance(c, input_lib.Ligand)}
   wanted = polymer if cyclic is True else set(cyclic)
   unknown = wanted - {c.id for c in fold_input.chains}
@@ -3004,6 +2995,16 @@ def _cyclic_period_by_chain_id(token_chain_ids, residue_index, cyclic, fold_inpu
   if wanted - polymer:
     raise ValueError(f'chain(s) {sorted(wanted - polymer)} are ligands; only a '
                      'protein, RNA or DNA chain can be cyclic')
+  return wanted
+
+
+def _cyclic_period_by_chain_id(token_chain_ids, residue_index, cyclic, fold_input):
+  """cyclic_period (see cyclic_period) for a model with its own token axis.
+
+  token_chain_ids names each token's chain (None for padding); cyclic is True
+  (every polymer chain) or chain ids. A chain's period is its residue count.
+  """
+  wanted = _cyclic_chain_ids(cyclic, fold_input)
   residue_index = np.asarray(residue_index).reshape(-1)
   ids = np.asarray([c if c is not None else '' for c in token_chain_ids], object)
   period = np.zeros(len(residue_index), np.int32)

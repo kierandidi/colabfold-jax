@@ -160,8 +160,13 @@ BioEmu2 is more than a structure predictor, and its other modes are here too:
 Steering fetches two pieces of reference data on first use rather than
 shipping them: the bond-geometry tables BioEmu2 bundles (CCP4 MON_LIB, LGPL)
 and Boltz-1's CCD molecules for ligand restraints. A potential written in
-Python is out of reach (the YAML can name BioEmu2's own potentials only), and
-`--cyclic` is refused, as BioEmu2 has no cyclic input.
+Python is out of reach (the YAML can name BioEmu2's own potentials only).
+
+A cyclic chain (`--cyclic`, `cyclicChains`, `"cyclic": true`) reaches BioEmu2
+as its head-to-tail bond, declared as any covalent link is (the vendor's
+`System.bonds`, a token bond), with its residue offsets left unwrapped. The
+wrapped offset every other model takes holds BioEmu2's termini 2.8 A apart;
+told of the bond, kalata B1 and SFTI-1 close (C-N 1.20 and 1.41 A).
 
 Where it differs from the BioEmu2 CLI:
 

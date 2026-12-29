@@ -407,11 +407,14 @@ def annotate(inference_results, fold_input, ccd=None, mode=None):
   mode = mode or os.environ.get('BIOEMU2_PHYSICALITY', 'high_quality')
   if mode not in (*THRESHOLDS, 'no_filter'):
     raise ValueError(f'BIOEMU2_PHYSICALITY={mode!r}: want {sorted(THRESHOLDS)} or no_filter')
+  rings = tuple(fold_input.cyclic_chains or ())
   _, keys, topo = bf.featurise(fold_input, ccd, mode=bf.mode(), smiles_templates=bf.SMILES_TEMPLATES,
-                               return_topology=True)
+                               return_topology=True, cyclic_chains=rings)
   bonds = st.Graph(topo, ccd).bonds
   where = {k: i for i, k in enumerate(keys)}
-  declared = [(where[a], where[b]) for a, b in (fold_input.bonded_atom_pairs or [])]
+  # (a cyclic chain's head-to-tail bond is one more declared bond: the featuriser declared it)
+  declared = [(where[a], where[b]) for a, b in
+              (*(fold_input.bonded_atom_pairs or []), *bf.ring_bonds(fold_input, rings))]
   frames = []
   for r in inference_results:
     s = r.predicted_structure

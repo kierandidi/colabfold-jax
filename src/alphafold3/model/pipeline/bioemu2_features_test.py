@@ -49,6 +49,29 @@ class BioEmu2FeaturesTest(absltest.TestCase):
     super().setUpClass()
     cls.ccd = chemical_components.Ccd()
 
+  def test_cyclic_chain_is_its_ring_bond(self):
+    # a cyclic chain is featurised as the same chain with its head-to-tail bond
+    # declared: token bonds and topology both, residue indices unwrapped
+    seq = 'GRCTKSIPPICFPD'
+    ring = _input([{'protein': {'id': 'A', 'sequence': seq}}])
+    bonded = _input([{'protein': {'id': 'A', 'sequence': seq}}],
+                    [[['A', len(seq), 'C'], ['A', 1, 'N']]])
+    self.assertEqual(bf.ring_bonds(ring, {'A'}), ((('A', len(seq), 'C'), ('A', 1, 'N')),))
+    f, keys, topo = bf.featurise(ring, self.ccd, return_topology=True, cyclic_chains={'A'})
+    g, _, topo_g = bf.featurise(bonded, self.ccd, return_topology=True)
+    self.assertNotIn('cyclic_period', f)
+    np.testing.assert_array_equal(f['residue_index'], np.arange(len(seq)))
+    np.testing.assert_array_equal(f['token_bonds'], g['token_bonds'])
+    self.assertEqual(f['token_bonds'][0, len(seq) - 1, 0], 1)
+    np.testing.assert_array_equal(topo['bond_index'], topo_g['bond_index'])
+    linear, _ = bf.featurise(ring, self.ccd)
+    self.assertEqual(linear['token_bonds'].sum(), 0)
+    rna = _input([{'rna': {'id': 'B', 'sequence': 'GGAC'}}])
+    self.assertEqual(bf.ring_bonds(rna, ('B',)), ((('B', 4, "O3'"), ('B', 1, 'P')),))
+    bf.featurise(rna, self.ccd, cyclic_chains=('B',))
+    with self.assertRaisesRegex(ValueError, 'has one residue'):
+      bf.ring_bonds(_input([{'protein': {'id': 'A', 'sequence': 'G'}}]), {'A'})
+
   def test_deuterium_is_hydrogen(self):
     t = bf.ccd_template(self.ccd, 'DOD')
     self.assertEqual(t.names, ['O'])

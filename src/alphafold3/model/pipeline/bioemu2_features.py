@@ -329,7 +329,7 @@ def _entities(fold_input):
 # --- the whole system -----------------------------------------------------------------
 
 def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atoms_to=None,
-              pad_tokens_to=None, contacts=None, return_topology=False):
+              pad_tokens_to=None, contacts=None, return_topology=False, cyclic_chains=()):
   """fold input -> (BioEmu2 feature dict without a batch axis, atom keys).
 
   smiles_templates: {chain id: Template} to use instead of a fresh RDKit draw
@@ -338,9 +338,14 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   how an output is mapped back onto the structure. return_topology adds a third
   value: the per-atom topology steering builds its tables from (see
   pipeline/bioemu2_steering.py).
+
+  cyclic_chains: ids of head-to-tail cyclic polymer chains. Each is told of its
+  ring as BioEmu2 is told of any covalent link, a declared bond (System.bonds ->
+  token_bonds): the last residue's C to the first's N (O3' to P for a nucleic
+  acid), its residue indices left as they are -- see ring_bonds.
   """
   smiles_templates = smiles_templates or {}
-  bonds = fold_input.covalent_bond_pairs
+  bonds = tuple(fold_input.covalent_bond_pairs) + ring_bonds(fold_input, cyclic_chains)
   feats = {k: [] for k in ('template_coords', 'element', 'charge', 'name_encoding',
                            'residue_idx', 'token_idx_at_atom', 'mol_type', 'residue_type')}
   tok = {k: [] for k in ('asym_id', 'entity_id', 'sym_id', 'centre')}
@@ -431,8 +436,13 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
   # Keep the complete declared topology separately for physicality/steering.
   from alphafold3.model.pipeline.model_features import _restraint_bond_pairs
   neural_pairs = set(_restraint_bond_pairs(fold_input, implicit_nucleic=True))
+  neural_pairs |= set(ring_bonds(fold_input, cyclic_chains))
   neural_bonds = list(bond_index)
   key_index = {k: i for i, k in enumerate(atom_keys)}
+  for pair in ring_bonds(fold_input, cyclic_chains):
+    for atom in pair:
+      if atom not in key_index:
+        raise ValueError(f'bioemu2: cyclic chain {atom[0]}: residue {atom[1]} has no {atom[2]} atom to close its ring on')
   for a, b in bonds:
     edge = np.array([[key_index[a]], [key_index[b]]], np.int64)
     bond_index.append(edge)
@@ -494,6 +504,34 @@ def featurise(fold_input, ccd, mode='structure', smiles_templates=None, pad_atom
           f['token_idx_at_atom']], 'asym_id': out['asym_id'][:T], 'entity_id': out['entity_id'][:T],
       'bond_index': bond_index, 'ligand_ccd': ligand_ccd, 'n_pad': out['template_coords'].shape[0]}
   return out, atom_keys, topology
+
+
+def ring_bonds(fold_input, cyclic_chains):
+  """The head-to-tail bond of each cyclic chain, as declared atom pairs.
+
+  BioEmu2 is told a chain is a ring by this bond alone, a token bond as any
+  declared covalent link is (the vendor's System.bonds -> _add_extra_covalent_bonds
+  -> token_bonds), its residue offsets unwrapped. Wrapping the PairMixer trunk's
+  relative position instead -- AF3's cyclic_period -- holds the termini 2.8 A
+  apart, on every sample and every target measured (kalata B1 1NB1, SFTI-1 1JBL,
+  and both circularly permuted): the trunk is told the two ends are sequence
+  neighbours, which BioEmu2 only ever saw for residues whose atoms share its
+  atom-attention windows, and they never do here. Told of the bond, the same
+  rings close (C-N 1.18-1.41 A on three of the four; 2.1 A on permuted SFTI-1).
+  """
+  out = []
+  for ch in fold_input.chains:
+    if ch.id not in cyclic_chains:
+      continue
+    if isinstance(ch, folding_input.Ligand):
+      raise ValueError(f'bioemu2: chain {ch.id} is a ligand; only a protein, RNA or DNA chain can be cyclic')
+    protein = isinstance(ch, folding_input.ProteinChain)
+    numbers = (fold_input.residue_numbering or {}).get(ch.id, range(1, len(ch.sequence) + 1))
+    if len(numbers) < 2:
+      raise ValueError(f'bioemu2: cyclic chain {ch.id} has one residue; a ring needs two')
+    tail, head = ('C', 'N') if protein else ("O3'", 'P')
+    out.append(((ch.id, int(numbers[-1]), tail), (ch.id, int(numbers[0]), head)))
+  return tuple(out)
 
 
 # {chain id: Template}: a SMILES ligand's conformer to use instead of a fresh draw
