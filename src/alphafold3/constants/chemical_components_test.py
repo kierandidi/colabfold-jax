@@ -331,6 +331,122 @@ class ChemicalComponentDatabaseTest(parameterized.TestCase):
         component_info.pdbx_smiles, 'C(C[C@@H](C(=O)O)N)CNC(=[NH2+])N'
     )
 
+  def test_minimal_user_ccd_component_info(self):
+    minimal_user_ccd = """data_H:A
+_chem_comp.id H:A
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+H:A C1 C
+H:A O1 O
+"""
+    ccd = chemical_components.Ccd(user_ccd=minimal_user_ccd)
+    info = chemical_components.component_name_to_info(ccd, 'H:A')
+    self.assertEqual(
+        info,
+        chemical_components.ComponentInfo(
+            name='',
+            type='',
+            pdbx_synonyms='',
+            formula='',
+            formula_weight='',
+            mon_nstd_parent_comp_id='',
+            mon_nstd_flag='?',
+            pdbx_smiles='',
+        ),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='minimal_ncaa_missing_parent',
+          mmcif={
+              '_chem_comp.id': ['NCAA'],
+              '_chem_comp.name': ['Custom AA'],
+              '_chem_comp.type': ['L-PEPTIDE LINKING'],
+              '_chem_comp.formula': ['C5 H10 N2 O3'],
+          },
+          exp_flag='?',
+      ),
+      dict(
+          testcase_name='ncaa_dot_parent',
+          mmcif={
+              '_chem_comp.id': ['NCAA'],
+              '_chem_comp.type': ['L-PEPTIDE LINKING'],
+              '_chem_comp.mon_nstd_parent_comp_id': ['.'],
+          },
+          exp_flag='?',
+      ),
+      dict(
+          testcase_name='standard_question_parent',
+          mmcif={
+              '_chem_comp.id': ['STD'],
+              '_chem_comp.type': ['L-PEPTIDE LINKING'],
+              '_chem_comp.mon_nstd_parent_comp_id': ['?'],
+          },
+          exp_flag='y',
+      ),
+      dict(
+          testcase_name='non_standard_explicit_parent',
+          mmcif={
+              '_chem_comp.id': ['NCAA'],
+              '_chem_comp.type': ['L-PEPTIDE LINKING'],
+              '_chem_comp.mon_nstd_parent_comp_id': ['PHE'],
+          },
+          exp_flag='n',
+      ),
+      dict(
+          testcase_name='non_polymer_missing_parent',
+          mmcif={
+              '_chem_comp.id': ['LIG'],
+              '_chem_comp.type': ['NON-POLYMER'],
+          },
+          exp_flag='.',
+      ),
+      dict(
+          testcase_name='missing_type_question_parent',
+          mmcif={
+              '_chem_comp.id': ['UNK_TYPE'],
+              '_chem_comp.mon_nstd_parent_comp_id': ['?'],
+          },
+          exp_flag='?',
+      ),
+      dict(
+          testcase_name='missing_type_explicit_parent',
+          mmcif={
+              '_chem_comp.id': ['UNK_TYPE'],
+              '_chem_comp.mon_nstd_parent_comp_id': ['ALA'],
+          },
+          exp_flag='n',
+      ),
+      dict(
+          testcase_name='empty_type_list',
+          mmcif={
+              '_chem_comp.id': ['EMPTY_TYPE'],
+              '_chem_comp.type': [],
+              '_chem_comp.mon_nstd_parent_comp_id': ['?'],
+          },
+          exp_flag='?',
+      ),
+  )
+  def test_mmcif_to_info_missing_fields_and_mon_nstd_flag(self, mmcif, exp_flag):
+    info = chemical_components.mmcif_to_info(mmcif)
+    self.assertEqual(info.mon_nstd_flag, exp_flag)
+    self.assertEqual(info.pdbx_synonyms, '')
+    self.assertEqual(info.formula_weight, '')
+
+  @parameterized.parameters(
+      dict(res_name='ARG', exp_flag='y'),
+      dict(res_name='MSE', exp_flag='n'),
+      dict(res_name='HOH', exp_flag='.'),
+  )
+  def test_existing_ccd_mon_nstd_flag_unchanged(self, res_name, exp_flag):
+    info = chemical_components.component_name_to_info(
+        chemical_components.Ccd(), res_name
+    )
+    self.assertIsNotNone(info)
+    self.assertEqual(info.mon_nstd_flag, exp_flag)
+
   @parameterized.parameters(
       dict(res_name='ARG', atom_name='CA', exp_type_symbol='C'),
       dict(res_name='FOO', atom_name='BAR', exp_type_symbol='?'),

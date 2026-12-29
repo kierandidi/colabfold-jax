@@ -444,12 +444,12 @@ def get_data_for_ccd_components(
       continue
 
     chem_comp[chemical_component_id] = ChemCompEntry(
-        type=chem_data.type,
-        name=chem_data.name,
-        pdbx_synonyms=chem_data.pdbx_synonyms,
-        formula=chem_data.formula,
-        formula_weight=chem_data.formula_weight,
-        mon_nstd_flag=chem_data.mon_nstd_flag,
+        type=chem_data.type or '?',
+        name=chem_data.name or '?',
+        pdbx_synonyms=chem_data.pdbx_synonyms or '?',
+        formula=chem_data.formula or '?',
+        formula_weight=chem_data.formula_weight or '?',
+        mon_nstd_flag=chem_data.mon_nstd_flag or '?',
         pdbx_smiles=(
             chem_data.pdbx_smiles or None if populate_pdbx_smiles else None
         ),

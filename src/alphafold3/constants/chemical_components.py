@@ -263,12 +263,12 @@ class ComponentInfo:
 
 def mmcif_to_info(mmcif: Mapping[str, Sequence[str]]) -> ComponentInfo:
   """Converts CCD mmCIFs to component info. Missing fields are left empty."""
-  names = mmcif['_chem_comp.name']
-  types = mmcif['_chem_comp.type']
-  mon_nstd_parent_comp_ids = mmcif['_chem_comp.mon_nstd_parent_comp_id']
-  pdbx_synonyms = mmcif['_chem_comp.pdbx_synonyms']
-  formulas = mmcif['_chem_comp.formula']
-  formula_weights = mmcif['_chem_comp.formula_weight']
+  names = mmcif.get('_chem_comp.name', ())
+  types = mmcif.get('_chem_comp.type', ())
+  mon_nstd_parent_comp_ids = mmcif.get('_chem_comp.mon_nstd_parent_comp_id', ())
+  pdbx_synonyms = mmcif.get('_chem_comp.pdbx_synonyms', ())
+  formulas = mmcif.get('_chem_comp.formula', ())
+  formula_weights = mmcif.get('_chem_comp.formula_weight', ())
 
   def front_or_empty(values: Sequence[str]) -> str:
     return values[0] if values else ''
@@ -278,12 +278,15 @@ def mmcif_to_info(mmcif: Mapping[str, Sequence[str]]) -> ComponentInfo:
   if type_.lower() == 'non-polymer':
     # Unset for non-polymers, e.g. water or ions.
     mon_nstd_flag = '.'
-  elif mon_nstd_parent_comp_id == '?':
+  elif mon_nstd_parent_comp_id not in ('', '?', '.'):
+    # A non-standard component with an explicit standard parent, e.g. MSE.
+    mon_nstd_flag = 'n'
+  elif type_ in ('', '?', '.') or mon_nstd_parent_comp_id in ('', '.'):
+    # Unknown when type or parent component is omitted or inapplicable.
+    mon_nstd_flag = '?'
+  else:
     # A standard component - it doesn't have a standard parent, e.g. MET.
     mon_nstd_flag = 'y'
-  else:
-    # A non-standard component, e.g. MSE.
-    mon_nstd_flag = 'n'
 
   # Default SMILES is the canonical SMILES, but we fall back to the SMILES if a
   # canonical SMILES is not available. Of canonical SMILES, we prefer ones from

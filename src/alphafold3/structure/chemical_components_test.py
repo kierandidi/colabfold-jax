@@ -668,6 +668,111 @@ class ChemicalComponentsTest(parameterized.TestCase):
         ).chem_comp
     )
 
+  def test_minimal_user_ccd_get_populate_and_roundtrip(self):
+    minimal_user_ccd = """data_H:A
+_chem_comp.id H:A
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+H:A C1 C
+H:A O1 O
+
+data_NCAA1
+_chem_comp.id NCAA1
+_chem_comp.name "Custom AA"
+_chem_comp.type "L-PEPTIDE LINKING"
+_chem_comp.formula "C5 H10 N2 O3"
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+NCAA1 N N
+NCAA1 CA C
+
+data_LIG1
+_chem_comp.id LIG1
+_chem_comp.type non-polymer
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+LIG1 C1 C
+"""
+    ccd = chemical_components.Ccd(user_ccd=minimal_user_ccd)
+
+    ccd_data = struc_chem_comps.get_data_for_ccd_components(
+        ccd=ccd,
+        chemical_component_ids=['H:A', 'NCAA1', 'LIG1'],
+        populate_pdbx_smiles=True,
+    )
+    expected_entries = {
+        'H:A': ChemCompEntry(
+            type='?',
+            name='?',
+            pdbx_synonyms='?',
+            formula='?',
+            formula_weight='?',
+            mon_nstd_flag='?',
+            pdbx_smiles=None,
+        ),
+        'NCAA1': ChemCompEntry(
+            type='L-PEPTIDE LINKING',
+            name='Custom AA',
+            pdbx_synonyms='?',
+            formula='C5 H10 N2 O3',
+            formula_weight='?',
+            mon_nstd_flag='?',
+            pdbx_smiles=None,
+        ),
+        'LIG1': ChemCompEntry(
+            type='non-polymer',
+            name='?',
+            pdbx_synonyms='?',
+            formula='?',
+            formula_weight='?',
+            mon_nstd_flag='.',
+            pdbx_smiles=None,
+        ),
+    }
+    self.assertEqual(ccd_data.chem_comp, expected_entries)
+
+    initial_data = ChemicalComponentsData(
+        chem_comp={
+            'NCAA1': ChemCompEntry(
+                type='L-PEPTIDE LINKING',
+                name='Preserved Name',
+            ),
+        }
+    )
+    populated = struc_chem_comps.populate_missing_ccd_data(
+        ccd=ccd,
+        chemical_components_data=initial_data,
+        chemical_component_ids=['H:A', 'NCAA1', 'LIG1'],
+    )
+    self.assertEqual(
+        populated.chem_comp,
+        {
+            **expected_entries,
+            'NCAA1': ChemCompEntry(
+                type='L-PEPTIDE LINKING',
+                name='Preserved Name',
+                pdbx_synonyms='?',
+                formula='C5 H10 N2 O3',
+                formula_weight='?',
+                mon_nstd_flag='?',
+                pdbx_smiles=None,
+            ),
+        },
+    )
+
+    roundtripped = ChemicalComponentsData.from_mmcif(
+        mmcif.Mmcif({**populated.to_mmcif_dict()}),
+        fix_mse=False,
+        fix_unknown_dna=False,
+    )
+    self.assertEqual(roundtripped, populated)
+
   @parameterized.parameters([True, False])
   def test_populate_missing_ccd_data(self, populate_pdbx_smiles):
     chemical_components_data = ChemicalComponentsData(
