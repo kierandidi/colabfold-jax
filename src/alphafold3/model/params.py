@@ -72,19 +72,29 @@ def _read_record(stream: IO[bytes]) -> tuple[str, str, np.ndarray] | None:
   (scope_len, name_len, dtype_len, shape_len, arr_buffer_len) = struct.unpack(
       '<5i', header
   )
+  if min(scope_len, name_len, dtype_len, shape_len, arr_buffer_len) < 0:
+    raise RecordError(
+        'Malformed record header with negative length: '
+        f'{scope_len=}, {name_len=}, {dtype_len=}, {shape_len=}, {arr_buffer_len=}'
+    )
   fmt = f'<{scope_len}s{name_len}s{dtype_len}s{shape_len}i'
   payload_size = struct.calcsize(fmt) + arr_buffer_len
   payload = stream.read(payload_size)
   if len(payload) < payload_size:
     raise RecordError(f'Incomplete payload: {len(payload)=} < {payload_size=}')
-  scope, name, dtype, *shape = struct.unpack_from(fmt, payload)
-  scope = scope.decode('utf-8')
-  name = name.decode('utf-8')
-  dtype = dtype.decode('utf-8')
-  arr = np.frombuffer(
-      payload, dtype=dtype, offset=len(payload) - arr_buffer_len
-  )
-  arr = np.reshape(arr, shape)
+  try:
+    scope, name, dtype, *shape = struct.unpack_from(fmt, payload)
+    scope, name, dtype = scope.decode('utf-8'), name.decode('utf-8'), dtype.decode('utf-8')
+    if not dtype:
+      raise ValueError('Empty dtype in record')
+    if any(d < 0 for d in shape):
+      raise ValueError(f'Negative dimension in record shape: {shape}')
+    arr = np.frombuffer(
+        payload, dtype=dtype, offset=len(payload) - arr_buffer_len
+    )
+    arr = np.reshape(arr, shape)
+  except (struct.error, UnicodeDecodeError, TypeError, ValueError) as err:
+    raise RecordError(f'Malformed record: {err}') from err
   if sys.byteorder == 'big':
     arr = arr.byteswap()
   return scope, name, arr

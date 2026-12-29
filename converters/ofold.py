@@ -23,6 +23,7 @@ builds itself from, so the two cannot drift apart.
 """
 
 import json
+import ntpath
 import os
 import re
 
@@ -92,12 +93,32 @@ def map_ofold(sd):
 def load_state_dict(checkpoint_dir):
   """Every tensor of the sharded safetensors checkpoint, as numpy."""
   from safetensors.numpy import load_file
-  checkpoint_dir = os.path.expanduser(str(checkpoint_dir))
-  with open(os.path.join(checkpoint_dir, 'model.safetensors.index.json')) as fh:
-    shards = sorted(set(json.load(fh)['weight_map'].values()))
+  abs_dir = os.path.abspath(os.path.expanduser(str(checkpoint_dir)))
+  with open(os.path.join(abs_dir, 'model.safetensors.index.json')) as fh:
+    raw_shards = json.load(fh)['weight_map'].values()
+  seen = set()
+  shard_paths = []
+  for shard in raw_shards:
+    if (
+        not isinstance(shard, str)
+        or not shard
+        or '\x00' in shard
+        or os.path.isabs(shard)
+        or ntpath.isabs(shard)
+        or '\\' in shard
+        or ntpath.splitdrive(shard)[0]
+    ):
+      raise ValueError(f'OFold checkpoint shard path must be relative: {shard!r}')
+    shard_path = os.path.abspath(os.path.join(abs_dir, shard))
+    if os.path.commonpath([abs_dir, shard_path]) != abs_dir or shard_path == abs_dir:
+      raise ValueError(f'OFold checkpoint shard escapes checkpoint_dir: {shard!r}')
+    if shard_path not in seen:
+      seen.add(shard_path)
+      shard_paths.append(shard_path)
+  shard_paths.sort()
   sd = {}
-  for shard in shards:
-    for k, v in load_file(os.path.join(checkpoint_dir, shard)).items():
+  for shard_path in shard_paths:
+    for k, v in load_file(shard_path).items():
       if k in sd:
         raise ValueError(f'{k} appears in two shards')
       sd[k] = v

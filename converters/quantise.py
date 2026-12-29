@@ -41,8 +41,13 @@ def to_bfloat16(a):
   Stored as uint16 rather than ml_dtypes.bfloat16 so the record dtype string
   stays something numpy can always read back; `dequantise_records` converts.
   """
-  u = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
-  return (((u >> 16) + ((u >> 15) & 1)) & 0xFFFF).astype(np.uint16)
+  arr = np.asarray(a, dtype=np.float32)
+  f32 = np.ascontiguousarray(arr)
+  u = f32.view(np.uint32)
+  nan = np.isnan(f32)
+  rounded = (u + np.uint32(0x7FFF) + ((u >> 16) & np.uint32(1))) >> 16
+  nan_bf16 = (u >> 16) | np.uint32(0x0040)
+  return np.where(nan, nan_bf16, rounded).astype(np.uint16).reshape(arr.shape)
 
 
 def from_bfloat16(u16):
@@ -101,6 +106,12 @@ def quantise_int8(a, block_rows=BLOCK_ROWS, target_rms=TARGET_RMS, *, layer_axes
   higher-norm neighbours.
   """
   a = np.asarray(a, dtype=np.float32)
+  if a.ndim < 1:
+    raise ValueError(f'quantise_int8 requires at least a 1-D array, got shape {a.shape}')
+  if a.size == 0:
+    raise ValueError(f'quantise_int8 requires a non-empty array, got shape {a.shape}')
+  if not np.all(np.isfinite(a)):
+    raise ValueError('quantise_int8 requires finite values')
   norm = float(np.sqrt(np.mean(a.astype(np.float64) ** 2)))
   if layer_axes > 0 and a.ndim >= layer_axes + 2:
     n_layers = int(np.prod(a.shape[:layer_axes]))
@@ -191,7 +202,7 @@ def _is_float(arr):
 
 
 def _quantisable(arr, min_elements):
-  return _is_float(arr) and arr.ndim >= 2 and arr.size >= min_elements
+  return _is_float(arr) and arr.ndim >= 2 and arr.size > 0 and arr.size >= min_elements
 
 
 SCHEMES = ('fp32', 'fp16', 'bf16', 'int8', 'int8-bf16')
@@ -259,7 +270,7 @@ def dequantise_records(records):
       # the only uint16 this format carries is a bfloat16 bit pattern; a real
       # uint16 table would be an integer feature, and there are none.
       out.append((scope, name, from_bfloat16(arr)))
-    elif arr.dtype == np.float16:
+    elif arr.dtype == np.float16 or arr.dtype.name == 'bfloat16':
       out.append((scope, name, arr.astype(np.float32)))
     else:
       out.append((scope, name, arr))
@@ -273,15 +284,39 @@ def dequantise_records(records):
 def requantise_blob(src, dst, scheme, *, level=10, min_elements=MIN_ELEMENTS):
   """Rewrite a .bin.zst under a different storage scheme. Returns (bytes, ratio)."""
   import os
+  import tempfile
   import zstandard
   from alphafold3.model.params import encode_record
   from converters.common import read_blob
 
-  records = quantise_records(read_blob(src), scheme, min_elements=min_elements)
-  with zstandard.ZstdCompressor(level=level).stream_writer(open(dst, 'wb')) as w:
-    for scope, name, arr in records:
-      w.write(encode_record(scope, name, arr))
-  before, after = os.path.getsize(src), os.path.getsize(dst)
+  src = os.path.expanduser(str(src))
+  dst = os.path.expanduser(str(dst))
+  before = os.path.getsize(src)
+  records = quantise_records(
+      dequantise_records(read_blob(src)), scheme, min_elements=min_elements
+  )
+  parent = os.path.dirname(dst)
+  if parent:
+    os.makedirs(parent, exist_ok=True)
+  fd, tmp = tempfile.mkstemp(
+      prefix=os.path.basename(dst) + '.tmp.', dir=parent or '.'
+  )
+  try:
+    with os.fdopen(fd, 'wb') as fh:
+      fd = None
+      with zstandard.ZstdCompressor(level=level).stream_writer(fh, closefd=False) as w:
+        for scope, name, arr in records:
+          w.write(encode_record(scope, name, arr))
+    os.replace(tmp, dst)
+  except BaseException:
+    if fd is not None:
+      os.close(fd)
+    try:
+      os.unlink(tmp)
+    except OSError:
+      pass
+    raise
+  after = os.path.getsize(dst)
   return after, before / after
 
 
