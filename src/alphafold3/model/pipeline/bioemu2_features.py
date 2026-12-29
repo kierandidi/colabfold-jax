@@ -691,6 +691,8 @@ def _encode_rows(rows):
   for row in rows:
     res, dels, count = [], {}, 0
     for c in row:
+      if c == '.':
+        continue
       if c != '-' and c.islower():
         count += 1
         continue
@@ -724,7 +726,7 @@ def _msa_features(chain_order, chain_info, f, centre, T):
       return []
     if _query_of(rows[0]) != seqs[i].upper():
       raise ValueError(f'Paired MSA query of chain {chain_info[i][0].id} is not its sequence')
-    return [r for r in rows[:MAX_PAIRED_SEQS + 1][1:] if r.replace('-', '')][:MAX_PAIRED_SEQS]
+    return [r for r in rows[:MAX_PAIRED_SEQS + 1][1:] if r.replace('-', '').replace('.', '')][:MAX_PAIRED_SEQS]
 
   heteromeric = len(set(seqs.values())) > 1
   n_chains = len(chain_info)
@@ -735,7 +737,7 @@ def _msa_features(chain_order, chain_info, f, centre, T):
     depth = min(min(len(r) for r in paired_rows.values()), MAX_SEQS - 1)
     for i in protein:
       combined = [seqs[i]] + paired_rows[i][:depth]
-      start = 1 if unpaired[i] and unpaired[i][0].replace('-', '').upper() == seqs[i].upper() else 0
+      start = 1 if unpaired[i] and _query_of(unpaired[i][0]) == seqs[i].upper() else 0
       combined += unpaired[i][start:start + MAX_SEQS - len(combined)]
       msas[i] = _encode_rows(combined)
     pairing.append({c: 0 for c in range(n_chains)})
