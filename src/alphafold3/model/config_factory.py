@@ -84,7 +84,8 @@ def make_model_config(
   model_registry.get(model_name).configure(config)
   config.model_name = model_name
   # AFTER configure(), NOT BEFORE. The model spec sets its own sampler
-  # constants -- ESMFold2's 15 steps, AF3's 200 -- so an assignment made before
+  # constants -- ESMFold2 6B's 200 steps (lm600m/lm300m's 15), AF3's 200 -- so
+  # an assignment made before
   # it is silently overwritten, and a sweep at 5/15/60 steps then returns three
   # IDENTICAL structures, which is how this was caught.
   if num_sampling_steps is not None:
