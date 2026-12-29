@@ -139,3 +139,78 @@ def test_unsupported_templates_are_refused(model, topology):
   message = 'has no encoder for supplied structural templates' if topology else 'has no template stack'
   with pytest.raises(ValueError, match=message):
     model_features.prepare_input(inp, model_registry.get(model))
+
+
+@pytest.mark.parametrize('topology, expected_o1_chains', [
+    (True, {'B'}),   # Annotated structure: standalone NAG keeps O1; linked L:0 alias drops O1.
+    (False, {'C'}),  # Sequence JSON: preserves upstream AF3 policy.
+])
+def test_af3_annotated_glycan_links_and_aliases(topology, expected_o1_chains):
+  ccd = decoded_ccd.get_ccd()
+  nag = ccd['NAG']
+  alias_lines = [
+      'data_L:0',
+      '_chem_comp.id L:0',
+      "_chem_comp.name 'NAG alias'",
+      "_chem_comp.type 'D-SACCHARIDE'",
+      '_chem_comp.mon_nstd_parent_comp_id ?',
+      '_chem_comp.one_letter_code ?',
+      '_chem_comp.formula ?',
+      '_chem_comp.formula_weight 221.21',
+      '_chem_comp.pdbx_synonyms ?',
+      'loop_',
+      '_chem_comp_atom.comp_id',
+      '_chem_comp_atom.atom_id',
+      '_chem_comp_atom.type_symbol',
+      '_chem_comp_atom.charge',
+      '_chem_comp_atom.pdbx_leaving_atom_flag',
+      '_chem_comp_atom.pdbx_model_Cartn_x_ideal',
+      '_chem_comp_atom.pdbx_model_Cartn_y_ideal',
+      '_chem_comp_atom.pdbx_model_Cartn_z_ideal',
+  ]
+  for aid, sym, chg, lv, x, y, z in zip(
+      nag['_chem_comp_atom.atom_id'],
+      nag['_chem_comp_atom.type_symbol'],
+      nag['_chem_comp_atom.charge'],
+      nag['_chem_comp_atom.pdbx_leaving_atom_flag'],
+      nag['_chem_comp_atom.pdbx_model_Cartn_x_ideal'],
+      nag['_chem_comp_atom.pdbx_model_Cartn_y_ideal'],
+      nag['_chem_comp_atom.pdbx_model_Cartn_z_ideal'],
+      strict=True,
+  ):
+    alias_lines.append(f'L:0 {aid} {sym} {chg} {lv} {x} {y} {z}')
+  alias_lines.extend([
+      'loop_',
+      '_chem_comp_bond.comp_id',
+      '_chem_comp_bond.atom_id_1',
+      '_chem_comp_bond.atom_id_2',
+      '_chem_comp_bond.value_order',
+      '_chem_comp_bond.pdbx_aromatic_flag',
+  ])
+  for a1, a2, order, arom in zip(
+      nag['_chem_comp_bond.atom_id_1'],
+      nag['_chem_comp_bond.atom_id_2'],
+      nag['_chem_comp_bond.value_order'],
+      nag['_chem_comp_bond.pdbx_aromatic_flag'],
+      strict=True,
+  ):
+    alias_lines.append(f'L:0 {a1} {a2} {order} {arom}')
+  user_ccd = '\n'.join(alias_lines) + '\n'
+
+  inp = dataclasses.replace(
+      _input(
+          [
+              _protein('NAAAN'),
+              {'ligand': {'id': 'B', 'ccdCodes': ['NAG']}},   # standalone
+              {'ligand': {'id': 'C', 'ccdCodes': ['L:0']}},   # C1-linked alias
+          ],
+          [[['A', 1, 'ND2'], ['C', 1, 'C1']]],
+      ),
+      user_ccd=user_ccd,
+      bonds_are_topology=topology,
+      residue_type_aliases=(('L:0', 'NAG'),),
+  )
+  batch = _batch(inp, 'alphafold3')
+  layout = batch['token_atoms_layout'].item()
+  active = batch['pred_dense_atom_mask'] & (layout.atom_name == 'O1')
+  assert set(layout.chain_id[active].tolist()) == expected_o1_chains

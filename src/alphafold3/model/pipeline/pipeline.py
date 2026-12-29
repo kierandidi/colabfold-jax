@@ -267,6 +267,7 @@ class WholePdbPipeline:
     conformer_max_iterations: int | None = None
     resolve_msa_overlaps: bool = True
     fix_standalone_glycans: bool = False
+    glycan_parents: tuple[tuple[str, str], ...] = ()
     ccd_leaving_atoms: bool | str = False
     keep_modified_nucleotide_op3: bool = False
     augment_ref_pos: bool = True
@@ -376,6 +377,7 @@ class WholePdbPipeline:
             fix_standalone_glycans=self._config.fix_standalone_glycans,
             ccd_leaving=ccd_leaving,
             output_bond_source=struct if bonds_are_topology else None,
+            glycan_parents=self._config.glycan_parents,
             bond_leaving_atoms=bond_leaving_atoms,
             keep_modified_nucleotide_op3=(
                 self._config.keep_modified_nucleotide_op3),

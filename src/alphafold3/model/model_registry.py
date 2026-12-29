@@ -1651,6 +1651,7 @@ def featurise_kwargs(spec):
   """
   knobs = getattr(spec, 'featurise', None) or {}
   return dict(
+      annotated_glycan_links=getattr(spec, 'name', None) == 'alphafold3',
       template_padding_restype=knobs.get('template_padding_restype', 0),
       flatten_non_standard_residues=not knobs.get('modified_as_one_token',
                                                   False),
