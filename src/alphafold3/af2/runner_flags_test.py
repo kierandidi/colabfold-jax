@@ -91,3 +91,38 @@ def test_nearest_neighbor_clusters_monomer_uses_hard_argmax():
       atol=1e-5,
   )
   assert float(b_multi['cluster_deletion_mean'][1, 0]) > 0.5
+
+
+@pytest.mark.parametrize('opt_template,expected', [(None, False), ({'rm_ic': True}, True), ({'rm_ic': False}, False)])
+def test_multimer_keeps_cross_chain_template_pairs_unless_asked(monkeypatch, opt_template, expected):
+  # Cross-chain template pairs are kept by default (ColabFold/ColabDesign's rm_ic False: a complex
+  # template places the chains); DeepMind's interchain mask is the explicit opt-in rm_ic=True.
+  monkeypatch.delenv('AF2_MLM', raising=False)
+  captured = {}
+  runner = object.__new__(AF2Runner)
+  runner.num_seq = 1
+  runner.model_type = 'alphafold2_multimer_v3'
+  runner.use_msa_pipeline = False
+  runner.num_msa = 4
+  runner.num_extra_msa = 4
+  runner.use_mlm = False
+  runner.use_cluster_profile = False
+  runner.recycle_remat = False
+  runner.shuffle_first = False
+  runner.seq_fixed = None
+  runner.wt_aatype = None
+  runner.copies = 1
+  runner.default_pssm_hard = False
+  runner._position_scale = 20.0
+  runner._opm_first = 0.0
+  runner.use_dgram = False
+  runner.cfg = make_config('alphafold2_ptm', num_recycle=0)
+  runner._runner = mock.Mock(apply=lambda mp, key, inp: captured.update(inp) or {'ok': True})
+  runner.model_params = [{}]
+  inputs = af2_features.blank_features(3, N=1, T=1, eN=1)
+  inputs['opt'] = {'weights': {}, 'alpha': 1.0, 'temp': 1.0, 'soft': 0.0, 'hard': 0.0}
+  if opt_template is not None:
+    inputs['opt']['template'] = opt_template
+  seq = {'seq': jnp.eye(20, dtype=jnp.float32)[:3][None]}
+  runner.apply(seq, inputs, jax.random.PRNGKey(0))
+  assert bool(captured['mask_template_interchain']) is expected

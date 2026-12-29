@@ -599,7 +599,11 @@ class AF2Runner:
     inputs['msa_mask'] = jnp.where(inputs['seq_mask'], inputs['msa_mask'], 0)
     inputs['seq'] = seq
     inputs['use_dropout'] = opt.get('dropout', False)
-    inputs['mask_template_interchain'] = opt.get('template', {}).get('rm_ic', 'multimer' in self.model_type)
+    # Cross-chain template pairs are KEPT by default, as ColabFold/ColabDesign keep them (rm_ic False): a
+    # complex template is what places the chains (1BRS barnase-barstar from its own crystal). DeepMind's
+    # multimer masks them (modules_multimer.py multichain_mask); that stays available as the explicit
+    # opt-in opt['template']['rm_ic'] = True.
+    inputs['mask_template_interchain'] = opt.get('template', {}).get('rm_ic', False)
     # position_scale as a TRACED runtime scalar rather than a baked config float,
     # so one compiled graph serves both regimes (monomer 10, multimer 20) with no
     # recompile on switch. The structure module reads batch['position_scale'].
