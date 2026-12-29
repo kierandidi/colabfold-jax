@@ -146,7 +146,7 @@ def map_intellifold2_to_af3(sd):
   dm = 'diffusion_module'
   # atom encoder feature embedders + trunk conditioning
   aenc = f'{dm}.atom_attention_encoder'
-  _atom_embed(sd, params, aenc, f'{DH}/diffusion_', S, W, sep='')
+  _atom_embed(sd, params, aenc, f'{DH}/diffusion_', S, W)
   W(f'{DH}/diffusion_embed_trunk_pair_cond', f'{aenc}.linear_z.weight')
   W(f'{DH}/diffusion_embed_trunk_single_cond', f'{aenc}.linear_s.weight')
   LN(f'{DH}/diffusion_lnorm_trunk_pair_cond', f'{aenc}.layer_norm_z', scale_only=True)

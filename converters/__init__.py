@@ -8,6 +8,8 @@ CONVERTERS; the per-model `convert_<model>_weights` entry points and the blob io
 are re-exported here.
 """
 
+from collections.abc import ItemsView, ValuesView
+
 _ENTRY_POINTS = {
     'openfold3': ('openfold3', 'convert_openfold3_weights'),
     # same module: the two OpenFold3 releases share a converter, which
@@ -77,6 +79,20 @@ class _Converters(dict):
       fn = functools.partial(fn, model_name=key)
     self[key] = fn
     return fn
+
+  def __contains__(self, key):
+    return key in _ENTRY_POINTS
+
+  def get(self, key, default=None):
+    if key not in self:
+      return default
+    return self[key]
+
+  def items(self):
+    return ItemsView(self)
+
+  def values(self):
+    return ValuesView(self)
 
   def __iter__(self):
     return iter(_ENTRY_POINTS)
