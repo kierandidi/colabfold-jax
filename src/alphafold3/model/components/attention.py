@@ -9,7 +9,7 @@ is the default attention on Ampere/consumer GPUs (see platform.py), the design g
 would crash without this guard.
 
 Fix (as in BindCraft2): pad the odd axis up to even, mask the padded key column with
-a large negative bias so real queries ignore it, run the kernel, then slice the padded
+a boolean mask so real queries ignore it, run the kernel, then slice the padded
 query rows back off. Numerically identical to the unpadded result (padded weights are
 0); verified grad matches the XLA path to bf16 round-off. Even lengths and non-cuDNN
 backends are a straight pass-through (zero overhead).
@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 import tokamax
-
-_NEG = 1e8
 
 
 _TOKAMAX_ADA = {'done': False}
@@ -170,18 +168,27 @@ def dot_product_attention(q, k, v, *, mask=None, bias=None, implementation=None,
       # why it went unseen: it needs a broadcast bias and an odd sequence length
       # at once (here, an MSA of 513).
       if bias is not None:
-        bq = padq if bias.shape[-2] == Q else 0
-        bk = padk if bias.shape[-1] == K else 0
+        bq = padq if (padq and bias.shape[-2] == Q and Q > 1) else 0
+        bk = padk if (padk and bias.shape[-1] == K and K > 1) else 0
         if bq or bk:
           bias = jnp.pad(bias, zc(bias.ndim - 2) + [(0, bq), (0, bk)])
-        # Only mask out the padded keys where the bias actually indexes them; a
-        # key-broadcast bias cannot express "this one key is padding", and does
-        # not need to -- `mask` below carries it.
-        if bk:
-          bias = bias.at[..., K:].set(jnp.asarray(-_NEG, bias.dtype))
+      # Always mask a padded key column via boolean `mask` (never by writing a
+      # negative value into `bias`): `combine_bias_and_mask` adds bias + mask's
+      # large negative, which would overflow float16 to -inf if both were
+      # negative and would let a -1e8 bias pad outrank AF2/AF3's -1e9 masks.
       if mask is not None:
-        if mask.shape[-1] == K:
-          mask = jnp.pad(mask, zc(mask.ndim - 1) + [(0, padk)])  # pad key False
+        mq = padq if (padq and mask.ndim >= 2 and mask.shape[-2] == Q and Q > 1) else 0
+        mk = padk if (padk and mask.ndim >= 1 and mask.shape[-1] == K and K > 1) else 0
+        if mq:
+          mask = jnp.pad(mask, zc(mask.ndim - 2) + [(0, mq), (0, mk)])
+        elif mk:
+          mask = jnp.pad(mask, zc(mask.ndim - 1) + [(0, mk)])
+        if padk and not mk:
+          mask = mask & (jnp.arange(K + padk) < K)
+      elif padk:
+        mask = (jnp.arange(K + padk) < K).reshape(
+            (1,) * (q.ndim - 1) + (K + padk,)
+        )
       out = tokamax.dot_product_attention(
           q, k, v, mask=mask, bias=bias, implementation=implementation, scale=scale)
       return out[..., :Q, :, :]
@@ -195,7 +202,8 @@ def dot_product_attention(q, k, v, *, mask=None, bias=None, implementation=None,
       and q.shape[-3] % 8 == 0
       and k.shape[-3] % 8 == 0
       and q.shape[-1] % 8 == 0
-      and (mask is not None or k.shape[-3] % 128 == 0)
+      and ((mask is not None and mask.ndim >= 1 and mask.shape[-1] == k.shape[-3])
+           or k.shape[-3] % 128 == 0)
       and _is_hopper(q)):
     implementation = ('mosaic', 'triton')
   return tokamax.dot_product_attention(
