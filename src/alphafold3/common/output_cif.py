@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from alphafold3.cpp import cif_dict
@@ -115,18 +116,77 @@ def finalize_prediction_cif_dict(
     cif['_struct_conn_type.id'] = kinds
 
   if fold_input.user_ccd:
-    present = set(cif.get('_atom_site.label_comp_id', ()))
-    references = [dict(block) for name, block in cif_dict.parse_multi_data_cif(fold_input.user_ccd).items()
-                  if name in present]
-    for category, id_field in (('_chem_comp.', 'id'), ('_chem_comp_atom.', 'comp_id'),
-                               ('_chem_comp_bond.', 'comp_id')):
-      parts = [{key: list(value) for key, value in block.items() if key.startswith(category)}
-               for block in references if category + id_field in block]
+    present = {
+        code for code in cif.get('_atom_site.label_comp_id', ())
+        if code not in ('', '?', '.')
+    }
+    parsed_blocks = cif_dict.parse_multi_data_cif(fold_input.user_ccd)
+    block_order = {
+        match.group(1): idx
+        for idx, match in enumerate(
+            re.finditer(r'^\s*data_(\S+)', fold_input.user_ccd, re.MULTILINE)
+        )
+    }
+    ordered_blocks = sorted(
+        parsed_blocks.items(),
+        key=lambda item: (item[0] not in block_order, block_order.get(item[0], 0), item[0]),
+    )
+    references = []
+    for name, raw_block in ordered_blocks:
+      block = dict(raw_block)
+      comp_ids = list(dict.fromkeys(
+          code
+          for key in ('_chem_comp.id', '_chem_comp_atom.comp_id', '_chem_comp_bond.comp_id')
+          for code in block.get(key, ())
+          if code not in ('', '?', '.')
+      ))
+      if not comp_ids and name not in ('', '?', '.'):
+        comp_ids = [name]
+      if any(code in present for code in comp_ids):
+        references.append((name, block, comp_ids[0] if len(comp_ids) == 1 else None))
+    for category, id_field, fallback_field in (
+        ('_chem_comp.', 'id', None),
+        ('_chem_comp_atom.', 'comp_id', 'atom_id'),
+        ('_chem_comp_bond.', 'comp_id', 'atom_id_1'),
+    ):
+      id_col = category + id_field
+      candidate_parts = []
+      winner: dict[str, int] = {}
+      for name, block, single_comp_id in references:
+        part = {key: list(value) for key, value in block.items() if key.startswith(category)}
+        if not part:
+          continue
+        if id_col not in part:
+          if single_comp_id is None or fallback_field is None or category + fallback_field not in part:
+            continue
+          part = {id_col: [single_comp_id] * len(part[category + fallback_field]), **part}
+        n_rows = len(part[id_col])
+        ragged = {key: len(value) for key, value in part.items() if len(value) != n_rows}
+        if ragged:
+          raise ValueError(
+              f'Ragged {category[:-1]} columns in user_ccd block {name!r}: '
+              f'expected {n_rows} rows from {id_col}, got {ragged}'
+          )
+        present_codes = {code for code in part[id_col] if code in present}
+        if not present_codes:
+          continue
+        part_idx = len(candidate_parts)
+        candidate_parts.append(part)
+        for code in present_codes:
+          winner[code] = part_idx
+      parts = []
+      for part_idx, part in enumerate(candidate_parts):
+        keep_rows = [i for i, code in enumerate(part[id_col]) if winner.get(code) == part_idx]
+        if not keep_rows:
+          continue
+        if len(keep_rows) != len(part[id_col]):
+          part = {key: [value[i] for i in keep_rows] for key, value in part.items()}
+        parts.append(part)
       if not parts:
         continue
-      replaced = {code for part in parts for code in part[category + id_field]}
-      if category + id_field in cif:
-        keep = [i for i, code in enumerate(cif[category + id_field]) if code not in replaced]
+      replaced = set(winner)
+      if id_col in cif:
+        keep = [i for i, code in enumerate(cif[id_col]) if code not in replaced]
         if keep:
           parts.insert(0, {key: [value[i] for i in keep] for key, value in cif.items() if key.startswith(category)})
       keys = list(dict.fromkeys(key for part in parts for key in part))
@@ -134,7 +194,7 @@ def finalize_prediction_cif_dict(
         if key.startswith(category):
           del cif[key]
       for key in keys:
-        cif[key] = [value for part in parts for value in part.get(key, ['?'] * len(part[category + id_field]))]
+        cif[key] = [value for part in parts for value in part.get(key, ['?'] * len(part[id_col]))]
   return cif_dict.CifDict(cif)
 
 
