@@ -121,7 +121,7 @@ def apply(fold_input, policy):
         if not qmap:
           continue
       if p['prefilter']:
-        processed = ''.join(seqres[qmap[i]] for i in sorted(qmap))
+        processed = ''.join(seqres[qmap[i]] for i in sorted(qmap) if qmap[i] < len(seqres))
         if processed in seen:
           continue
         seen.add(processed)
@@ -349,19 +349,22 @@ def rewrite_mmcif(cif, first_altloc=False, modified_unk_n=False):
   maps to MET as AF3 does) becomes an UNK residue holding only its N atom; AF3's dense layout for UNK is N throughout.
   Line-level on the _atom_site loop; every other category only has the residue names swapped."""
   lines = cif.splitlines()
-  out, cols, i = [], [], 0
+  out, atom_site, i = [], [], 0
   modified = set()
   tok = re.compile(r"'[^']*'|\"[^\"]*\"|\S+")
   while i < len(lines):
     line = lines[i]
     if line.startswith('_atom_site.'):
+      cols = []
+      start = len(out)
       while i < len(lines) and lines[i].startswith('_atom_site.'):
         cols.append(lines[i].split('.', 1)[1].strip())
         out.append(lines[i])
         i += 1
+      row_start = len(out)
       c = {k: n for n, k in enumerate(cols)}
       rows = []
-      while i < len(lines) and lines[i].strip() and not lines[i].startswith(('#', '_', 'loop_')):
+      while i < len(lines) and lines[i].strip() and not lines[i].startswith(('#', '_', 'loop_', 'data_')):
         rows.append(tok.findall(lines[i]))
         i += 1
       first_alt, seen_n = {}, set()
@@ -387,10 +390,28 @@ def rewrite_mmcif(cif, first_altloc=False, modified_unk_n=False):
               r[c[k]] = 'UNK'
           r[c['group_PDB']] = 'ATOM'
         out.append(' '.join(r))
+      atom_site.append((start, row_start, len(out), len(cols), c))
       continue
     out.append(line)
     i += 1
-  text = '\n'.join(out) + '\n'
-  for comp in modified:
-    text = re.sub(r'(?<=\s)%s(?=\s)' % re.escape(comp), 'UNK', text).replace('(%s)' % comp, '(UNK)')
-  return text
+  if modified:
+    pats = [(comp, re.compile(r'(?:^|(?<=\s))%s(?:$|(?=\s))' % re.escape(comp))) for comp in modified]
+    skip = set()
+    for start, row_start, stop, ncols, c in atom_site:
+      skip.update(range(start, stop))
+      comp_cols = [c[k] for k in ('label_comp_id', 'auth_comp_id') if k in c]
+      for idx in range(row_start, stop):
+        r = tok.findall(out[idx])
+        if len(r) != ncols:
+          continue
+        if r[c['label_comp_id']] in modified:
+          for col in comp_cols:
+            r[col] = 'UNK'
+          out[idx] = ' '.join(r)
+    for idx, line in enumerate(out):
+      if idx in skip:
+        continue
+      for comp, pat in pats:
+        line = pat.sub('UNK', line).replace('(%s)' % comp, '(UNK)')
+      out[idx] = line
+  return '\n'.join(out) + '\n'

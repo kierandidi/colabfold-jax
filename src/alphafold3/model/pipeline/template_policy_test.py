@@ -1,6 +1,9 @@
 """Unit tests for template_policy: the axes, and the mmCIF rewrite each needs."""
 
+from unittest import mock
+
 from absl.testing import absltest
+from alphafold3.common import folding_input as fi
 from alphafold3.model import model_registry
 from alphafold3.model.pipeline import template_policy
 
@@ -113,6 +116,166 @@ class TemplatePolicyTest(absltest.TestCase):
     self.assertEqual(len(sep), 1)                                # only its N
     self.assertEqual((sep[0][0], sep[0][3], sep[0][5], sep[0][14]), ('ATOM', 'N', 'UNK', 'UNK'))
     self.assertEqual(len([r for r in rows if r[8] == '1']), 2)   # altlocs untouched
+
+  def test_modified_unk_n_preserves_arg_nh2_atom_with_nh2_cap(self):
+    cif = """data_test
+_entity_poly.entity_id 1
+_entity_poly.pdbx_seq_one_letter_code
+;R(NH2)
+;
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+_entity_poly_seq.hetero
+1 1 ARG n
+1 2 NH2 n
+#
+loop_
+_chem_comp.id
+_chem_comp.type
+ARG 'L-PEPTIDE LINKING'
+NH2 'NON-POLYMER'
+#
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.auth_atom_id
+_atom_site.auth_comp_id
+ATOM 1 N N . ARG A 1 1 ? 0.0 0.0 0.0 1.0 N ARG
+ATOM 2 N NH2 . ARG A 1 1 ? 1.0 0.0 0.0 1.0 NH2 ARG
+HETATM 3 N N . NH2 A 1 2 ? 2.0 0.0 0.0 1.0 N NH2
+#
+"""
+    out = template_policy.rewrite_mmcif(cif, modified_unk_n=True)
+    rows = [l.split() for l in out.splitlines() if l.startswith(('ATOM', 'HETATM'))]
+    arg_rows = [r for r in rows if r[8] == '1']
+    cap_rows = [r for r in rows if r[8] == '2']
+    self.assertEqual([r[3] for r in arg_rows], ['N', 'NH2'])
+    self.assertEqual([r[14] for r in arg_rows], ['N', 'NH2'])
+    self.assertEqual(len(cap_rows), 1)
+    self.assertEqual((cap_rows[0][0], cap_rows[0][3], cap_rows[0][5], cap_rows[0][15]),
+                     ('ATOM', 'N', 'UNK', 'UNK'))
+    self.assertIn(';R(UNK)\n;', out)
+    self.assertIn('1 2 UNK n', out)
+    self.assertIn("UNK 'NON-POLYMER'", out)
+
+  def test_modified_unk_n_keeps_cooccurring_nonpoly_atom_site_in_sync(self):
+    from alphafold3.structure import parsing as _  # noqa: F401
+    from alphafold3 import structure
+    cif = """data_test
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 non-polymer
+#
+_entity_poly.entity_id 1
+_entity_poly.type polypeptide(L)
+_entity_poly.pdbx_seq_one_letter_code
+;R(SEP)
+;
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+_entity_poly_seq.hetero
+1 1 ARG n
+1 2 SEP n
+#
+loop_
+_pdbx_poly_seq_scheme.asym_id
+_pdbx_poly_seq_scheme.entity_id
+_pdbx_poly_seq_scheme.seq_id
+_pdbx_poly_seq_scheme.mon_id
+_pdbx_poly_seq_scheme.pdb_seq_num
+_pdbx_poly_seq_scheme.pdb_ins_code
+_pdbx_poly_seq_scheme.auth_seq_num
+_pdbx_poly_seq_scheme.auth_mon_id
+_pdbx_poly_seq_scheme.pdb_strand_id
+A 1 1 ARG 1 ? 1 ARG A
+A 1 2 SEP 2 ? 2 SEP A
+#
+loop_
+_chem_comp.id
+_chem_comp.type
+ARG 'L-PEPTIDE LINKING'
+SEP 'L-PEPTIDE LINKING'
+#
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.auth_seq_id
+_atom_site.auth_comp_id
+_atom_site.auth_asym_id
+_atom_site.auth_atom_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ARG A 1 1 ? 0.0 0.0 0.0 1.0 10.0 1 ARG A N 1
+HETATM 2 N N . SEP A 1 2 ? 1.0 0.0 0.0 1.0 10.0 2 SEP A N 1
+HETATM 3 N N . SEP B 2 . ? 5.0 0.0 0.0 1.0 10.0 101 SEP B N 1
+#
+loop_
+_pdbx_nonpoly_scheme.asym_id
+_pdbx_nonpoly_scheme.entity_id
+_pdbx_nonpoly_scheme.mon_id
+_pdbx_nonpoly_scheme.ndb_seq_num
+_pdbx_nonpoly_scheme.pdb_seq_num
+_pdbx_nonpoly_scheme.auth_seq_num
+_pdbx_nonpoly_scheme.pdb_mon_id
+_pdbx_nonpoly_scheme.auth_mon_id
+_pdbx_nonpoly_scheme.pdb_strand_id
+_pdbx_nonpoly_scheme.pdb_ins_code
+B 2 SEP 1 101 101 SEP SEP B ?
+"""
+    out = template_policy.rewrite_mmcif(cif, modified_unk_n=True)
+    self.assertIn('B 2 UNK 1 101 101 UNK UNK B ?', out)
+    struc = structure.from_mmcif(out)
+    self.assertEqual(list(struc.res_name), ['ARG', 'UNK', 'UNK'])
+
+  def test_prefilter_ignores_out_of_range_qmap_entries(self):
+    query = 'ACDEFGHIKLMNPQRSTVWY'
+    seqres = 'ACDEFGHIKLAAAAQ'   # len 15, not a substring of query
+    qmap = {i: i for i in range(15)}
+    qmap[15] = 25              # out of range for seqres
+    tpls = [
+        fi.Template(mmcif='first', query_to_template_map=qmap),
+        fi.Template(mmcif='dup', query_to_template_map=qmap),
+    ]
+    inp = fi.Input(
+        name='t',
+        chains=[fi.ProteinChain(id='A', sequence=query, ptms=[], unpaired_msa='', paired_msa='', templates=tpls)],
+        rng_seeds=[1],
+    )
+    for model in ('helixfold3', 'intellifold2'):
+      with self.subTest(model=model):
+        with mock.patch.object(template_policy, 'template_seqres', return_value=(seqres, '2020-01-01')):
+          out = template_policy.apply(inp, model_registry.TEMPLATE_POLICIES[model])
+        self.assertEqual([t.mmcif for t in out.chains[0].templates], ['first'])
 
   def test_no_rewrite_is_identity_on_rows(self):
     out = template_policy.rewrite_mmcif(_ATOM_SITE)
