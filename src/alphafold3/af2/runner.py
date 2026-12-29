@@ -160,6 +160,8 @@ def make_config(model_type='alphafold2_ptm', use_templates=False,
       if name not in keep and 'weight' in cfg.model.heads[name]:
         cfg.model.heads[name].weight = 0.0
 
+  if num_recycle < 0:
+    raise ValueError(f'num_recycle must be >= 0, got {num_recycle}')
   cfg.model.num_recycle = num_recycle
   gc = cfg.model.global_config
   gc.use_remat = use_remat
@@ -543,6 +545,9 @@ class AF2Runner:
       from .model.msa import make_msa_feats
       inputs.update(self.update_seq_gamma(seq, inputs, pssm=pssm))
       inputs['seq_mask'] = jnp.asarray(inputs['seq_mask'])
+      mlm_env = os.environ.get('AF2_MLM')
+      use_mlm = (mlm_env.strip().lower() not in ('', '0', 'false', 'no', 'off')
+                 if mlm_env is not None else self.use_mlm)
       inputs = make_msa_feats(
           inputs, key if key is not None else jax.random.PRNGKey(0),
           num_msa=self.num_msa, num_extra_msa=self.num_extra_msa,
@@ -552,17 +557,17 @@ class AF2Runner:
           # what makes a prediction depend on its seed, because the masking and
           # the subsampling are both drawn from `key`. DESIGN leaves it False:
           # mutating the sequence under optimisation is a different thing.
-          use_mlm=(bool(os.environ['AF2_MLM'])
-                   if os.environ.get('AF2_MLM') is not None else self.use_mlm),
+          use_mlm=use_mlm,
           mlm_opt=opt.get('mlm'),
-          use_cluster_profile=self.use_cluster_profile)
+          use_cluster_profile=self.use_cluster_profile,
+          is_multimer=('multimer' in self.model_type))
     else:
       inputs.update(self.update_seq(seq, inputs, pssm=pssm))
     inputs.update(self.update_aatype(seq['pseudo'][0].argmax(-1), inputs))
     inputs['msa_mask'] = jnp.where(inputs['seq_mask'], inputs['msa_mask'], 0)
     inputs['seq'] = seq
     inputs['use_dropout'] = opt.get('dropout', False)
-    inputs['mask_template_interchain'] = opt.get('template', {}).get('rm_ic', False)
+    inputs['mask_template_interchain'] = opt.get('template', {}).get('rm_ic', 'multimer' in self.model_type)
     # position_scale as a TRACED runtime scalar rather than a baked config float,
     # so one compiled graph serves both regimes (monomer 10, multimer 20) with no
     # recompile on switch. The structure module reads batch['position_scale'].
@@ -608,6 +613,8 @@ class AF2Runner:
     # model when the caller does not sample (single-model or a plain predict).
     mp = model_params if model_params is not None else self.model_params[0]
     n = int(getattr(self.cfg.model, 'num_recycle', 0) or 0)
+    if n < 0:
+      raise ValueError(f'num_recycle must be >= 0, got {n}')
 
     def one_pass(params, inputs, key):
       feature_key, model_key = jax.random.split(key)
