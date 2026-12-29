@@ -285,6 +285,22 @@ class RegistryTest(parameterized.TestCase):
         if name != 'alphafold3' and spec.weights_licence is None:
           self.assertIn('we have not\nestablished', terms)
 
+  def test_featurise_dict_has_no_duplicate_keys(self):
+    import ast
+
+    tree = ast.parse(pathlib.Path(model_registry.__file__).read_text())
+    found = False
+    for node in tree.body:
+      if (isinstance(node, ast.Assign)
+          and any(isinstance(t, ast.Name) and t.id == '_FEATURISE' for t in node.targets)
+          and isinstance(node.value, ast.Dict)):
+        found = True
+        keys = [k.value for k in node.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        dups = sorted({k for k in keys if keys.count(k) > 1})
+        self.assertEmpty(dups, f'duplicate literal keys in _FEATURISE: {dups}')
+    self.assertTrue(found, '_FEATURISE dict literal not found')
+    self.assertTrue(model_registry.get('intellifold2').featurise['qblock_keys'])
+
 
 if __name__ == '__main__':
   absltest.main()

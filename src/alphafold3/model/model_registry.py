@@ -930,7 +930,6 @@ _FEATURISE = {
                        # built from the CCD UNK (N CA C O CB CG)
                        modified_restype='hf3', ccd_unk=True,
                        mask_padded_atoms=True),
-    'intellifold2': dict(qblock_keys=bool(__import__('os').environ.get('IF2_QBLOCK'))),
     # IntelliFold-2's atom key window edge is the atom count ROUNDED UP to a
     # whole query block, because it reshapes the flat atom axis into windows
     # (`b (n w) -> b n w`) and must pad to a multiple of 32 first -- so its last
