@@ -530,32 +530,52 @@ def _gather_struct_feature(x_struct, residue_atom_gather):
 def opendde_predicted_structure(result, aug, sample=0):
   """Build an all-atom Structure (with pLDDT b-factors) from an OpenDDE fold.
 
-  result: AF3Runner.predict output on an opendde-augmented batch (structural-token
-  diffusion_samples + predicted_lddt). aug: the augmented batch dict (carries the
-  structbook gather + the residue-level keys). Reconstructs residue-layout coords and
-  per-atom pLDDT, then reuses the standard get_predicted_structure. Returns a Structure.
+  result: AF3Runner.predict output on an opendde-augmented batch. Model.__call__
+  already scatters diffusion_samples['atom_positions'] to residue layout
+  (n_samples, n_res, max_atoms, 3) and reduces predicted_lddt to [0, 100]
+  (n_samples, n_res, max_atoms); raw structural-token outputs (coords of shape
+  (..., n_struct, max_atoms, 3) and flat pLDDT logits of shape
+  (..., n_struct * max_atoms, n_bins)) are still scattered via structbook.
+  aug: the augmented batch dict (carries the structbook gather + the residue-level
+  keys). Returns a Structure.
   """
   import numpy as np
   from alphafold3.model import feat_batch
   from alphafold3.model.model import get_predicted_structure
 
-  g = aug['structbook/residue_atom_gather']
-  sp = np.asarray(result['diffusion_samples']['atom_positions'])
-  sp = sp[sample] if sp.ndim == 4 else sp                # (n_struct, max_atoms, 3)
-  res_pos = structural_to_residue_positions(sp, g)       # (n_res, max_atoms, 3)
+  g = np.asarray(aug['structbook/residue_atom_gather'])
+  n_res, max_atoms = g.shape
 
-  res_result = {'diffusion_samples': {'atom_positions': res_pos}}
+  sp = np.asarray(result['diffusion_samples']['atom_positions'])
+  sp = sp[sample] if sp.ndim == 4 else sp                # (n_tok, max_atoms, 3)
+
   pl = result.get('predicted_lddt')
+  pl_is_raw_logits = False
+  res_pl = None
   if pl is not None:
     pl = np.asarray(pl)
-    pl = pl[sample] if pl.ndim == 3 else pl              # (n_struct*max_atoms, bins)
-    nb = pl.shape[-1]
-    centres = (np.arange(nb) + 0.5) * (100.0 / nb)
-    p = np.exp(pl - pl.max(-1, keepdims=True)); p /= p.sum(-1, keepdims=True)
-    exp_lddt = (p * centres).sum(-1)                     # (n_struct*max_atoms,)
-    max_atoms = g.shape[1]
-    res_result['predicted_lddt'] = _gather_struct_feature(
-        exp_lddt.reshape(-1, max_atoms), g)              # (n_res, max_atoms)
+    if pl.ndim == 3 and pl.shape[1:] == (n_res, max_atoms):
+      res_pl = pl[sample]                                # (n_res, max_atoms)
+    elif pl.ndim == 2 and pl.shape == (n_res, max_atoms):
+      res_pl = pl                                        # (n_res, max_atoms)
+    else:
+      pl_is_raw_logits = True
+      pl = pl[sample] if pl.ndim == 3 else pl            # (n_struct*max_atoms, bins)
+      nb = pl.shape[-1]
+      centres = (np.arange(nb, dtype=np.float32) + 0.5) * (100.0 / nb)
+      p = np.exp(pl - pl.max(-1, keepdims=True)); p /= p.sum(-1, keepdims=True)
+      exp_lddt = (p * centres).sum(-1)                   # (n_struct*max_atoms,)
+      res_pl = _gather_struct_feature(
+          exp_lddt.reshape(-1, max_atoms), g)            # (n_res, max_atoms)
+
+  if sp.shape[0] != n_res or pl_is_raw_logits:
+    res_pos = structural_to_residue_positions(sp, g)     # (n_res, max_atoms, 3)
+  else:
+    res_pos = sp                                         # (n_res, max_atoms, 3)
+
+  res_result = {'diffusion_samples': {'atom_positions': res_pos}}
+  if res_pl is not None:
+    res_result['predicted_lddt'] = res_pl
 
   residue_batch = feat_batch.Batch.from_data_dict(
       {k: v for k, v in aug.items() if '/' not in k})

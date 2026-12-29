@@ -698,8 +698,9 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
   if nucleic or nucleic_unknown is not None:
     polymer = polymer | np.asarray(batch['is_rna']).astype(bool).reshape(-1) | np.asarray(
         batch['is_dna']).astype(bool).reshape(-1)
-  unknown = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP).index(
-      residue_names.UNK)
+  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  unknown = vocab.index(residue_names.UNK)
+  gap = vocab.index(residue_names.GAP)
 
   num_token, num_dense = mask.shape[-2], mask.shape[-1]
   atomized = np.zeros((num_token,), bool)
@@ -716,24 +717,33 @@ def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None
   cls = np.full((num_token,), unknown)
   if nucleic_unknown is not None:
     cls[is_nucleic] = nucleic_unknown
-  aatype = np.array(batch['aatype'])
-  aatype[atomized] = cls[atomized]
-  batch['aatype'] = aatype
-  if 'profile' not in channels:
+
+  if 'aatype' in channels:
+    aatype = np.array(batch['aatype'], copy=True)
+    aatype[atomized] = cls[atomized]
+    batch['aatype'] = aatype
+
+  msa_atomized = atomized & is_nucleic if msa_nucleic_only else atomized
+  if not msa_atomized.any():
     return batch
 
-  if msa_nucleic_only:
-    atomized = atomized & is_nucleic
-  profile = np.array(batch['profile'], copy=True)
-  profile[atomized] = 0.0
-  profile[atomized, cls[atomized]] = 1.0
-  batch['profile'] = profile
+  if 'profile' in channels:
+    profile = np.array(batch['profile'], copy=True)
+    profile[msa_atomized] = 0.0
+    profile[msa_atomized, cls[msa_atomized]] = 1.0
+    batch['profile'] = profile
 
-  msa = batch.get('msa')
-  if msa is not None:
-    msa = np.array(msa, copy=True)
-    msa[:, atomized] = cls[atomized]
-    batch['msa'] = msa
+  if 'msa' in channels:
+    msa = batch.get('msa')
+    if msa is not None:
+      msa = np.array(msa, copy=True)
+      msa_mask = batch.get('msa_mask')
+      active = (np.asarray(msa_mask, dtype=bool)
+                if msa_mask is not None
+                else np.ones(msa.shape, dtype=bool))
+      update = active & (msa != gap) & msa_atomized[None, :]
+      msa[update] = np.broadcast_to(cls[None, :], msa.shape)[update]
+      batch['msa'] = msa
   return batch
 
 
