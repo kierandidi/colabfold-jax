@@ -470,11 +470,16 @@ class DataPipeline:
   def process_protein_chain(
       self, chain: folding_input.ProteinChain, *,
       allow_msa_search_with_templates: bool = False,
+      use_source_sequence: bool = False,
   ) -> folding_input.ProteinChain:
     """Processes a single protein chain."""
     has_unpaired_msa = chain.unpaired_msa is not None
     has_paired_msa = chain.paired_msa is not None
     has_templates = chain.templates is not None
+    # Atomized standard residues carry internal alias CCD codes that map to 'X'
+    # in `chain.sequence`, while `chain._sequence` keeps the parent amino acids
+    # expected by MSA validation, proteinContext, and featurisation.
+    query_sequence = chain._sequence if use_source_sequence else chain.sequence
 
     if (not has_unpaired_msa and not has_paired_msa
         and (not chain.templates or allow_msa_search_with_templates)):
@@ -482,7 +487,7 @@ class DataPipeline:
       # Ordinary JSON keeps upstream's complete custom-field validation.
 
       unpaired_msa, paired_msa, template_hits = _get_protein_msa_and_templates(
-          sequence=chain.sequence,
+          sequence=query_sequence,
           run_template_search=not has_templates,  # Skip template search if [].
           uniref90_msa_config=self._uniref90_msa_config,
           mgnify_msa_config=self._mgnify_msa_config,
@@ -503,13 +508,13 @@ class DataPipeline:
     elif has_unpaired_msa and has_paired_msa and not has_templates:
       # Has MSA, but doesn't have templates. Search for templates only.
       empty_msa = msa.Msa.from_empty(
-          query_sequence=chain.sequence,
+          query_sequence=query_sequence,
           chain_poly_type=mmcif_names.PROTEIN_CHAIN,
       ).to_a3m()
       unpaired_msa = chain.unpaired_msa or empty_msa
       paired_msa = chain.paired_msa or empty_msa
       template_hits = _get_protein_templates(
-          sequence=chain.sequence,
+          sequence=query_sequence,
           input_msa_a3m=unpaired_msa,
           run_template_search=True,
           templates_config=self._templates_config,
@@ -544,7 +549,7 @@ class DataPipeline:
       if not chain.templates:
         logging.info('Using no templates for protein chain %s', chain.id)
       empty_msa = msa.Msa.from_empty(
-          query_sequence=chain.sequence,
+          query_sequence=query_sequence,
           chain_poly_type=mmcif_names.PROTEIN_CHAIN,
       ).to_a3m()
       unpaired_msa = chain.unpaired_msa or empty_msa
@@ -553,7 +558,7 @@ class DataPipeline:
 
     return folding_input.ProteinChain(
         id=chain.id,
-        sequence=chain.sequence,
+        sequence=query_sequence,
         ptms=chain.ptms,
         description=chain.description,
         unpaired_msa=unpaired_msa,
@@ -600,17 +605,22 @@ class DataPipeline:
       process_chain_start_time = time.time()
       match chain:
         case folding_input.ProteinChain():
+          use_source_sequence = bool(fold_input.residue_type_aliases)
           if chain.id in fold_input.template_search_chains:
             search = folding_input.ProteinChain(
                 id=chain.id, sequence=chain._sequence, ptms=chain.ptms, description=chain.description,
                 unpaired_msa=chain.unpaired_msa, paired_msa=chain.paired_msa, templates=None)
-            processed = self.process_protein_chain(search)
+            processed = self.process_protein_chain(
+                search,
+                use_source_sequence=use_source_sequence,
+            )
             processed._templates = (*(chain.templates or ()), *(processed.templates or ()))
             processed_chains.append(processed)
           else:
             processed_chains.append(self.process_protein_chain(
                 chain,
                 allow_msa_search_with_templates=fold_input.bonds_are_topology,
+                use_source_sequence=use_source_sequence,
             ))
         case folding_input.RnaChain():
           processed_chains.append(self.process_rna_chain(chain))
