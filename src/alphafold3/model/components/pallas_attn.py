@@ -115,6 +115,12 @@ def attention(q, k, v, *, mask, bias, scale):
     return None
   if bias is not None and (bias.shape[-3:] != (h, sq, sk) or bias.shape[0] != 1):
     return None
+  if (
+      mask.shape[-1] != sk
+      or (mask.ndim >= 2 and mask.shape[-2] != 1)
+      or (mask.ndim >= 3 and mask.shape[-3] != 1)
+  ):
+    return None
 
   # The kernel takes AF2's additive mask_bias [b, 1, 1, sk], which it reduces
   # back to a boolean; ours is the boolean itself, broadcast over the key axis.

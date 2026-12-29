@@ -160,7 +160,11 @@ def attention(q, k, v, *, mask, bias, scale, cc, block_q=64, block_k=32):
   # is not what the kernel indexes; it wants one [h, sq, sk] slab.
   if bias.shape[-3:] != (h, sq, sk) or bias.shape[0] != 1:
     return None
-  if mask.shape[-1] != sk:
+  if (
+      mask.shape[-1] != sk
+      or (mask.ndim >= 2 and mask.shape[-2] != 1)
+      or (mask.ndim >= 3 and mask.shape[-3] != 1)
+  ):
     return None
   in_dtype = q.dtype
   f16 = lambda t: jnp.swapaxes(t, 1, 2).astype(jnp.float16)   # -> [b, h, S, c]

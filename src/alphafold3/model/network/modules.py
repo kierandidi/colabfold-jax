@@ -358,44 +358,33 @@ class GridSelfAttention(hk.Module):
     # Triton requires a minimum dimension of 16 for doing matmul.
     qkv_dim = self.config.qkv_dim or max(num_channels // self.config.num_head, 16)
 
-    qkv_shape = (self.config.num_head, qkv_dim)
-    q = hm.Linear(
-        qkv_shape, use_bias=False, name='q_projection', transpose_weights=True
-    )(act)
-    k = hm.Linear(
-        qkv_shape, use_bias=False, name='k_projection', transpose_weights=True
-    )(act)
-    v = hm.Linear(qkv_shape, use_bias=False, name='v_projection')(act)
-
-    # Dot product attention requires the bias term to have a batch dimension.
-    bias = jnp.expand_dims(bias, 0)
-
-    from alphafold3.model.components.attention import dot_product_attention as _flash_dpa
-    weighted_avg = _flash_dpa(
-        q,
-        k,
-        v,
-        mask=mask,
-        bias=bias,
-        implementation=self.global_config.flash_attention_implementation,
-    )
-    weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
-
     # RF3's triangle-attention gate and output projections carry trained biases
     # (to_g.bias init 1.0 -> gate open; to_out.bias) that stock AF3 GridSelfAttention
     # lacks. Dropping them halves the gate (weight inits to zeros, so the gate is
     # bias-dominated) and compounds across the 96 tri-attentions. Gated on
     # rosettafold3 so other families stay bias-free / byte-identical.
     rosettafold3 = self.global_config.model in model_config.TRI_ATT_BIAS
-    gate_values = hm.Linear(
-        self.config.num_head * qkv_dim,
-        use_bias=rosettafold3,
-        bias_init=1.0,
-        initializer='zeros',
-        transpose_weights=True,
-        name='gating_query',
-    )(act)
-    weighted_avg *= jax.nn.sigmoid(gate_values)
+    w, gb = self._qkvg_weights(act, self.config.num_head, qkv_dim)
+    qkv = jnp.einsum(
+        '...c,cghd->...ghd', act, w[:, :3], precision=hm.DEFAULT_PRECISION
+    )
+
+    # Dot product attention requires the bias term to have a batch dimension.
+    bias = jnp.expand_dims(bias, 0)
+
+    from alphafold3.model.components.attention import dot_product_attention as _flash_dpa
+    weighted_avg = _flash_dpa(
+        qkv[..., 0, :, :],
+        qkv[..., 1, :, :],
+        qkv[..., 2, :, :],
+        mask=mask,
+        bias=bias,
+        implementation=self.global_config.flash_attention_implementation,
+    )
+    # Keep g separate from qkv so it is not live across flash attention (lower peak VRAM).
+    g = jnp.einsum('...c,chd->...hd', act, w[:, 3], precision=hm.DEFAULT_PRECISION)
+    weighted_avg *= jax.nn.sigmoid(g + gb if rosettafold3 else g)
+    weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
 
     out = hm.Linear(
         num_channels,
@@ -762,17 +751,7 @@ MSA_CHUNK_BYTES = 12 * 2 ** 30
 MSA_CHUNK_ROW_BYTES = 2 ** 30
 
 
-def device_scale():
-  """The device's memory as a share of a 96 GB card, at most 1."""
-  try:
-    limit = (jax.local_devices()[0].memory_stats() or {}).get('bytes_limit')
-  except Exception:  # pylint: disable=broad-except
-    limit = None
-  if not limit:
-    return 1.0
-  # the allocator's limit is this fraction of the card (ColabFold asks for 4.0, with unified memory)
-  frac = float(os.environ.get('XLA_CLIENT_MEM_FRACTION', os.environ.get('XLA_PYTHON_CLIENT_MEM_FRACTION', 0.75)))
-  return min(1.0, limit / frac / (94 * 2 ** 30))
+device_scale = utils.device_scale
 
 
 def _msa_row_chunks(msa):
