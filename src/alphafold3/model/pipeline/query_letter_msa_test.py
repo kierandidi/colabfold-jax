@@ -151,6 +151,33 @@ def test_modified_base_query_letter_through_apply(model, has_msa, want):
   assert {vocab[int(out['msa'][0, t])] for t in toks} == {want}
 
 
+@pytest.mark.parametrize('model,want', [
+    ('opendde', 'UNK'),      # stock --use_msa false: make_dummy_feature reads restype on every token; PXZ, with no CCD
+                             # one-letter code, is UNK there (add_cano_seq_resname) - not the G typed at the position
+    ('protenix2', 'GLY'),    # protenix always runs InferenceMSAFeaturizer, whose query row is the sequence as typed
+    ('alphafold3', 'UNK'),   # chain_single_letter_sequence: X
+])
+def test_parentless_amino_acid_query_letter_without_msa(model, want):
+  job = {
+      'name': 'pxz', 'dialect': 'alphafold3', 'version': 3, 'modelSeeds': [1],
+      'sequences': [{'protein': {'id': 'A', 'sequence': 'AGDEKL', 'unpairedMsa': '', 'pairedMsa': '', 'templates': [],
+                                 'modifications': [{'ptmType': 'PXZ', 'ptmPosition': 2}]}}],
+  }
+  fi = model_features.prepare_input(folding_input.Input.from_json(json.dumps(job)), model_registry.get(model))
+  spec = model_registry.get(model)
+  raw = lambda: featurisation.featurise_input(fold_input=fi, buckets=None, ccd=decoded_ccd.get_ccd(),
+                                              **model_registry.featurise_kwargs(spec))
+  (batch,) = raw()
+  out = model_features.apply(batch, spec, fold_input=fi, has_msa=False, seed=1, refeaturise=raw)
+  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
+  layout = out['token_atoms_layout']
+  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
+  toks = [t for t in range(len(np.asarray(out['seq_mask']))) if str(layout.res_name[t, 0]) == 'PXZ']
+  assert toks
+  assert {vocab[int(out['msa'][0, t])] for t in toks} == {want}
+  np.testing.assert_allclose(np.asarray(out['profile'])[toks][:, vocab.index(want)], 1.0)
+
+
 def test_apply_query_letter_preserves_exact_float32_profile_row_sum():
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
   ser = vocab.index('SER')

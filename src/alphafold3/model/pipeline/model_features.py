@@ -3109,8 +3109,11 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     # 'all_if_msa' (opendde): stock runs InferenceMSAFeaturizer, which writes the typed letter on nucleic query rows,
     # only under --use_msa true; without it make_dummy_feature reads restype. An alignment on ANY chain implies
     # --use_msa true (--use_rna_msa requires it), so this is the input's has_msa, RNA alignments included.
-    nucleic = mode == 'all' or (mode == 'all_if_msa' and has_msa)
-    chiral_features.apply_query_letter_on_atomized(batch, fold_input, nucleic=nucleic)
+    # make_dummy_feature reads restype on EVERY token, an atomised protein residue's too (add_cano_seq_resname: PXZ,
+    # with no CCD one-letter code, is UNK), so without --use_msa nothing is rewritten, not only the nucleic rows
+    if mode != 'all_if_msa' or has_msa:
+      nucleic = mode == 'all' or mode == 'all_if_msa'
+      chiral_features.apply_query_letter_on_atomized(batch, fold_input, nucleic=nucleic)
   if knobs.get('ccd_restype'):
     from alphafold3.model import model_config
     _ccd_restype(batch, fold_input, dna_unknown=spec.family in model_config.PROTENIX_DN_CLASS)
