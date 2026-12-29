@@ -3093,6 +3093,15 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
   if knobs.get('ofold_features'):
     return _ofold_features(batch, fold_input, cyclic, seed)
   if cyclic:
+    from alphafold3.model import model_config  # pylint: disable=g-import-not-at-top
+    if spec.name in model_config.RELPOS_SAME_RESIDUE_INDEX:
+      # HelixFold3 gates its residue-offset bins on an EQUAL residue index, so it
+      # is told no offset between two residues at all: a ring has nothing to wrap
+      # there, and folding it anyway would quietly fold a linear chain.
+      raise ValueError(
+          'HelixFold3 reads no residue offset between residues (its relative '
+          'position is gated on an equal residue index), so it cannot be told '
+          'a chain is cyclic: fold it with another model')
     cyclic_period(batch, cyclic, fold_input=fold_input)
   # A KNOB, not a name test, and the registry derives it from
   # model_config.CENTRE_REF_CONFORMERS so the two cannot drift. It has to be a
