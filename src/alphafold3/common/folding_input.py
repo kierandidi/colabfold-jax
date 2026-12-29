@@ -1183,6 +1183,11 @@ class Input:
       Held unexpanded, one (name, (chain, residue), (chain, residue)) per pair,
       so it round-trips; `expand_crosslinks` turns each pair into a crosslinker
       ligand and its two bonds (common/crosslinks.py).
+    cyclic_chains: Ids of polymer chains to fold as head-to-tail CYCLIC (this
+      fork): the relative-position offset within each wraps modulo the chain's
+      residue count, so its termini read as neighbours. JSON: a job-level
+      `cyclicChains` list and/or `"cyclic": true` on a protein, RNA or DNA
+      entity (every copy of it); the two are united. Not an AlphaFold 3 field.
   """
 
   name: str
@@ -1207,6 +1212,7 @@ class Input:
   template_search_chains: tuple[str, ...] = ()
   constraints: Sequence[PocketConstraint | ContactConstraint] = ()
   crosslinks: Sequence[tuple[str, tuple[str, int], tuple[str, int]]] = ()
+  cyclic_chains: Sequence[str] = ()
   # Original CCD sequence and zero-based retained indices for an annotated crop.
   # Chain IDs survive regrouping, while author labels need not be consecutive.
   protein_context: Mapping[str, ProteinContext] = dataclasses.field(default_factory=dict, hash=False)
@@ -1272,6 +1278,24 @@ class Input:
       object.__setattr__(self, 'bonded_atom_orders', orders)
 
     object.__setattr__(self, 'constraints', tuple(self.constraints))
+    if isinstance(self.cyclic_chains, str):
+      raise ValueError('cyclicChains must be a list of chain ids')
+    by_id = {c.id: c for c in self.chains}
+    cyclic = []
+    for chain_id in self.cyclic_chains:
+      if not isinstance(chain_id, str):
+        raise ValueError(f'cyclicChains: chain id {chain_id!r} must be a string')
+      if chain_id not in by_id:
+        raise ValueError(f'cyclicChains: no chain {chain_id!r} in the input')
+      if isinstance(by_id[chain_id], Ligand):
+        raise ValueError(
+            f'cyclicChains: chain {chain_id!r} is a ligand; only a protein, RNA'
+            ' or DNA chain can be cyclic')
+      if chain_id not in cyclic:
+        cyclic.append(chain_id)
+    # chain order, so two spellings of one job compare equal
+    object.__setattr__(self, 'cyclic_chains',
+                       tuple(c.id for c in self.chains if c.id in cyclic))
     lengths = {c.id: (len(c.sequence) if hasattr(c, 'sequence') else None) for c in self.chains}
 
     def _check(tok, what):
@@ -1464,6 +1488,7 @@ class Input:
             'userCCDPath',
             'constraints',
             'crosslinks',
+            'cyclicChains',
         },
     )
 
@@ -1515,9 +1540,31 @@ class Input:
 
     chains = []
     contexts = {}
+    cyclic_chains = []
+    raw_cyclic = raw_json.get('cyclicChains')
+    if raw_cyclic is not None:
+      if not isinstance(raw_cyclic, list):
+        raise ValueError('cyclicChains must be a list of chain ids')
+      cyclic_chains.extend(raw_cyclic)
     for seq_ids, sequence in zip(sequence_ids, sequences, strict=True):
       if len(sequence) != 1:
         raise ValueError(f'Chain {seq_ids} has more than 1 sequence.')
+      # `"cyclic": true` on an entity (this fork, as Boltz writes it): every
+      # copy of it is cyclic. Taken off before the entity's own key check.
+      kind, body = next(iter(sequence.items()))
+      if isinstance(body, dict) and 'cyclic' in body:
+        body = dict(body)
+        flag = body.pop('cyclic')
+        sequence = {kind: body}
+        if flag is not None:
+          if not isinstance(flag, bool):
+            raise ValueError(f'Chain {seq_ids}: cyclic must be true or false')
+          if flag and kind == 'ligand':
+            raise ValueError(
+                f'Chain {seq_ids} is a ligand; only a protein, RNA or DNA'
+                ' chain can be cyclic')
+          if flag:
+            cyclic_chains.extend(seq_ids)
       has_context = 'protein' in sequence and 'proteinContext' in sequence['protein']
       if has_context:
         context = sequence['protein'].pop('proteinContext')
@@ -1607,6 +1654,7 @@ class Input:
         protein_context=contexts,
         constraints=tuple(_parse_constraint(c, i) for i, c in enumerate(raw_json.get('constraints') or [])),
         crosslinks=tuple(crosslinks_lib.flat(raw_json.get('crosslinks') or [])),
+        cyclic_chains=tuple(cyclic_chains),
     )
 
   @classmethod
@@ -1927,6 +1975,7 @@ class Input:
             # written only when present, so an input without them serialises as before
             **({'constraints': [c.to_dict() for c in self.constraints]} if self.constraints else {}),
             **({'crosslinks': crosslinks_lib.regroup(self.crosslinks)} if self.crosslinks else {}),
+            **({'cyclicChains': list(self.cyclic_chains)} if self.cyclic_chains else {}),
         },
         indent=2,
     )

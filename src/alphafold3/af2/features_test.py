@@ -132,5 +132,46 @@ class FromAf3BatchScopeTest(parameterized.TestCase):
         output.token_features.residue_index[:6], [102, 103, 104, 108, 109, 110])
 
 
+class CyclicOffsetTest(absltest.TestCase):
+  """AF2's cyclic chain: ColabDesign's add_cyclic_offset, through the batch."""
+
+  @staticmethod
+  def _colabdesign(L):
+    # colabdesign/af/prep.py add_cyclic_offset(bug_fix=True), verbatim
+    i = np.arange(L)
+    ij = np.stack([i, i + L], -1)
+    offset = i[:, None] - i[None, :]
+    c_offset = np.abs(ij[:, None, :, None] - ij[None, :, None, :]).min((2, 3))
+    a = c_offset < np.abs(offset)
+    c_offset[a] = -c_offset[a]
+    return c_offset * np.sign(offset)
+
+  def test_formula_is_colabdesigns(self):
+    for L in (2, 5, 6, 13, 14, 29, 64, 65):
+      np.testing.assert_array_equal(
+          af2_features.cyclic_offset(np.arange(L) + 1, np.full(L, L)),
+          self._colabdesign(L))
+
+  def test_only_the_cyclic_block_wraps(self):
+    from alphafold3.model.pipeline import model_features
+    batch_dict = featurisation.featurise_input(
+        folding_input.Input.from_json(json.dumps({
+            'name': 'af2_cyclic', 'modelSeeds': [1], 'dialect': 'alphafold3',
+            'version': 3, 'sequences': [_protein('A'), _protein('B')]})),
+        ccd=chemical_components.Ccd(), buckets=None)[0]
+    plain, _ = af2_features.from_af3_batch(
+        feat_batch.Batch.from_data_dict(dict(batch_dict)))
+    self.assertNotIn('offset', plain)   # no ring, the graph it always had
+    model_features.cyclic_period(batch_dict, {1: len(_SEQ)})
+    inputs, _ = af2_features.from_af3_batch(
+        feat_batch.Batch.from_data_dict(batch_dict))
+    L = len(_SEQ)
+    off = inputs['offset']
+    np.testing.assert_array_equal(off[:L, :L], self._colabdesign(L))
+    ri = inputs['residue_index']
+    np.testing.assert_array_equal(off[L:, L:], ri[L:, None] - ri[None, L:])
+    self.assertEqual(off[L - 1, 0], -1)   # the C terminus precedes the N
+
+
 if __name__ == '__main__':
   absltest.main()

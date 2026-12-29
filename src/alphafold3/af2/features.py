@@ -297,6 +297,7 @@ def from_af3_batch(batch, num_seq: int = 1, num_templates: int = 1,
   inputs = blank_features(L, N=num_seq, T=num_templates)
   inputs['residue_index'] = np.asarray(tok.residue_index)[:L].astype(int)
   inputs['asym_id'] = np.asarray(tok.asym_id)[:L].astype(float)
+  set_cyclic_offset(inputs, tok, L)
   inputs['sym_id'] = np.asarray(tok.sym_id)[:L].astype(float)
   inputs['entity_id'] = np.asarray(tok.entity_id)[:L].astype(float)
 
@@ -339,6 +340,37 @@ def from_af3_batch(batch, num_seq: int = 1, num_templates: int = 1,
   return inputs, seq
 
 
+def cyclic_offset(residue_index, period):
+  """The relative-position offset i - j, wrapped around each cyclic chain.
+
+  ColabFold's and ColabDesign's `add_cyclic_offset` (the signed shortest way
+  round the ring), written as the AF3-lineage encoding writes it
+  (featurization.create_relative_encoding): `d - p * round(d / p)` with the
+  period of token j, 10000 (a no-op) where it is 0. numpy's round is half to
+  even, as jnp's and torch's are, so a pair exactly half way round keeps its
+  sign, as ColabDesign's `c_offset < |offset|` test does.
+  """
+  residue_index = np.asarray(residue_index, np.int64)
+  period = np.asarray(period, np.int64)
+  offset = residue_index[:, None] - residue_index[None, :]
+  p = np.where(period > 0, period, 10000)[None, :]
+  return (offset - p * np.round(offset / p)).astype(np.int64)
+
+
+def set_cyclic_offset(inputs, tok, L):
+  """`inputs['offset']` for a batch carrying a cyclic chain, else nothing.
+
+  The AF2 module reads `batch['offset']` in place of residue_index[i] -
+  residue_index[j] (modules.EmbeddingsAndEvoformer._relative_encoding), so a
+  batch with no cyclic chain keeps the exact graph it had.
+  """
+  period = getattr(tok, 'cyclic_period', None)
+  if period is None or not np.any(np.asarray(period)[:L] > 0):
+    inputs.pop('offset', None)
+    return
+  inputs['offset'] = cyclic_offset(inputs['residue_index'], np.asarray(period)[:L])
+
+
 def featurise_input(fold_input, num_seq: int = 1, num_templates: int = 1,
                     use_msa: bool = True, buckets=None, ccd=None,
                     template_alphabet: str = 'restype'):
@@ -364,4 +396,5 @@ def featurise_input(fold_input, num_seq: int = 1, num_templates: int = 1,
   # batch but use topology-derived positions in the network inputs.
   if 'model_residue_index' in batch_dict:
     inputs['residue_index'] = np.asarray(batch_dict['model_residue_index'])[:len(seq)].astype(int)
+    set_cyclic_offset(inputs, batch.token_features, len(seq))
   return inputs, seq, batch

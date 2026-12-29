@@ -630,7 +630,9 @@ _CYCLIC = flags.DEFINE_list(
     ' they have no N- or C-terminus. Pass chain ids ("A,B"), or "all" for every'
     ' polymer chain. This is not an AlphaFold 3 feature and is not specific to'
     ' any one model: the encoding is shared, so every model here honours it,'
-    ' and a chain left out is byte-identical to before.',
+    ' and a chain left out is byte-identical to before. A job file names'
+    ' them too: a top-level "cyclicChains" list, or "cyclic": true on a'
+    ' protein, RNA or DNA entry; this flag adds to those.',
 )
 # BioEmu2 (--model bioemu2). Each sets the BIOEMU2_* variable of the same name,
 # which the featuriser, the sampler and the physicality report read.
@@ -1362,6 +1364,10 @@ def prepare_structure_examples(
   ESMFold2), ``model_features.apply`` is deferred to ``run_prepared_structure``
   so a background CPU producer thread never contends with GPU inference.
   """
+  # The job's own cyclic chains (`cyclicChains`, an entity's `"cyclic": true`)
+  # join --cyclic's: a job file that asks for a ring is folded as one.
+  if cyclic is not True and fold_input.cyclic_chains:
+    cyclic = list(dict.fromkeys([*(cyclic or ()), *fold_input.cyclic_chains]))
   ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   original_user_ccd = fold_input.user_ccd
   fold_input, dropped = fold_input.expand_crosslinks(ccd=ccd)

@@ -2897,8 +2897,6 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   from alphafold3.model.pipeline import bioemu2_features as bf
   if fold_input is None:
     raise ValueError('bioemu2 needs fold_input= to build its features')
-  if cyclic:
-    raise NotImplementedError('bioemu2 has no cyclic input')
   mode = bf.mode()
   lay = _features._unwrap(batch.get('token_atoms_layout'))
   n_af3 = lay.atom_name.shape[0]
@@ -2956,6 +2954,13 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   first = np.where(af3_index >= 0, af3_index, np.iinfo(np.int32).max).min(1)
   af3_token = np.where(first < np.iinfo(np.int32).max,
                        tok_of_atom[np.minimum(first, len(tok_of_atom) - 1)], -1).astype(np.int32)
+  if cyclic:
+    # its FusedRelativePositionEncoder takes the residue offset as AF3's does,
+    # so a cyclic chain wraps there the same way (network/bioemu2.py _relpos)
+    f['cyclic_period'] = _cyclic_period_by_chain_id(
+        [keys[i][0] if 0 <= i < len(keys) else None
+         for i in _first_atom_of_token(tok_of_atom, len(f['residue_index']))],
+        f['residue_index'], cyclic, fold_input)
   for k, v in f.items():
     batch['bioemu2/' + k] = np.asarray(v)
   if preset != 'edm':
@@ -2974,6 +2979,40 @@ def _bioemu2_features(batch, fold_input, cyclic=None):
   return batch
 
 
+def _first_atom_of_token(tok_of_atom, num_tokens):
+  """Each token's first atom (a model's own atom->token map), -1 for none."""
+  tok_of_atom = np.asarray(tok_of_atom).reshape(-1)
+  first = np.full(num_tokens, -1, np.int64)
+  for a in range(len(tok_of_atom) - 1, -1, -1):
+    t = int(tok_of_atom[a])
+    if 0 <= t < num_tokens:
+      first[t] = a
+  return first
+
+
+def _cyclic_period_by_chain_id(token_chain_ids, residue_index, cyclic, fold_input):
+  """cyclic_period (see cyclic_period) for a model with its own token axis.
+
+  token_chain_ids names each token's chain (None for padding); cyclic is True
+  (every polymer chain) or chain ids. A chain's period is its residue count.
+  """
+  polymer = {c.id for c in fold_input.chains if not isinstance(c, input_lib.Ligand)}
+  wanted = polymer if cyclic is True else set(cyclic)
+  unknown = wanted - {c.id for c in fold_input.chains}
+  if unknown:
+    raise ValueError(f'no chain(s) {sorted(unknown)} in this input')
+  if wanted - polymer:
+    raise ValueError(f'chain(s) {sorted(wanted - polymer)} are ligands; only a '
+                     'protein, RNA or DNA chain can be cyclic')
+  residue_index = np.asarray(residue_index).reshape(-1)
+  ids = np.asarray([c if c is not None else '' for c in token_chain_ids], object)
+  period = np.zeros(len(residue_index), np.int32)
+  for chain_id in wanted:
+    sel = ids[:len(residue_index)] == chain_id
+    period[sel] = len(np.unique(residue_index[sel]))
+  return period
+
+
 def _ofold_features(batch, fold_input, cyclic=None, seed=None):
   """OFold reads its own features (pipeline/ofold_features.py), not the AF3
   batch: attach them under `ofold/`, with the maps back to the AF3 token-atom
@@ -2985,8 +3024,6 @@ def _ofold_features(batch, fold_input, cyclic=None, seed=None):
   from alphafold3.model.pipeline import ofold_features as of
   if fold_input is None:
     raise ValueError('ofold needs fold_input= to build its features')
-  if cyclic:
-    raise NotImplementedError('ofold has no cyclic input')
   lay = _features._unwrap(batch.get('token_atoms_layout'))
   ccd = decoded_ccd.get_ccd(user_ccd=fold_input.user_ccd)
   f, keys = of.featurise(fold_input, ccd, augment=True, seed=0 if seed is None else int(seed))
@@ -3007,6 +3044,13 @@ def _ofold_features(batch, fold_input, cyclic=None, seed=None):
   tok_of_atom = f['atom_to_token']
   af3_token = np.where(first < np.iinfo(np.int32).max,
                        tok_of_atom[np.minimum(first, len(tok_of_atom) - 1)], -1).astype(np.int32)
+  if cyclic:
+    # its relative buckets take the residue offset as AF3's do, so a cyclic
+    # chain wraps there the same way (network/ofold.py relative_buckets)
+    f['cyclic_period'] = _cyclic_period_by_chain_id(
+        [keys[i][0] if 0 <= i < len(keys) else None
+         for i in _first_atom_of_token(tok_of_atom, len(f['residue_index']))],
+        f['residue_index'], cyclic, fold_input)
   template = f.pop('template')
   for k, v in f.items():
     batch['ofold/' + k] = np.asarray(v)
@@ -3279,6 +3323,18 @@ def apply(batch, spec, *, refeaturise=None, model_dir=None, esm=None,
     from alphafold3.model.pipeline import structural_features
     batch = structural_features.attach_structural_batch(
         batch, refeaturise, struct_num_tokens=knobs.get('struct_num_tokens'))
+    if 'cyclic_period' in batch:
+      # The diffusion runs on the structural batch, and its relative encoding
+      # reads struct/cyclic_period: each structural token takes its chain's
+      # period, or the ring would wrap in the trunk and not in the denoiser.
+      period_of = {}
+      for a_, p_ in zip(np.asarray(batch['asym_id']).reshape(-1),
+                        np.asarray(batch['cyclic_period']).reshape(-1)):
+        if p_ > 0:
+          period_of[int(a_)] = int(p_)
+      struct_asym = np.asarray(batch['struct/asym_id']).reshape(-1)
+      batch['struct/cyclic_period'] = np.asarray(
+          [period_of.get(int(a_), 0) for a_ in struct_asym], np.int32)
     batch = _free_mse_structural_gather(batch, mse_perms)
     if knobs.get('padded_keys'):
       # the structural-token layout has its own atom windows, and it is the one

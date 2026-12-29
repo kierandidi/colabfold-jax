@@ -462,8 +462,15 @@ class Evoformer(hk.Module):
       ri = tf.residue_index.astype(jnp.int32)
       ti = tf.token_index.astype(jnp.int32)
       same_chain = tf.asym_id[:, None] == tf.asym_id[None, :]
-      rss = jnp.where(same_chain,
-                      jnp.clip(ri[:, None] - ri[None, :] + 33, 0, 65), 66)
+      rel = ri[:, None] - ri[None, :]
+      if tf.cyclic_period is not None:
+        # a cyclic chain's offset wraps as the shared encoding's does
+        # (featurization.create_relative_encoding), so chai reads its termini
+        # as neighbours too; identity where nothing is cyclic
+        period = jnp.where(tf.cyclic_period > 0, tf.cyclic_period,
+                           jnp.full_like(tf.cyclic_period, 10000))
+        rel = (rel - period[None, :] * jnp.round(rel / period[None, :])).astype(jnp.int32)
+      rss = jnp.where(same_chain, jnp.clip(rel + 33, 0, 65), 66)
       same_res = (ri[:, None] == ri[None, :]) & same_chain
       rts = jnp.where(same_res,
                       jnp.clip(ti[:, None] - ti[None, :] + 32, 0, 65), 66)

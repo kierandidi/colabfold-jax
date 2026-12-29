@@ -2154,5 +2154,49 @@ def test_json_roundtrip_preserves_chain_order(sequences):
   groups = json.loads(serialized)['sequences']
   assert len(groups) == 1 + sum(left != right for left, right in zip(sequences, sequences[1:]))
 
+class CyclicChainsTest(parameterized.TestCase):
+  """`cyclicChains` and an entity's `"cyclic": true` (this fork)."""
+
+  def _job(self, **extra):
+    job = {'dialect': 'alphafold3', 'version': 3, 'name': 'cyc', 'modelSeeds': [1],
+           'sequences': [{'protein': {'id': ['A', 'B'], 'sequence': 'ACDEFG'}},
+                         {'rna': {'id': 'C', 'sequence': 'ACGU'}},
+                         {'ligand': {'id': 'D', 'ccdCodes': ['ATP']}}]}
+    job.update(extra)
+    return job
+
+  def test_absent_is_empty_and_not_written(self):
+    fold_input = folding_input.Input.from_json(json.dumps(self._job()))
+    self.assertEqual(fold_input.cyclic_chains, ())
+    self.assertNotIn('cyclicChains', json.loads(fold_input.to_json()))
+
+  def test_entity_flag_and_list_unite_in_chain_order(self):
+    job = self._job(cyclicChains=['C'])
+    job['sequences'][0]['protein']['cyclic'] = True
+    fold_input = folding_input.Input.from_json(json.dumps(job))
+    self.assertEqual(fold_input.cyclic_chains, ('A', 'B', 'C'))
+    again = folding_input.Input.from_json(fold_input.to_json())
+    self.assertEqual(again.cyclic_chains, ('A', 'B', 'C'))
+
+  @parameterized.named_parameters(
+      ('ligand', {'cyclicChains': ['D']}, 'ligand'),
+      ('unknown', {'cyclicChains': ['Z']}, 'no chain'),
+      ('not_a_list', {'cyclicChains': 'A'}, 'list'),
+  )
+  def test_refused(self, extra, message):
+    with self.assertRaisesRegex(ValueError, message):
+      folding_input.Input.from_json(json.dumps(self._job(**extra)))
+
+  def test_entity_flag_refused_on_a_ligand_and_when_not_boolean(self):
+    job = self._job()
+    job['sequences'][2]['ligand']['cyclic'] = True
+    with self.assertRaisesRegex(ValueError, 'ligand'):
+      folding_input.Input.from_json(json.dumps(job))
+    job = self._job()
+    job['sequences'][0]['protein']['cyclic'] = 'yes'
+    with self.assertRaisesRegex(ValueError, 'true or false'):
+      folding_input.Input.from_json(json.dumps(job))
+
+
 if __name__ == '__main__':
   absltest.main()

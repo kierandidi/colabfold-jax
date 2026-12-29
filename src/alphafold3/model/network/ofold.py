@@ -295,7 +295,13 @@ def relative_buckets(f):
   same_chain = ci[:, None] == ci[None, :]
   same_res = ri[:, None] == ri[None, :]
   same_ent = ei[:, None] == ei[None, :]
-  r = jnp.clip(ri[:, None] - ri[None, :] + MAX_REL_RES, 0, 2 * MAX_REL_RES)
+  d = ri[:, None] - ri[None, :]
+  if 'cyclic_period' in f:
+    # a cyclic chain's offset wraps, as AF3's shared encoding wraps it
+    # (featurization.create_relative_encoding); absent, nothing changes
+    period = jnp.where(f['cyclic_period'] > 0, f['cyclic_period'], 10000)
+    d = (d - period[None, :] * jnp.round(d / period[None, :])).astype(ri.dtype)
+  r = jnp.clip(d + MAX_REL_RES, 0, 2 * MAX_REL_RES)
   rb = jnp.where(same_chain, r, 2 * MAX_REL_RES + 1)
   t = jnp.clip(ti[:, None] - ti[None, :] + MAX_REL_RES, 0, 2 * MAX_REL_RES)
   tb = jnp.where(same_chain & same_res, t, 2 * MAX_REL_RES + 1)
