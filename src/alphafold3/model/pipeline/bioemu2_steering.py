@@ -178,16 +178,25 @@ class Graph:
           bonds.add((min(pa['C'], ca['N']), max(pa['C'], ca['N'])))
       prev = (lo, hi)
     self.bonds = sorted(bonds)
+    self._bond_set = bonds
     # atom labels: (reference residue name, atom name)
     self.labels, self.residue, self.mol = {}, {}, dict(enumerate(mol.tolist()))
     self.ordinary_x = set()
+    self._chain_res_span = {}
     for lo, hi in residues:
       token = int(rtype[lo]) if mol[lo] == PROTEIN else None
       is_x = token == UNK_PROT and len({int(tok[i]) for i in range(lo, hi)}) == 1
       name = NUCLEIC_TO_CCD.get(int(rtype[lo]), D_AMINO_ACID_TO_L.get(labels[lo], labels[lo]))
+      c_id, r_id = int(chain[lo]), int(res[lo])
+      if c_id >= 0:
+        span = self._chain_res_span.get(c_id)
+        if span is None:
+          self._chain_res_span[c_id] = (r_id, r_id)
+        else:
+          self._chain_res_span[c_id] = (min(span[0], r_id), max(span[1], r_id))
       for i in range(lo, hi):
         self.labels[i] = (TOKEN_NAMES[token] if is_x else name, names[i])
-        self.residue[i] = (int(chain[lo]), int(res[lo]))
+        self.residue[i] = (c_id, r_id)
         if is_x:
           self.ordinary_x.add(i)
     nb = collections.defaultdict(set)
@@ -202,7 +211,18 @@ class Graph:
         if self.residue[i] != self.residue[j] and self.residue[i][0] == self.residue[j][0]
         and self.mol[i] == self.mol[j] == PROTEIN
         and {self.labels[i][1], self.labels[j][1]} == {'C', 'N'}
-        and abs(self.residue[i][1] - self.residue[j][1]) == 1}
+        and self._is_backbone_link_pair(
+            self.residue[i][0],
+            self.residue[i][1] if self.labels[i][1] == 'C' else self.residue[j][1],
+            self.residue[i][1] if self.labels[i][1] == 'N' else self.residue[j][1],
+        )}
+
+  def _is_cyclic_ring_pair(self, chain_id, prev_res, next_res):
+    span = self._chain_res_span.get(chain_id)
+    return span is not None and span[0] < span[1] and prev_res == span[1] and next_res == span[0]
+
+  def _is_backbone_link_pair(self, chain_id, prev_res, next_res):
+    return next_res == prev_res + 1 or self._is_cyclic_ring_pair(chain_id, prev_res, next_res)
 
   def peptide_following_residue(self, i, j):
     if (min(i, j), max(i, j)) not in self.peptide_edges:
@@ -219,11 +239,15 @@ class Graph:
     return following
 
   def is_na_link_bond(self, i, j):
-    return (self.residue[i] != self.residue[j] and self.mol[i] == self.mol[j]
+    if not (self.residue[i] != self.residue[j] and self.mol[i] == self.mol[j]
             and self.mol[i] in (DNA, RNA)
             and {self.labels[i][1], self.labels[j][1]} == {"O3'", 'P'}
             and self.residue[i][0] == self.residue[j][0]
-            and abs(self.residue[i][1] - self.residue[j][1]) == 1)
+            and (min(i, j), max(i, j)) in self._bond_set):
+      return False
+    prev_res = self.residue[i][1] if self.labels[i][1] == "O3'" else self.residue[j][1]
+    next_res = self.residue[i][1] if self.labels[i][1] == 'P' else self.residue[j][1]
+    return self._is_backbone_link_pair(self.residue[i][0], prev_res, next_res)
 
   def is_disulfide(self, i, j):
     return self.labels[i] == self.labels[j] == ('CYS', 'SG') and self.mol[i] == self.mol[j] == PROTEIN
