@@ -1586,18 +1586,19 @@ class EmbeddingsAndEvoformer(hk.Module):
     with utils.bfloat16_context():
       
       msa_feat = batch['msa_feat'].astype(dtype)
-      target_feat = jnp.pad(batch["target_feat"].astype(dtype),[[0,0],[0,1]])
+      target_feat = batch["target_feat"].astype(dtype)
+      if target_feat.shape[-1] == 20:
+        target_feat = jnp.pad(target_feat, [[0, 0], [0, 1]])
 
       if c.query_bias:
         avg_target = target_feat
       else:
         print("query bias disabled")
         msa_mask = batch['msa_mask'].astype(dtype)
-        avg_target = jnp.sum(msa_feat[:,:,:20],0) / (jnp.sum(msa_mask[:,:,None],0) + 1e-8)
-        avg_target = jnp.pad(avg_target,[[0,0],[0,1]])        
+        avg_target = jnp.sum(msa_feat[:, :, :21], 0) / (jnp.sum(msa_mask[:, :, None], 0) + 1e-8)
 
       preprocess_1d = common_modules.Linear(c.msa_channel, name='preprocess_1d')(avg_target)
-      preprocess_1d = jnp.where(target_feat.sum(-1,keepdims=True) == 0, 0, preprocess_1d)
+      preprocess_1d = jnp.where(batch['seq_mask'][:, None] == 0, 0, preprocess_1d)
 
       preprocess_msa = common_modules.Linear(c.msa_channel, name='preprocess_msa')(msa_feat)
       msa_activations = preprocess_1d[None] + preprocess_msa
