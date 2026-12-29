@@ -72,6 +72,7 @@ jobs:
           src/alphafold3/model/pipeline/template_policy_test.py \
           src/alphafold3/model/network/chai1_template_coverage_test.py \
           src/alphafold3/model/model_registry_test.py \
+          src/alphafold3/model/cross_family_regressions_test.py \
           src/alphafold3/model/pipeline/helixfold3_conformers_test.py \
           src/alphafold3/model/esm_cache_test.py src/alphafold3/inference_test.py \
           src/alphafold3/build_data_test.py \
