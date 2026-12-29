@@ -5,11 +5,17 @@
 
 """Tests for the confidence head's shared pieces."""
 
+import haiku as hk
+import jax
 import jax.numpy as jnp
 import numpy as np
+from unittest import mock
 
 from absl.testing import absltest
+from alphafold3.model import model_config
+from alphafold3.model.atom_layout import atom_layout
 from alphafold3.model.network import confidence_head
+from alphafold3.model.network import modules
 
 
 class MaskedGlobalNormTest(absltest.TestCase):
@@ -60,6 +66,73 @@ class MaskedGlobalNormTest(absltest.TestCase):
     out = np.asarray(confidence_head.masked_global_norm(jnp.asarray(x), mask))
     self.assertAlmostEqual(float(out[:6, :6].mean()), 0.0, places=4)
     self.assertAlmostEqual(float(out[:6, :6].std()), 1.0, places=3)
+
+
+class ConfidenceHeadFp16PdeTest(absltest.TestCase):
+  """Regression test: S >= 256 under half_dtype='float16' must not overflow pair_mask sum."""
+
+  def test_average_pde_does_not_overflow_under_float16_at_s_256(self):
+    num_tokens = 256
+    cfg = confidence_head.ConfidenceHead.Config()
+    cfg.pairformer.num_layer = 1
+    cfg.num_bins = 8
+    cfg.pae.num_bins = 8
+    cfg.num_plddt_bins = 4
+
+    gcfg_fp16 = model_config.GlobalConfig(
+        bfloat16='all',
+        half_dtype='float16',
+        flash_attention_implementation='xla',
+    )
+    gcfg_fp32 = model_config.GlobalConfig(
+        bfloat16='none',
+        half_dtype='float32',
+        flash_attention_implementation='xla',
+    )
+
+    seq_mask = jnp.ones((num_tokens,), dtype=jnp.int32)
+    asym_id = jnp.ones((num_tokens,), dtype=jnp.int32)
+    dense_pos = jnp.zeros((num_tokens, 24, 3), dtype=jnp.float32)
+    gather_idxs = jnp.arange(num_tokens, dtype=jnp.int32) * 24
+    pb_info = atom_layout.GatherInfo(
+        gather_idxs=gather_idxs,
+        gather_mask=jnp.ones((num_tokens,), dtype=bool),
+        input_shape=jnp.asarray((num_tokens, 24), dtype=jnp.int32),
+    )
+    embeddings = {
+        'pair': jnp.zeros((num_tokens, num_tokens, 4), dtype=jnp.float32),
+        'single': jnp.zeros((num_tokens, 4), dtype=jnp.float32),
+        'target_feat': jnp.zeros((num_tokens, 4), dtype=jnp.float32),
+    }
+
+    def run_head(gcfg):
+      def forward():
+        return confidence_head.ConfidenceHead(cfg, gcfg)(
+            dense_atom_positions=dense_pos,
+            embeddings=embeddings,
+            seq_mask=seq_mask,
+            token_atoms_to_pseudo_beta=pb_info,
+            asym_id=asym_id,
+        )
+
+      fn = hk.transform(forward)
+      with mock.patch.object(
+          modules,
+          'PairFormerIteration',
+          lambda *a, **kw: (lambda *, act, single_act, **_: (act, single_act)),
+      ):
+        params = fn.init(jax.random.PRNGKey(0))
+        return fn.apply(params, jax.random.PRNGKey(0))
+
+    out_fp32 = run_head(gcfg_fp32)
+    out_fp16 = run_head(gcfg_fp16)
+
+    avg_fp32 = float(np.asarray(out_fp32['average_pde']))
+    avg_fp16 = float(np.asarray(out_fp16['average_pde']))
+    self.assertGreater(avg_fp32, 1.0)
+    self.assertTrue(np.isfinite(avg_fp16))
+    self.assertGreater(avg_fp16, 1.0)
+    np.testing.assert_allclose(avg_fp16, avg_fp32, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == '__main__':

@@ -643,8 +643,8 @@ class ConfidenceHead(hk.Module):
             jnp.sum(distance_probs * bin_centers, axis=-1) * pair_mask
         )
         average_pred_distance_error = jnp.sum(
-            pred_distance_error, axis=[-2, -1]
-        ) / jnp.sum(pair_mask, axis=[-2, -1])
+            pred_distance_error, axis=[-2, -1], dtype=jnp.float32
+        ) / jnp.sum(pair_mask, axis=[-2, -1], dtype=jnp.float32)
 
       # Predicted aligned error
       pae_outputs = {}
