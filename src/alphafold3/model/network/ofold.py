@@ -32,6 +32,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from alphafold3.model.network import featurization
+
 W_Q, W_K = 32, 128              # atom query / key window, both stages
 NUM_TOKENS = 72                 # len(ofold.data.tokenization.TOKENS)
 GAP_TOKEN = 69                  # TOKEN_INDEX['-']
@@ -296,11 +298,16 @@ def relative_buckets(f):
   same_res = ri[:, None] == ri[None, :]
   same_ent = ei[:, None] == ei[None, :]
   d = ri[:, None] - ri[None, :]
-  if 'cyclic_period' in f:
+  if f.get('cyclic_period') is not None:
     # a cyclic chain's offset wraps, as AF3's shared encoding wraps it
     # (featurization.create_relative_encoding); absent, nothing changes
-    period = jnp.where(f['cyclic_period'] > 0, f['cyclic_period'], 10000)
-    d = (d - period[None, :] * jnp.round(d / period[None, :])).astype(ri.dtype)
+    d = featurization.wrap_cyclic_offset(
+        d,
+        f['cyclic_period'],
+        residue_index=ri,
+        asym_id=ci,
+        token_mask=f.get('token_mask'),
+    )
   r = jnp.clip(d + MAX_REL_RES, 0, 2 * MAX_REL_RES)
   rb = jnp.where(same_chain, r, 2 * MAX_REL_RES + 1)
   t = jnp.clip(ti[:, None] - ti[None, :] + MAX_REL_RES, 0, 2 * MAX_REL_RES)

@@ -522,6 +522,53 @@ def create_target_feat(
   return jnp.concatenate(target_features, axis=-1)
 
 
+def wrap_cyclic_offset(
+    offset: jax.Array,
+    cyclic_period: jax.Array,
+    residue_index: jax.Array | None = None,
+    asym_id: jax.Array | None = None,
+    token_mask: jax.Array | None = None,
+) -> jax.Array:
+  """Wrap residue offsets modulo each cyclic chain's effective period.
+
+  When `residue_index` and `asym_id` are supplied, each cyclic chain's period is
+  raised to at least its active residue-index span `(max_res - min_res + 1)` so
+  gapped `residue_numbering` / `model_residue_numbering` cannot wrap distinct
+  residues onto `0` or mis-wrap termini, while preserving larger explicit
+  periods (e.g. cropped rings) and ignoring padded tokens.
+  """
+  eff_period = cyclic_period
+  if residue_index is not None and asym_id is not None:
+    valid = cyclic_period > 0
+    if token_mask is not None:
+      valid = valid & (token_mask > 0)
+    same_chain = (asym_id[:, None] == asym_id[None, :]) & valid[None, :]
+    has_valid = jnp.any(same_chain, axis=-1)
+    ri = residue_index
+    info = jnp.iinfo(ri.dtype)
+    chain_min = jnp.where(
+        has_valid,
+        jnp.min(ri[None, :], axis=-1, where=same_chain, initial=info.max),
+        0,
+    )
+    chain_max = jnp.where(
+        has_valid,
+        jnp.max(ri[None, :], axis=-1, where=same_chain, initial=info.min),
+        0,
+    )
+    span = jnp.where(valid, chain_max - chain_min + 1, 0)
+    eff_period = jnp.where(valid, jnp.maximum(cyclic_period, span), 0)
+  # Boltz's RelativePositionEncoder: period broadcasts over the LAST axis, so
+  # the pair (i, j) uses token j's period -- keep that indexing, it is what the
+  # boltz2 checkpoint was trained with.
+  period = eff_period[None, :]
+  safe_period = jnp.where(period > 0, period, 1)
+  wrapped = (offset - safe_period * jnp.round(offset / safe_period)).astype(
+      offset.dtype
+  )
+  return jnp.where(period > 0, wrapped, offset)
+
+
 def create_relative_encoding(
     seq_features: features.TokenFeatures,
     max_relative_idx: int,
@@ -545,8 +592,8 @@ def create_relative_encoding(
 
   Honours seq_features.cyclic_period when present: the residue offset is wrapped
   modulo each chain's period before clipping, so a cyclic peptide's termini read
-  as adjacent. Tokens with period 0 fall back to 10000, which is a no-op for any
-  realistic length -- so this is exactly identity when nothing is cyclic.
+  as adjacent. Tokens with period 0 are left unwrapped, so this is exact
+  identity when nothing is cyclic.
   """
   rel_feats = []
   token_index = seq_features.token_index
@@ -574,14 +621,13 @@ def create_relative_encoding(
   # Embed relative positions using a one-hot embedding of distance along chain
   offset = left_residue_index - right_residue_index
   if seq_features.cyclic_period is not None:
-    # Boltz's RelativePositionEncoder: period broadcasts over the LAST axis, so
-    # the pair (i, j) uses token j's period -- keep that indexing, it is what the
-    # boltz2 checkpoint was trained with.
-    period = jnp.where(seq_features.cyclic_period > 0,
-                       seq_features.cyclic_period,
-                       jnp.full_like(seq_features.cyclic_period, 10000))
-    offset = offset - period[None, :] * jnp.round(offset / period[None, :])
-    offset = offset.astype(left_residue_index.dtype)
+    offset = wrap_cyclic_offset(
+        offset,
+        seq_features.cyclic_period,
+        residue_index=residue_index,
+        asym_id=asym_id,
+        token_mask=getattr(seq_features, 'mask', None),
+    )
   clipped_offset = jnp.clip(
       offset + max_relative_idx, min=0, max=2 * max_relative_idx
   )
@@ -670,11 +716,13 @@ def relative_encoding_segments(
 
   offset = residue_index[:, None] - residue_index[None, :]
   if seq_features.cyclic_period is not None:
-    period = jnp.where(seq_features.cyclic_period > 0,
-                       seq_features.cyclic_period,
-                       jnp.full_like(seq_features.cyclic_period, 10000))
-    offset = offset - period[None, :] * jnp.round(offset / period[None, :])
-    offset = offset.astype(residue_index.dtype)
+    offset = wrap_cyclic_offset(
+        offset,
+        seq_features.cyclic_period,
+        residue_index=residue_index,
+        asym_id=asym_id,
+        token_mask=getattr(seq_features, 'mask', None),
+    )
   clipped = jnp.clip(offset + max_relative_idx, min=0, max=2 * max_relative_idx)
   pos_gate = ((residue_index[:, None] == residue_index[None, :]) if rel_pos_same_residue
               else asym_id_same)
@@ -757,6 +805,11 @@ def subsample_msa_keep_query(
   nothing to drop, so every gate that folds from a single sequence agrees.
   """
   key, sample_key = jax.random.split(key)
+  n = msa.rows.shape[0]
+  if num_msa <= 0:
+    return msa.index_msa_rows(jnp.zeros((0,), dtype=jnp.int32)), key
+  if n <= num_msa:
+    return msa, key
   logits = (jnp.clip(jnp.sum(msa.mask, axis=-1), 0.0, 1.0) - 1.0) * 1e6
   # Row 0 is chosen explicitly, so it must not also be drawn into the tail --
   # otherwise the query occupies two of the num_msa slots and one real sequence
