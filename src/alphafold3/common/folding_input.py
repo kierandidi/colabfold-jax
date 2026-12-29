@@ -1220,10 +1220,12 @@ class Input:
           f'RNG seeds must be 32-bit unsigned integers, got {self.rng_seeds}'
       )
 
-    if not self.name.strip() or not self.sanitised_name():
+    sanitised = self.sanitised_name()
+    if not self.name.strip() or not sanitised or all(c == '.' for c in sanitised):
       raise ValueError(
           'Input name must be non-empty and contain at least one valid'
-          ' character (letters, numbers, dots, dashes, underscores).'
+          ' character (letters, numbers, dots, dashes, underscores), and'
+          ' must not consist only of dots.'
       )
 
     chain_ids = [c.id for c in self.chains]

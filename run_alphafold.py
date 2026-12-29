@@ -1621,6 +1621,9 @@ def write_outputs(
   max_ranking_result = None
   max_ranking_input = None
 
+  if not job_name or os.path.basename(job_name) != job_name or all(c == '.' for c in job_name) or '\\' in job_name or '\x00' in job_name:
+    raise ValueError(f'Unsafe job_name for output files: {job_name!r}')
+
   output_terms = model_registry.get(model_name or _runtime_flag(_MODEL)).output_terms()
 
   output_dir = epath.Path(output_dir)
