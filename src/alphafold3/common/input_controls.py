@@ -55,7 +55,10 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
   Explicit null has JSON's search meaning. All residue endpoints use one-based
   sequence positions; template maps use zero-based indices, exactly as JSON.
   """
-  controls = controls or {}
+  if controls is None:
+    controls = {}
+  if not isinstance(controls, dict):
+    raise ValueError('folding_input controls must be an object')
   fi._validate_keys(controls, {'chains', 'constraints', 'crosslinks', 'name', 'modelSeeds'})
   by_chain = controls.get('chains', {})
   if not isinstance(by_chain, dict):
@@ -67,6 +70,8 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
   template_search = set(fold_input.template_search_chains)
   for chain in fold_input.chains:
     fields = by_chain.get(chain.id, {})
+    if not isinstance(fields, dict):
+      raise ValueError(f'Chain {chain.id}: folding_input controls must be an object')
     allowed = {'description'}
     if isinstance(chain, (fi.ProteinChain, fi.RnaChain)):
       allowed |= {'unpairedMsa', 'unpairedMsaPath'}
@@ -94,11 +99,18 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
       parsed = type(chain).from_dict(entry, json_path=path)
       if isinstance(chain, fi.ProteinChain):
         targets = tuple(t for t in chain.templates or () if t.coordinate_target)
-        if 'templates' in fields and targets:
+        if 'templates' in fields:
           if parsed.templates is None:
-            template_search.add(chain.id)
-          parsed._templates = (*targets, *(parsed.templates or ()))
-        elif 'templates' not in fields:
+            if targets:
+              template_search.add(chain.id)
+              parsed._templates = targets
+            else:
+              template_search.discard(chain.id)
+          else:
+            template_search.discard(chain.id)
+            if targets:
+              parsed._templates = (*targets, *parsed.templates)
+        else:
           parsed._templates = chain.templates
     else:
       parsed = type(chain).from_dict(entry)
@@ -108,11 +120,30 @@ def apply(fold_input, controls, *, path, legacy_msa=(), legacy_templates=()):
       or any(type(seed) is not int or not 0 <= seed <= 2**32 - 1 for seed in seeds)
       or len(set(seeds)) != len(seeds)):
     raise ValueError('folding_input modelSeeds must be unique 32-bit unsigned integers')
+  name = controls.get('name', fold_input.name)
+  if not isinstance(name, str):
+    raise ValueError('folding_input name must be a string')
+  if 'constraints' in controls:
+    raw_constraints = controls['constraints']
+    if raw_constraints is not None and not isinstance(raw_constraints, (list, tuple)):
+      raise ValueError('folding_input constraints must be a list')
+    parsed_constraints = tuple(
+        fi._parse_constraint(c, i) for i, c in enumerate(raw_constraints or ())
+    )
+  else:
+    parsed_constraints = fold_input.constraints
+  if 'crosslinks' in controls:
+    raw_crosslinks = controls['crosslinks']
+    if raw_crosslinks is not None and not isinstance(raw_crosslinks, (list, tuple)):
+      raise ValueError('folding_input crosslinks must be a list')
+    parsed_crosslinks = tuple(crosslinks.flat(raw_crosslinks or ()))
+  else:
+    parsed_crosslinks = fold_input.crosslinks
   result = dataclasses.replace(
-      fold_input, chains=chains, name=controls.get('name', fold_input.name),
+      fold_input, chains=chains, name=name,
       rng_seeds=tuple(seeds),
-      constraints=tuple(fi._parse_constraint(c, i) for i, c in enumerate(controls.get('constraints') or ())),
-      crosslinks=tuple(crosslinks.flat(controls.get('crosslinks') or ())),
+      constraints=parsed_constraints,
+      crosslinks=parsed_crosslinks,
       template_search_chains=tuple(sorted(template_search)),
       protein_context=contexts,
   )

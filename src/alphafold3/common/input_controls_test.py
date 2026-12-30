@@ -341,3 +341,72 @@ def test_crop_checks_source_identities_before_linked_residue_aliases(tmp_path):
   assert inp.residue_type_aliases
   assert ac.annotated_cif_to_input(prepared, model='openbind0').protein_context == inp.protein_context
   assert fi.Input.from_json(inp.to_json()).protein_context == inp.protein_context
+
+
+def test_apply_preserves_omitted_constraints_and_crosslinks(tmp_path):
+  path = tmp_path / 'input.cif'
+  base = _json_input(
+      dict(unpairedMsa='', pairedMsa='', templates=[]),
+      path,
+      constraints=[{'contact': dict(token1=['A', 1], token2=['A', 5], maxDistance=8.0)}],
+      crosslinks=[{'name': 'DSSO', 'residue_pairs': [[['A', 2], ['A', 5]]]}],
+  )
+  kept = input_controls.apply(base, {'modelSeeds': [11]}, path=path)
+  assert kept.rng_seeds == (11,)
+  assert kept.constraints == base.constraints
+  assert kept.crosslinks == base.crosslinks
+
+  cleared_empty = input_controls.apply(base, {'constraints': [], 'crosslinks': []}, path=path)
+  assert cleared_empty.constraints == ()
+  assert cleared_empty.crosslinks == ()
+
+  cleared_none = input_controls.apply(base, {'constraints': None, 'crosslinks': None}, path=path)
+  assert cleared_none.constraints == ()
+  assert cleared_none.crosslinks == ()
+
+
+def test_apply_clears_stale_template_search_chains_on_explicit_templates(tmp_path):
+  from alphafold3.data.featurisation import validate_fold_input
+  path = tmp_path / 'input.cif'
+  target = fi.Template(mmcif='data_t\n', query_to_template_map={0: 0}, coordinate_target=True)
+  chain = fi.ProteinChain(
+      id='A', sequence=SEQUENCE, ptms=(), unpaired_msa='', paired_msa='', templates=[target],
+  )
+  pending = fi.Input(name='pending', rng_seeds=(1,), chains=[chain], template_search_chains=('A',))
+  updated = input_controls.apply(pending, {'chains': {'A': {'templates': []}}}, path=path)
+  assert updated.template_search_chains == ()
+  assert len(updated.protein_chains[0].templates) == 1
+  assert updated.protein_chains[0].templates[0].coordinate_target
+  assert input_controls.resolved(updated)['chains']['A']['templates'] == []
+  validate_fold_input(updated)
+
+  no_target = fi.ProteinChain(
+      id='A', sequence=SEQUENCE, ptms=(), unpaired_msa='', paired_msa='', templates=None,
+  )
+  stale = fi.Input(name='stale', rng_seeds=(1,), chains=[no_target], template_search_chains=('A',))
+  cleaned = input_controls.apply(stale, {'chains': {'A': {'templates': None}}}, path=path)
+  assert cleaned.template_search_chains == ()
+  assert cleaned.protein_chains[0].templates is None
+
+
+@pytest.mark.parametrize('controls,match', [
+    ([], 'controls must be an object'),
+    (123, 'controls must be an object'),
+    ({'chains': {'A': []}}, 'controls must be an object'),
+    ({'chains': {'A': None}}, 'controls must be an object'),
+    ({'name': None}, 'name must be a string'),
+    ({'name': 123}, 'name must be a string'),
+    ({'constraints': 'abc'}, 'constraints must be a list'),
+    ({'constraints': 123}, 'constraints must be a list'),
+    ({'constraints': {'a': 1}}, 'constraints must be a list'),
+    ({'crosslinks': 'abc'}, 'crosslinks must be a list'),
+    ({'crosslinks': 123}, 'crosslinks must be a list'),
+    ({'crosslinks': {'a': 1}}, 'crosslinks must be a list'),
+])
+def test_apply_rejects_malformed_control_types(tmp_path, controls, match):
+  inp = fi.Input(
+      name='types', rng_seeds=(1,),
+      chains=[fi.ProteinChain(id='A', sequence=SEQUENCE, ptms=(), unpaired_msa='', paired_msa='', templates=[])],
+  )
+  with pytest.raises(ValueError, match=match):
+    input_controls.apply(inp, controls, path=tmp_path / 'input.cif')
