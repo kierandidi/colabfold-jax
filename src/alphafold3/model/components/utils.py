@@ -32,7 +32,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-VALID_DTYPES = [np.float32, np.float64, np.int8, np.int32, np.int64, bool]
+VALID_DTYPES = [np.float32, np.float64, np.int8, np.uint8, np.int32, np.int64, bool]
 
 
 def remove_invalidly_typed_feats(
