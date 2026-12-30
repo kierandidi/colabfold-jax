@@ -335,6 +335,17 @@ def _match_rank(x: jnp.ndarray, rank: int) -> jnp.ndarray:
   return jnp.reshape(x, (1,) * (rank - x.ndim) + x.shape)
 
 
+def _mask_for_bias(mask: jnp.ndarray) -> jnp.ndarray:
+  """Normalizes masks to JAX arrays and promotes narrow/non-float/weak masks to float32."""
+  mask = jnp.asarray(mask)
+  if (
+      mask.dtype not in (jnp.bfloat16, jnp.float32, jnp.float64)
+      or getattr(mask, 'weak_type', False)
+  ):
+    return jnp.asarray(mask, dtype=jnp.float32)
+  return mask
+
+
 def _attend(
     q: jnp.ndarray,
     k: jnp.ndarray,
@@ -381,7 +392,11 @@ def _attend(
     )
   else:
     if bias is None and mask is not None:
-      bias = utils.mask_bias(lambda m: 1e9 * (m - 1.0), mask)[..., None, None, :]
+      # Promote narrow/non-floating/weak masks before multiplying by 1e9 so
+      # padded keys stay at strong float32 -1e9 rather than overflowing float16
+      # to -inf or clipping to -32752.
+      m = _mask_for_bias(mask)
+      bias = (1e9 * (m - 1.0))[..., None, None, :]
     # Non-flash XLA einsum fallback runs QK in float32 to preserve numerical stability.
     q = q.astype(jnp.float32)
     k = k.astype(jnp.float32)
@@ -843,6 +858,14 @@ def cross_attention(
   if x_k is not None:
     assert len(mask_k.shape) == len(x_k.shape) - 1, f'{mask_k.shape}, {x_k.shape}'
   # bias: ... x heads (1) x query x key
+  # Promote float16 and non-floating masks to strong float32 before computing
+  # the additive mask bias: -1e9 overflows float16 to -inf (turning all-masked
+  # rows into NaN in softmax), clipping to float16 max/2 (-32752) can be
+  # overcome by large finite float16 pair_logits, and bool/int masks otherwise
+  # yield weakly-typed bias that demotes to float16 when added to float16
+  # pair_logits in flash attention.
+  mq = _mask_for_bias(mask_q)
+  mk = _mask_for_bias(mask_k)
   if global_config.model in model_config.KEY_MASKED_ATOM_ATTENTION:
     # AF3 multiplies the two mask terms, so a pair is only penalised when the query
     # AND the key are invalid -- padded KEYS stay fully attendable from real queries.
@@ -858,15 +881,15 @@ def cross_attention(
     # rule. Note AF3's own token-level `self_attention` already masks keys alone
     # (`1e9 * (mask - 1)`); the AND form appears ONLY here, where the sliding
     # guarantee was what made it safe.
-    bias = utils.mask_bias(lambda q, k: -1e9 * (
-        (1.0 - q)[..., None, :, None] + (1.0 - k)[..., None, None, :]
-    ), mask_q, mask_k)
+    bias = -1e9 * (
+        (1.0 - mq)[..., None, :, None] + (1.0 - mk)[..., None, None, :]
+    )
   else:
-    bias = utils.mask_bias(lambda q, k: (
+    bias = (
         1e9
-        * (q - 1.0)[..., None, :, None]
-        * (k - 1.0)[..., None, None, :]
-    ), mask_q, mask_k)
+        * (mq - 1.0)[..., None, :, None]
+        * (mk - 1.0)[..., None, None, :]
+    )
 
   if pair_mask is not None:
     # chai-1 restricts ATOM attention to atoms of the same token: its
@@ -875,7 +898,11 @@ def cross_attention(
     # every atom attend across the whole 32/128 window, which spreads the
     # softmax over ~80 keys where chai opens ~9 -- an attenuated, blurred
     # average whose damage is intra-residue geometry, not the fold.
-    bias = jnp.where(pair_mask[..., None, :, :], bias, -1e9)
+    bias = jnp.where(
+        pair_mask[..., None, :, :],
+        bias,
+        jnp.asarray(-1e9, dtype=bias.dtype),
+    )
 
   x_q = adaptive_layernorm(x_q, single_cond_q, name=f'{name}q',
                            global_config=global_config, atom=True)
