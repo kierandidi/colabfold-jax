@@ -139,6 +139,94 @@ class ExpandTest(absltest.TestCase):
     asym = batch['asym_id']
     self.assertEqual(int((asym == 3).sum()), n_bridge_atoms)   # the ligand is atomised: a token per heavy atom
 
+  def test_self_crosslink_handled_consistently(self):
+    links = [{'name': 'DSS', 'residue_pairs': [[['A', 2], ['A', 2]]]}]
+    fi, dropped = _input(links).expand_crosslinks()
+    self.assertEqual(dropped, [('DSS', ('A', 2), ('A', 2))])
+    self.assertEmpty(fi.ligands)
+    self.assertEmpty(fi.bonded_atom_pairs)
+    self.assertIsNone(fi.user_ccd)
+    # Downstream Ccd() rejects an empty user_ccd string, so dropping all links must keep None.
+    chemical_components.Ccd(user_ccd=fi.user_ccd)
+    # Dropping a self-crosslink must not mark the residue as used for later valid pairs.
+    fi2, dropped2 = _input(
+        [{'name': 'DSS', 'residue_pairs': [[['A', 2], ['A', 2]], [['A', 2], ['B', 3]]]}]
+    ).expand_crosslinks()
+    self.assertEqual(dropped2, [('DSS', ('A', 2), ('A', 2))])
+    self.assertLen(fi2.ligands, 1)
+    self.assertLen(fi2.bonded_atom_pairs, 2)
+    with self.assertRaisesRegex(ValueError, 'carries two crosslinks'):
+      _input(links).expand_crosslinks(remove_overlapping=False)
+
+  def test_user_ccd_without_trailing_newline_stays_valid_cif(self):
+    blocks, _ = crosslinks.components()
+    base_foo = blocks['XL-CDI'].replace('XL-CDI', 'FOO')
+    expected_foo = dict(cif_dict.parse_multi_data_cif(base_foo)['FOO'])
+    for existing_ccd in (
+        base_foo.rstrip('\n# \t'),
+        base_foo.rstrip('\n'),  # ends with '#' terminator without trailing newline
+        base_foo if base_foo.endswith('\n') else base_foo + '\n',
+    ):
+      fi, _ = _input(
+          [{'name': 'DSS', 'residue_pairs': [[['A', 2], ['B', 3]]]}],
+          userCCD=existing_ccd,
+      ).expand_crosslinks()
+      self.assertIn('\ndata_XL-DSS\n', fi.user_ccd)
+      parsed = cif_dict.parse_multi_data_cif(fi.user_ccd)
+      self.assertEqual(dict(parsed['FOO']), expected_foo)
+      self.assertIn('XL-DSS', parsed)
+
+  def test_prefixed_ptm_type_and_long_or_lowercase_chain_ids(self):
+    raw = {
+        'dialect': 'alphafold3',
+        'version': 4,
+        'name': 'xl_edge',
+        'modelSeeds': [1],
+        'sequences': [
+            {
+                'protein': {
+                    'id': 'a1',
+                    'sequence': 'MKTAYIAK',  # position 4 is ALA, modified to CCD_LYS
+                    'modifications': [
+                        {'ptmType': 'CCD_LYS', 'ptmPosition': 4},
+                        {'ptmType': None, 'ptmPosition': 1},  # non-crosslinked non-string ptmType must not crash
+                    ],
+                    'unpairedMsa': '',
+                    'pairedMsa': '',
+                    'templates': [],
+                }
+            },
+            {
+                'protein': {
+                    'id': 'Z_1',
+                    'sequence': 'GSKELAAK',
+                    'modifications': [{'ptmType': 'LYS', 'ptmPosition': 5}],  # unprefixed ptmType
+                    'unpairedMsa': '',
+                    'pairedMsa': '',
+                    'templates': [],
+                }
+            },
+        ],
+        'crosslinks': [{'name': 'DSS', 'residue_pairs': [[['a1', 4], ['Z_1', 5]]]}],
+    }
+    expanded, dropped = crosslinks.expand_json(raw, ccd=chemical_components.Ccd())
+    self.assertEmpty(dropped)
+    self.assertEqual(expanded['bondedAtomPairs'][0][0], ['a1', 4, 'NZ'])
+    self.assertEqual(expanded['bondedAtomPairs'][1][0], ['Z_1', 5, 'NZ'])
+    ligand_ids = [s['ligand']['id'] for s in expanded['sequences'] if 'ligand' in s]
+    self.assertEqual(ligand_ids, ['AAAA'])
+    self.assertGreater((len(ligand_ids[0]), ligand_ids[0]), (len('Z_1'), 'Z_1'))
+    self.assertEqual(next(crosslinks._chain_ids_after('')), 'A')
+    self.assertEqual(next(crosslinks._chain_ids_after('A')), 'B')
+    it_z = crosslinks._chain_ids_after('Z')
+    self.assertEqual([next(it_z), next(it_z)], ['AA', 'AB'])
+    self.assertEqual(next(crosslinks._chain_ids_after('ZZ')), 'AAA')
+    self.assertEqual(next(crosslinks._chain_ids_after('a')), 'AA')
+    self.assertEqual(next(crosslinks._chain_ids_after('1')), 'A')
+    self.assertEqual(next(crosslinks._chain_ids_after('CHAIN_1')), 'CHAIOAA')
+    self.assertEqual(next(crosslinks._chain_ids_after('A\u00e9')), 'BA')
+    self.assertEqual(next(crosslinks._chain_ids_after('A' * 30)), 'A' * 29 + 'B')
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -36,7 +36,7 @@ over-bond the same atom.
 import dataclasses
 import itertools
 import os
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 COMPONENTS_CIF = os.path.join(_HERE, 'crosslinkers.cif')
@@ -255,11 +255,11 @@ def regroup(links: Sequence[tuple[str, tuple, tuple]]) -> list[dict[str, Any]]:
 
 
 def remove_overlapping(crosslinks: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], list]:
-  """af3x's remove_overlapping_crosslinks: in input order, drop a pair touching a residue already crosslinked.
+  """af3x's remove_overlapping_crosslinks: in input order, drop self-crosslinks and any pair touching a residue already crosslinked.
   -> (the kept crosslinks, the dropped (name, end, end))."""
   used, kept, dropped = set(), [], []
   for link in flat(crosslinks):
-    if link[1] in used or link[2] in used:
+    if link[1] == link[2] or link[1] in used or link[2] in used:
       dropped.append(link)
       continue
     used.update((link[1], link[2]))
@@ -278,10 +278,42 @@ def combinations(crosslinks: Sequence[Mapping[str, Any]], k: int):
     yield tag, regroup(combo)
 
 
-def _chain_ids():
-  for n in itertools.count(1):
-    for letters in itertools.product('ABCDEFGHIJKLMNOPQRSTUVWXYZ', repeat=n):
-      yield ''.join(letters)
+def _inc_chain_id(chars: list[str]) -> str | None:
+  i = len(chars) - 1
+  while i >= 0 and chars[i] == 'Z':
+    chars[i] = 'A'
+    i -= 1
+  if i < 0:
+    return None
+  chars[i] = chr(ord(chars[i]) + 1)
+  return ''.join(chars)
+
+
+def _chain_ids_after(last: str) -> Iterator[str]:
+  """Yield uppercase alphabetic chain IDs strictly greater than (len(last), last)."""
+  if not last:
+    cur = 'A'
+  else:
+    n = len(last)
+    prefix: list[str] = []
+    cur = None
+    for i, ch in enumerate(last):
+      if ch < 'A':
+        cur = ''.join(prefix) + 'A' * (n - i)
+        break
+      if ch <= 'Z':
+        prefix.append(ch)
+      else:
+        inc = _inc_chain_id(prefix)
+        cur = (inc + 'A' * (n - i)) if inc is not None else ('A' * (n + 1))
+        break
+    if cur is None:
+      inc = _inc_chain_id(prefix)
+      cur = inc if inc is not None else ('A' * (n + 1))
+  while True:
+    yield cur
+    nxt = _inc_chain_id(list(cur))
+    cur = nxt if nxt is not None else ('A' * (len(cur) + 1))
 
 
 def expand_json(raw: Mapping[str, Any], ccd, remove_overlapping_pairs: bool = True) -> tuple[dict[str, Any], list]:
@@ -314,15 +346,16 @@ def expand_json(raw: Mapping[str, Any], ccd, remove_overlapping_pairs: bool = Tr
     from alphafold3.constants import residue_names
     seq = [residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(c, 'UNK') for c in e['sequence']]
     for m in e.get('modifications') or ():
-      seq[m['ptmPosition'] - 1] = m['ptmType']
+      ptm_type = m['ptmType']
+      seq[m['ptmPosition'] - 1] = ptm_type.removeprefix('CCD_') if isinstance(ptm_type, str) else ptm_type
     for cid in ids:
       for i, code in enumerate(seq, 1):
         residues[(cid, i)] = code
   blocks, sites = components()
   # after the job's last chain id, not in its first gap: the ligands are appended, and a job of A and C would
   # otherwise name the crosslinker after C "B"
-  last = max(((len(c), c) for c in used_ids), default=(0, ''))
-  fresh = (c for c in _chain_ids() if (len(c), c) > last)
+  last = max(((len(c), c) for c in used_ids), default=(0, ''))[1]
+  fresh = _chain_ids_after(last)
   sequences = list(raw['sequences'])
   bonds = [list(map(list, b)) for b in raw.get('bondedAtomPairs') or []]
   original_bond_count = len(bonds)
@@ -345,7 +378,11 @@ def expand_json(raw: Mapping[str, Any], ccd, remove_overlapping_pairs: bool = Tr
   for field, value in (('bondedAtomTypes', 'covale'), ('bondedAtomOrders', 'sing')):
     if raw.get(field) is not None:
       raw[field] = [*raw[field], *([value] * (len(bonds) - original_bond_count))]
-  raw['userCCD'] = (raw.get('userCCD') or '') + ''.join(blocks[c] for c in codes)
+  if codes:
+    existing_ccd = raw.get('userCCD') or ''
+    if existing_ccd and not existing_ccd.endswith('\n'):
+      existing_ccd += '\n'
+    raw['userCCD'] = existing_ccd + ''.join(blocks[c] for c in codes)
   return raw, dropped
 
 
