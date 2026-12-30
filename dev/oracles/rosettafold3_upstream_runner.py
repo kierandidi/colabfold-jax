@@ -44,6 +44,11 @@ import sys
 # variable makes the reference torch path explicit even if it ever is.
 os.environ.setdefault('DISABLE_CUEQUIVARIANCE', '1')
 
+_ORACLES_DIR = os.path.dirname(os.path.abspath(__file__))
+if _ORACLES_DIR not in sys.path:
+  sys.path.insert(0, _ORACLES_DIR)
+from _bond_filter import validated_bond_types as _validated_bond_types  # noqa: E402
+
 import numpy as np
 
 CKPT = os.path.expanduser(os.environ.get(
@@ -167,6 +172,12 @@ def _rf3_json(j, msa_dir):
     else:
       raise NotImplementedError(kind)
   out = {'name': j['name'], 'components': comps}
+  types = _validated_bond_types(j)
+  if types and 'metalc' in types:
+    # Stock RF3's JSON loader turns every `bonds` entry into a covalent link
+    # (and runs link chemistry on it), while dropping metalc would leave out
+    # the coordination adjacency that our RF3 featuriser keeps.
+    _vendor_na('bondedAtomTypes==metalc: stock RF3 JSON has no coordination-bond input')
   if j.get('bondedAtomPairs'):
     out['bonds'] = [['%s/%s/%d/%s' % (a[0], resname[a[0]][a[1] - 1], a[1], a[2]),
                      '%s/%s/%d/%s' % (b[0], resname[b[0]][b[1] - 1], b[1], b[2])]

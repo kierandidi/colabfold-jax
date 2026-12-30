@@ -23,8 +23,12 @@ for every SMILES ligand -- that conformer is an unseeded RDKit draw, so the
 harness hands it to our side.
 """
 import os as _os, sys as _sys  # dev/af3_dev_paths.py: vendor trees, venvs and weights
-_sys.path.insert(0, _os.path.normpath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..')))
+_ORACLES_DIR = _os.path.dirname(_os.path.abspath(__file__))
+if _ORACLES_DIR not in _sys.path:
+  _sys.path.insert(0, _ORACLES_DIR)
+_sys.path.insert(0, _os.path.normpath(_os.path.join(_ORACLES_DIR, '..')))
 from af3_dev_paths import dev_path  # noqa: E402
+from _bond_filter import covalent_bond_pairs as _covalent_bond_pairs  # noqa: E402
 import json
 import os
 import sys
@@ -71,7 +75,7 @@ def system_and_msa(j, base='.'):
   from bioemu2.data_interface.structure_hierarchy import (
       Atom, Bond, Branched, DNA, Ligand, ModifiedResidue, Protein, RNA)
   from bioemu2.msa.alignment import MSA
-  bonds = j.get('bondedAtomPairs') or []
+  bonds = _covalent_bond_pairs(j)
   bonded = {a[0] for pair in bonds for a in pair}
   groups, order = {}, []
   for kind, cid, e in _chains(j):

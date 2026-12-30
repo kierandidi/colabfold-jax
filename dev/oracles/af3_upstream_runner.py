@@ -18,9 +18,34 @@ injected coordinates instead of sampling, and calls the real diffusion module
 once on an injected (positions_noisy, noise_level) so one denoise step is
 compared on identical inputs.
 """
+import json
 import sys
 
 import numpy as np
+
+
+def _prepare_af3_json(j):
+  """Strip typed-bond metadata and drop metalc links before upstream AF3 Input.from_json."""
+  out = dict(j)
+  types = out.pop('bondedAtomTypes', None)
+  out.pop('bondedAtomOrders', None)
+  pairs = out.get('bondedAtomPairs')
+  if types is not None:
+    pair_list = list(pairs or ())
+    if (
+        not isinstance(types, (list, tuple))
+        or len(types) != len(pair_list)
+        or any(not isinstance(t, str) or t not in ('covale', 'metalc') for t in types)
+    ):
+      raise ValueError(
+          f'invalid bondedAtomTypes {types!r} for {len(pair_list)} bondedAtomPairs'
+      )
+    covalent = [p for p, t in zip(pair_list, types) if t != 'metalc']
+    if covalent:
+      out['bondedAtomPairs'] = covalent
+    else:
+      out.pop('bondedAtomPairs', None)
+  return out
 
 
 def _flatten(tree, prefix=''):
@@ -68,7 +93,8 @@ def featurise(json_path, out_path):
   from alphafold3.data import featurisation
 
   with open(json_path) as f:
-    fold_input = folding_input.Input.from_json(f.read())
+    raw = json.load(f)
+  fold_input = folding_input.Input.from_json(json.dumps(_prepare_af3_json(raw)))
   batch = featurisation.featurise_input(
       fold_input=fold_input,
       ccd=chemical_components.Ccd(user_ccd=fold_input.user_ccd),

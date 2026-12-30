@@ -37,6 +37,11 @@ import json
 import os
 import sys
 
+_ORACLES_DIR = os.path.dirname(os.path.abspath(__file__))
+if _ORACLES_DIR not in sys.path:
+  sys.path.insert(0, _ORACLES_DIR)
+from _bond_filter import covalent_bond_pairs as _covalent_bond_pairs  # noqa: E402
+
 import numpy as np
 
 # SMILES for the CCD ligands the cases use (chai takes none by code).
@@ -56,8 +61,9 @@ def _case_inputs(j, d):
   from chai_lab.data.parsing.msas.aligned_pqt import expected_basename
   import pandas as pd
   lines, restraints, msa_dir = [], [], None
+  bonds = _covalent_bond_pairs(j)
   glycan_chains = set()
-  for pair in j.get('bondedAtomPairs') or ():
+  for pair in bonds:
     for a in pair:
       for entry in j['sequences']:
         (kind, e), = entry.items()
@@ -82,7 +88,7 @@ def _case_inputs(j, d):
             _write_pqt(e['sequence'], e.get('unpairedMsa') or '', path, pd, e.get('pairedMsa') or '')
       elif kind == 'ligand':
         if cid in glycan_chains:
-          lines += ['>glycan|name=%s' % cid, _glycan_string(e['ccdCodes'], cid, j.get('bondedAtomPairs'))]
+          lines += ['>glycan|name=%s' % cid, _glycan_string(e['ccdCodes'], cid, bonds)]
         elif 'smiles' in e:
           lines += ['>ligand|name=%s' % cid, e['smiles']]
         else:
@@ -96,7 +102,7 @@ def _case_inputs(j, d):
                 file=sys.stderr)
           sys.exit(3)
           lines += ['>ligand|name=%s' % cid, _CCD_SMILES[code]]
-  for k, (a, b) in enumerate(j.get('bondedAtomPairs') or ()):
+  for k, (a, b) in enumerate(bonds):
     if a[0] == b[0] and a[0] in glycan_chains:
       continue  # a glycosidic bond: in the glycan string
     def ref(x):
