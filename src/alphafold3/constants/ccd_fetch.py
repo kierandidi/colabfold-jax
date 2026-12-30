@@ -44,13 +44,26 @@ _STANDARD = (
 ).split()
 
 
-def codes_for_input(fold_input=None, extra=()) -> list[str]:
+def _normalize_code(raw: object) -> str:
+  if not raw:
+    return ''
+  return str(raw).strip().upper().removeprefix('CCD_').strip()
+
+
+def codes_for_input(fold_input: object = None, extra=()) -> list[str]:
   """Every component code a fold may look up. Generous on purpose."""
-  codes = set(_STANDARD) | {c.upper() for c in extra}
+  codes = set(_STANDARD)
+  for c in extra or ():
+    norm = _normalize_code(c)
+    if norm:
+      codes.add(norm)
   if fold_input is not None:
-    for chain in getattr(fold_input, 'chains', ()):
-      for attr in ('ccd_codes',):
-        codes.update(c.upper() for c in getattr(chain, attr, ()) or ())
+    for chain in getattr(fold_input, 'chains', ()) or ():
+      for attr in ('ccd_ids', 'ccd_codes'):
+        for c in getattr(chain, attr, ()) or ():
+          norm = _normalize_code(c)
+          if norm:
+            codes.add(norm)
       # protein `ptms` and nucleic `modifications` are the same tuple shape
       for attr in ('ptms', 'modifications'):
         for mod in getattr(chain, attr, ()) or ():
@@ -58,8 +71,9 @@ def codes_for_input(fold_input=None, extra=()) -> list[str]:
               mod, 'modification_type', None)
           if code is None and isinstance(mod, (tuple, list)) and mod:
             code = mod[0]
-          if code:
-            codes.add(str(code).removeprefix('CCD_').upper())
+          norm = _normalize_code(code)
+          if norm:
+            codes.add(norm)
   return sorted(codes)
 
 
