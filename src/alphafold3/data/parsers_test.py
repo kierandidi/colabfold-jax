@@ -193,6 +193,54 @@ GVEVGTVQDISLSDDLRKIEVKVSIKSDMkDALREETQFWLVTP----------------
     with self.assertRaisesRegex(ValueError, 'linewidth must be > 0 or None'):
       parsers.convert_stockholm_to_a3m(stockholm=io.StringIO('aa'), linewidth=0)
 
+  def test_convert_stockholm_to_a3m_max_sequences_zero_and_negative(self):
+    sto = """# STOCKHOLM 1.0
+#=GS seq1 DE first sequence
+seq1 AAAA
+seq2 AAAC
+//"""
+    self.assertEqual(
+        parsers.convert_stockholm_to_a3m(
+            stockholm=io.StringIO(sto), max_sequences=0
+        ),
+        '',
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'max_sequences must be >= 0 or None'
+    ):
+      parsers.convert_stockholm_to_a3m(
+          stockholm=io.StringIO(sto), max_sequences=-1
+      )
+
+  def test_convert_stockholm_to_a3m_orphan_and_malformed_gs_lines(self):
+    sto = """# STOCKHOLM 1.0
+#=GS
+#=GS only_name
+#=GSX seq1 DE ignored prefix
+#=GS orphan1 DE should not count toward len(descriptions)
+#=GS seq1 DE first desc
+#=GS seq2 DE second desc
+#=GS orphan2 DE should not trigger AssertionError
+seq1 AAAA
+seq2 AAAC
+//"""
+    a3m = parsers.convert_stockholm_to_a3m(stockholm=io.StringIO(sto))
+    self.assertEqual(
+        a3m,
+        '>seq1 first desc\nAAAA\n>seq2 second desc\nAAAC\n',
+    )
+
+  def test_convert_stockholm_to_a3m_exact_max_sequences_with_orphan_gs(self):
+    sto = """# STOCKHOLM 1.0
+#=GS orphan DE not present
+#=GS seq1 DE kept desc
+seq1 AAAA
+//"""
+    a3m = parsers.convert_stockholm_to_a3m(
+        stockholm=io.StringIO(sto), max_sequences=1
+    )
+    self.assertEqual(a3m, '>seq1 kept desc\nAAAA\n')
+
   def test_convert_a3m_to_stockholm_with_tabs(self):
     a3m = """
     >101
