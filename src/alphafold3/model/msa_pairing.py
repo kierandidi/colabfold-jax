@@ -120,18 +120,16 @@ def create_paired_features(
   for chain in chains:
     species_ids = chain['msa_species_identifiers_all_seq']
 
-    # The query gets an empty species_id, so no pairing happens for this row.
-    if (
-        species_ids.size == 0
-        or (species_ids.size == 1 and not species_ids[0])
-        or chain['chain_id'] not in nonempty_chain_ids
-    ):
+    # Row 0 is always the query sequence (prepended below), so never pair it
+    # even when its description carries a UniProt species identifier.
+    if species_ids.size <= 1 or chain['chain_id'] not in nonempty_chain_ids:
       chains_species_to_rows.append({})
       continue
 
     # For each species keep track of which row indices in the original MSA are
-    # from this species.
-    row_indices = np.arange(len(species_ids))
+    # from this species (excluding the query at row 0).
+    species_ids = species_ids[1:]
+    row_indices = np.arange(1, len(species_ids) + 1)
     # The grouping np.split code requires that the input is already clustered
     # by species id.
     sort_idxs = species_ids.argsort(kind='stable')
@@ -184,7 +182,7 @@ def create_paired_features(
     # sum, but the float32 ULP of the sum grows as num_chains * log(k) *
     # 2^-23. At ~100 chains and MSA depth ~10k this exceeds 1/k, losing
     # the ability to distinguish consecutive indices.
-    with np.errstate(divide='ignore'):  # log(0) is -inf, which sorts first.
+    with np.errstate(divide='ignore'):
       rank_metric = np.sum(np.log(np.abs(rows).astype(np.float64)), axis=1)
     sorted_rows = rows[np.argsort(rank_metric), :]
     all_rows.append(sorted_rows)

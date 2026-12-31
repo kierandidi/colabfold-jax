@@ -209,6 +209,126 @@ class PairedAlignmentTest(parameterized.TestCase):
     )
     self.assertEqual(np_chains_paired[0]['num_alignments_all_seq'], 1)
 
+  def test_create_paired_features_ignores_query_row_species_id(self):
+    # Query row 0 with a UniProt-style species ID must never be paired as a hit,
+    # duplicated, or counted against max_hits_per_species.
+    np_chains = [
+        {
+            'chain_id': 'A',
+            'msa_species_identifiers_all_seq': np.array(
+                [b'HUMAN', b'MOUSE', b'HUMAN']
+            ),
+            'num_alignments_all_seq': 3,
+            'msa_all_seq': np.array([[1, 1], [2, 2], [3, 3]]),
+            'deletion_matrix_all_seq': np.array([[0, 0]] * 3),
+        },
+        {
+            'chain_id': 'B',
+            'msa_species_identifiers_all_seq': np.array([b'HUMAN', b'HUMAN']),
+            'num_alignments_all_seq': 2,
+            'msa_all_seq': np.array([[4, 4, 4], [5, 5, 5]]),
+            'deletion_matrix_all_seq': np.array([[0, 0, 0]] * 2),
+        },
+    ]
+
+    np_chains_paired = msa_pairing.create_paired_features(
+        chains=copy.deepcopy(np_chains),  # pyrefly: ignore[bad-argument-type]
+        max_paired_sequences=128,
+        max_hits_per_species=1,
+        nonempty_chain_ids={'A', 'B'},
+    )
+    self.assertEqual(np_chains_paired[0]['num_alignments_all_seq'], 2)
+    self.assertEqual(np_chains_paired[1]['num_alignments_all_seq'], 2)
+    np.testing.assert_array_equal(
+        np_chains_paired[0]['msa_all_seq'], np.array([[1, 1], [3, 3]])
+    )
+    np.testing.assert_array_equal(
+        np_chains_paired[1]['msa_all_seq'], np.array([[4, 4, 4], [5, 5, 5]])
+    )
+
+    # Single-row query-only chains with non-empty query species must not pair.
+    query_only = [
+        {
+            'chain_id': 'A',
+            'msa_species_identifiers_all_seq': np.array([b'HUMAN']),
+            'num_alignments_all_seq': 1,
+            'msa_all_seq': np.array([[1, 1]]),
+            'deletion_matrix_all_seq': np.array([[0, 0]]),
+        },
+        {
+            'chain_id': 'B',
+            'msa_species_identifiers_all_seq': np.array([b'HUMAN']),
+            'num_alignments_all_seq': 1,
+            'msa_all_seq': np.array([[4, 4, 4]]),
+            'deletion_matrix_all_seq': np.array([[0, 0, 0]]),
+        },
+    ]
+    paired_query_only = msa_pairing.create_paired_features(
+        chains=query_only,  # pyrefly: ignore[bad-argument-type]
+        max_paired_sequences=128,
+        max_hits_per_species=20,
+        nonempty_chain_ids={'A', 'B'},
+    )
+    self.assertEqual(paired_query_only[0]['num_alignments_all_seq'], 1)
+    self.assertEqual(paired_query_only[1]['num_alignments_all_seq'], 1)
+    np.testing.assert_array_equal(
+        paired_query_only[0]['msa_all_seq'], np.array([[1, 1]])
+    )
+    np.testing.assert_array_equal(
+        paired_query_only[1]['msa_all_seq'], np.array([[4, 4, 4]])
+    )
+
+    # A query-only chain carrying the same UniProt species ID must neither
+    # duplicate row 0 nor clamp min_hits_per_species to 1 for other chains.
+    three_chain = [
+        {
+            'chain_id': 'A',
+            'msa_species_identifiers_all_seq': np.array([b'HUMAN']),
+            'num_alignments_all_seq': 1,
+            'msa_all_seq': np.array([[1, 1]]),
+            'deletion_matrix_all_seq': np.array([[0, 0]]),
+        },
+        {
+            'chain_id': 'B',
+            'msa_species_identifiers_all_seq': np.array(
+                [b'HUMAN', b'HUMAN', b'HUMAN']
+            ),
+            'num_alignments_all_seq': 3,
+            'msa_all_seq': np.array([[2], [3], [4]]),
+            'deletion_matrix_all_seq': np.zeros((3, 1), dtype=np.int32),
+        },
+        {
+            'chain_id': 'C',
+            'msa_species_identifiers_all_seq': np.array(
+                [b'HUMAN', b'HUMAN', b'HUMAN']
+            ),
+            'num_alignments_all_seq': 3,
+            'msa_all_seq': np.array([[5], [6], [7]]),
+            'deletion_matrix_all_seq': np.zeros((3, 1), dtype=np.int32),
+        },
+    ]
+    paired_three = msa_pairing.create_paired_features(
+        chains=three_chain,  # pyrefly: ignore[bad-argument-type]
+        max_paired_sequences=128,
+        max_hits_per_species=20,
+        nonempty_chain_ids={'A', 'B', 'C'},
+    )
+    self.assertEqual(paired_three[0]['num_alignments_all_seq'], 3)
+    np.testing.assert_array_equal(
+        paired_three[0]['msa_all_seq'],
+        np.array([
+            [1, 1],
+            [data_constants.MSA_GAP_IDX, data_constants.MSA_GAP_IDX],
+            [data_constants.MSA_GAP_IDX, data_constants.MSA_GAP_IDX],
+        ]),
+    )
+    np.testing.assert_array_equal(
+        paired_three[1]['msa_all_seq'], np.array([[2], [3], [4]])
+    )
+    np.testing.assert_array_equal(
+        paired_three[2]['msa_all_seq'], np.array([[5], [6], [7]])
+    )
+
   def test_make_msa_crop_sizes_without_pairing(self):
     # Fits.
     crop_sizes = msa_pairing.choose_paired_unpaired_msa_crop_sizes(
@@ -306,14 +426,15 @@ class PairedAlignmentTest(parameterized.TestCase):
         np.testing.assert_array_equal(exp_msa_all_seq, chain['msa_all_seq'])
 
   def test_pairing_preserves_within_species_order(self):
-    # NumPy's default argsort uses insertion sort up to 16 elements, so 17 rows
-    # is the minimum size where an unstable sort reorders equal species IDs.
+    # NumPy's default argsort uses insertion sort up to 16 elements, so 17
+    # non-query hit rows (18 rows total after row 0) is the minimum size where
+    # an unstable sort reorders equal species IDs.
     chains = [
         {
             'chain_id': 'A',
-            'msa_species_identifiers_all_seq': np.array([b''] + [b'S'] * 16),
-            'msa_all_seq': np.arange(17, dtype=np.int32)[:, None],
-            'deletion_matrix_all_seq': np.zeros((17, 1), dtype=np.int32),
+            'msa_species_identifiers_all_seq': np.array([b''] + [b'S'] * 17),
+            'msa_all_seq': np.arange(18, dtype=np.int32)[:, None],
+            'deletion_matrix_all_seq': np.zeros((18, 1), dtype=np.int32),
         },
         {
             'chain_id': 'B',
