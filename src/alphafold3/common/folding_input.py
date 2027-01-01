@@ -1654,7 +1654,7 @@ class Input:
 
     if self.bonded_atom_pairs is not None:
       normalized_pairs: list[tuple[BondAtomId, BondAtomId]] = []
-      canonical_pairs: set[tuple[BondAtomId, BondAtomId]] = set()
+      seen_pairs: set[tuple[BondAtomId, BondAtomId]] = set()
       for bond in _iter_bounded_sequence(
           self.bonded_atom_pairs,
           'bonded_atom_pairs must be a sequence of bond pairs, got '
@@ -1719,12 +1719,11 @@ class Input:
         if norm_atoms[0] == norm_atoms[1]:
           raise ValueError(f'Bond {bond} cannot connect an atom to itself')
         pair = (norm_atoms[0], norm_atoms[1])
-        canonical = pair if pair[0] <= pair[1] else (pair[1], pair[0])
-        if canonical in canonical_pairs:
+        if pair in seen_pairs:
           raise ValueError(
               f'Bonds are not unique: {normalized_pairs + [pair]}'
           )
-        canonical_pairs.add(canonical)
+        seen_pairs.add(pair)
         normalized_pairs.append(pair)
       object.__setattr__(self, 'bonded_atom_pairs', tuple(normalized_pairs))
 

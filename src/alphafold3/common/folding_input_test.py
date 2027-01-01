@@ -2772,8 +2772,10 @@ ATOM 6 P  P  . A   B 2 20 ? 13.0 0.0 0.0 1.0 10.0 20 B 1
             **{field: {'A': UserString('123')}},
         )
 
-    # Empty/whitespace bond atom names, self-bonds, and reversed duplicate bonds
-    # are rejected in both direct Input(...) and Input.from_json(...).
+    # Empty/whitespace bond atom names and self-bonds are rejected in both
+    # direct Input(...) and Input.from_json(...), while reversed bond pairs
+    # remain accepted (matching upstream from_json exact-pair uniqueness and
+    # RF3 link-chemistry parity tests).
     for bad_name in ('', '   ', '\t\n'):
       with self.assertRaisesRegex(ValueError, 'must have 3 components'):
         folding_input.Input(
@@ -2805,27 +2807,33 @@ ATOM 6 P  P  . A   B 2 20 ? 13.0 0.0 0.0 1.0 10.0 20 B 1
               )
           )
       )
-    with self.assertRaisesRegex(ValueError, 'Bonds are not unique'):
-      folding_input.Input(
-          name='rev_dup_bond',
-          rng_seeds=[1],
-          chains=chains,
-          bonded_atom_pairs=[
-              (('A', 1, 'CA'), ('B', 1, 'C4')),
-              (('B', 1, 'C4'), ('A', 1, 'CA')),
-          ],
-      )
-    with self.assertRaisesRegex(ValueError, 'Bonds are not unique'):
-      folding_input.Input.from_json(
-          json.dumps(
-              self._minimal_job(
-                  bondedAtomPairs=[
-                      [['A', 1, 'CA'], ['B', 1, 'C4']],
-                      [['B', 1, 'C4'], ['A', 1, 'CA']],
-                  ]
-              )
-          )
-      )
+    rev_direct = folding_input.Input(
+        name='rev_bond',
+        rng_seeds=[1],
+        chains=chains,
+        bonded_atom_pairs=[
+            (('A', 1, 'CA'), ('B', 1, 'C4')),
+            (('B', 1, 'C4'), ('A', 1, 'CA')),
+        ],
+    )
+    self.assertEqual(
+        rev_direct.bonded_atom_pairs,
+        ((('A', 1, 'CA'), ('B', 1, 'C4')), (('B', 1, 'C4'), ('A', 1, 'CA'))),
+    )
+    rev_json = folding_input.Input.from_json(
+        json.dumps(
+            self._minimal_job(
+                bondedAtomPairs=[
+                    [['A', 1, 'CA'], ['B', 1, 'C4']],
+                    [['B', 1, 'C4'], ['A', 1, 'CA']],
+                ]
+            )
+        )
+    )
+    self.assertEqual(
+        rev_json.bonded_atom_pairs,
+        ((('A', 1, 'CA'), ('B', 1, 'C4')), (('B', 1, 'C4'), ('A', 1, 'CA'))),
+    )
 
     # _FrozenNumbering is tuple-backed and cannot be mutated, reassigned, or re-initialized.
     self.assertFalse(hasattr(inp.residue_numbering, '_data'))
