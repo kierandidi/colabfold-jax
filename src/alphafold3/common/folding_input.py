@@ -19,7 +19,9 @@
 
 """Model input dataclass."""
 
-from collections.abc import Collection, Iterator, Mapping, Sequence
+import bisect
+from collections import UserString
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set as AbstractSet
 import dataclasses
 import gzip
 import itertools
@@ -27,9 +29,11 @@ import json
 import logging
 import lzma
 import math
+from numbers import Integral
 import random
 import re
 import string
+import sys
 from typing import Any, BinaryIO, Final, Self, TypeAlias, cast
 
 from alphafold3 import structure
@@ -40,6 +44,7 @@ from alphafold3.constants import residue_names
 from alphafold3.cpp import cif_dict
 from alphafold3.structure import mmcif as mmcif_lib
 from etils import epath
+import numpy as np
 import rdkit.Chem as rd_chem
 import zstandard as zstd
 
@@ -375,7 +380,8 @@ class ProteinChain:
           )
 
     # Use hashable containers for ptms and templates.
-    self._id = id
+    plain_id = _to_plain_str(id)
+    self._id = plain_id if plain_id is not None else id
     self._sequence = sequence
     self._ptms = tuple(ptms)
     self._description = description
@@ -663,7 +669,8 @@ class RnaChain:
           'RNA modifications must not contain the "CCD_" prefix, got'
           f' {modifications}'
       )
-    self._id = id
+    plain_id = _to_plain_str(id)
+    self._id = plain_id if plain_id is not None else id
     self._sequence = sequence
     # Use hashable container for modifications.
     self._modifications = tuple(modifications)
@@ -862,7 +869,8 @@ class DnaChain:
           'DNA modifications must not contain the "CCD_" prefix, got'
           f' {modifications}'
       )
-    self._id = id
+    plain_id = _to_plain_str(id)
+    self._id = plain_id if plain_id is not None else id
     self._sequence = sequence
     # Use hashable container for modifications.
     self._modifications = tuple(modifications)
@@ -979,6 +987,302 @@ class DnaChain:
 SHARED_SMILES_LIGAND_NAMES = False
 
 
+_VALID_BOND_TYPES: Final[frozenset[str]] = frozenset({'covale', 'metalc'})
+_VALID_BOND_ORDERS: Final[frozenset[str]] = frozenset(
+    {'sing', 'doub', 'trip', 'quad', 'arom', 'delo', 'pi', 'poly', '?', '.'}
+)
+
+
+class _FrozenNumbering(Mapping[str, tuple[int, ...]]):
+  """Immutable, picklable mapping for residue numbering fields."""
+
+  __slots__ = ('_items', '_sorted_keys', '_sorted_values')
+
+  def __init__(self, data: Mapping[str, tuple[int, ...]]) -> None:
+    try:
+      object.__getattribute__(self, '_items')
+    except AttributeError:
+      pass
+    else:
+      raise TypeError(f"'{type(self).__name__}' object is immutable")
+    norm: dict[str, tuple[int, ...]] = {}
+    for k, v in _iter_bounded_mapping(
+        data,
+        f'Residue numbering must be a mapping, got {type(data).__name__}',
+        'Residue numbering mapping is too large.',
+        lambda decl, actual: (
+            f'Mapping length {decl} does not match {actual} iterated entries.'
+        ),
+    ):
+      plain_k = _to_plain_str(k)
+      if plain_k is None:
+        raise ValueError(f'Residue numbering key must be a string, got {k!r}')
+      if plain_k in norm:
+        raise ValueError(
+            f'Duplicate normalized chain key {plain_k!r} in residue numbering'
+        )
+      plain_v: list[int] = []
+      for r in _iter_bounded_sequence(
+          v,
+          lambda pk=plain_k, val=v: (
+              f'Residue numbering for chain {pk!r} must be a sequence of ints,'
+              f' got {val!r}'
+          ),
+      ):
+        plain_r = _to_plain_int(r)
+        if plain_r is None:
+          raise ValueError(
+              f'Residue numbering for chain {plain_k!r} must be a sequence of'
+              f' ints, got {v!r}'
+          )
+        if not _INT32_MIN <= plain_r <= _INT32_MAX:
+          raise ValueError(
+              f'Residue numbering for chain {plain_k!r} contains out-of-range'
+              f' int32 residue ID {plain_r}'
+          )
+        plain_v.append(plain_r)
+      norm[plain_k] = tuple(plain_v)
+    items = tuple(norm.items())
+    sorted_items = sorted(items, key=lambda pair: pair[0])
+    object.__setattr__(self, '_items', items)
+    object.__setattr__(self, '_sorted_keys', tuple(k for k, _ in sorted_items))
+    object.__setattr__(self, '_sorted_values', tuple(v for _, v in sorted_items))
+
+  @classmethod
+  def _from_normalized(
+      cls, norm: dict[str, tuple[int, ...]]
+  ) -> '_FrozenNumbering':
+    obj = cls.__new__(cls)
+    items = tuple(norm.items())
+    sorted_items = sorted(items, key=lambda pair: pair[0])
+    object.__setattr__(obj, '_items', items)
+    object.__setattr__(obj, '_sorted_keys', tuple(k for k, _ in sorted_items))
+    object.__setattr__(obj, '_sorted_values', tuple(v for _, v in sorted_items))
+    return obj
+
+  def __setattr__(self, name: str, value: Any) -> None:
+    raise TypeError(f"'{type(self).__name__}' object is immutable")
+
+  def __delattr__(self, name: str) -> None:
+    raise TypeError(f"'{type(self).__name__}' object is immutable")
+
+  def __getitem__(self, key: str) -> tuple[int, ...]:
+    if type(key) is str:
+      idx = bisect.bisect_left(self._sorted_keys, key)
+      if idx < len(self._sorted_keys) and self._sorted_keys[idx] == key:
+        return self._sorted_values[idx]
+      raise KeyError(key)
+    key_hash = hash(key)
+    for k, v in self._items:
+      if hash(k) == key_hash and k == key:
+        return v
+    raise KeyError(key)
+
+  def __iter__(self) -> Iterator[str]:
+    return (k for k, _ in self._items)
+
+  def __len__(self) -> int:
+    return len(self._items)
+
+  def __repr__(self) -> str:
+    return repr(dict(self._items))
+
+  def __reduce__(
+      self,
+  ) -> tuple[type['_FrozenNumbering'], tuple[dict[str, tuple[int, ...]]]]:
+    return (_FrozenNumbering, (dict(self._items),))
+
+
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+
+
+def _is_non_bytes_sequence(value: Any) -> bool:
+  value_type = type(value)
+  return issubclass(value_type, Sequence) and not issubclass(
+      value_type, (str, UserString, bytes, bytearray, memoryview, Mapping)
+  )
+
+
+def _iter_bounded_mapping(
+    value: Any,
+    type_error_msg: str,
+    overflow_error_msg: str,
+    len_error_msg: Callable[[int, int], str],
+    *,
+    max_len: int | None = None,
+    max_len_error_msg: Callable[[int], str] | None = None,
+) -> Iterator[tuple[Any, Any]]:
+  if not issubclass(type(value), Mapping):
+    raise ValueError(type_error_msg)
+  try:
+    declared_len = len(value)
+  except OverflowError as exc:
+    raise ValueError(overflow_error_msg) from exc
+  except TypeError as exc:
+    raise ValueError(type_error_msg) from exc
+  if declared_len < 0 or declared_len >= sys.maxsize:
+    raise ValueError(overflow_error_msg)
+  if max_len is not None and declared_len > max_len:
+    if max_len_error_msg is not None:
+      raise ValueError(max_len_error_msg(declared_len))
+    raise ValueError(
+        f'Mapping length {declared_len} exceeds maximum {max_len}.'
+    )
+  try:
+    items_iter = iter(value.items())
+  except (AttributeError, TypeError) as exc:
+    raise ValueError(type_error_msg) from exc
+  actual_len = 0
+  for entry in items_iter:
+    actual_len += 1
+    if actual_len > declared_len:
+      raise ValueError(len_error_msg(declared_len, actual_len))
+    try:
+      k, v = entry
+    except (TypeError, ValueError) as exc:
+      raise ValueError(type_error_msg) from exc
+    yield k, v
+  if actual_len != declared_len:
+    raise ValueError(len_error_msg(declared_len, actual_len))
+
+
+def _iter_bounded_sequence(
+    value: Any,
+    type_error_msg: str | Callable[[], str],
+    len_error_msg: str | Callable[[int, int], str] | None = None,
+    *,
+    expected_len: int | None = None,
+    expected_len_msg: str | Callable[[int, int], str] | None = None,
+    allow_set: bool = False,
+) -> Iterator[Any]:
+  value_type = type(value)
+  is_valid = _is_non_bytes_sequence(value) or (
+      allow_set
+      and issubclass(value_type, AbstractSet)
+      and not issubclass(
+          value_type, (str, UserString, bytes, bytearray, memoryview, Mapping)
+      )
+  )
+  if not is_valid:
+    msg = type_error_msg() if callable(type_error_msg) else type_error_msg
+    raise ValueError(msg)
+  try:
+    declared_len = len(value)
+  except OverflowError as exc:
+    if expected_len is not None:
+      raise ValueError(
+          f'Sequence length exceeds platform limit, expected {expected_len}.'
+      ) from exc
+    raise ValueError('Sequence length exceeds platform limit.') from exc
+  except TypeError as exc:
+    msg = type_error_msg() if callable(type_error_msg) else type_error_msg
+    raise ValueError(msg) from exc
+  if declared_len < 0 or declared_len >= sys.maxsize:
+    if expected_len is not None:
+      raise ValueError(
+          f'Sequence length exceeds platform limit, expected {expected_len}.'
+      )
+    raise ValueError('Sequence length exceeds platform limit.')
+  if expected_len is not None and declared_len != expected_len:
+    msg_src = expected_len_msg if expected_len_msg is not None else len_error_msg
+    if callable(msg_src):
+      msg = msg_src(declared_len, declared_len)
+    elif msg_src is not None:
+      msg = msg_src
+    else:
+      msg = f'Expected sequence of length {expected_len}, got {declared_len}.'
+    raise ValueError(msg)
+  try:
+    iterator = iter(value)
+  except TypeError as exc:
+    msg = type_error_msg() if callable(type_error_msg) else type_error_msg
+    raise ValueError(msg) from exc
+
+  def _raise_len_mismatch(actual: int) -> None:
+    if callable(len_error_msg):
+      msg = len_error_msg(declared_len, actual)
+    elif len_error_msg is not None:
+      msg = len_error_msg
+    else:
+      msg = (
+          f'Sequence length {declared_len} does not match {actual}'
+          ' iterated elements.'
+      )
+    raise ValueError(msg)
+
+  actual_len = 0
+  for item in iterator:
+    actual_len += 1
+    if actual_len > declared_len:
+      _raise_len_mismatch(actual_len)
+    yield item
+  if actual_len != declared_len:
+    _raise_len_mismatch(actual_len)
+
+
+def _materialize_sequence(
+    value: Any,
+    type_error_msg: str | Callable[[], str],
+    len_error_msg: str | Callable[[int, int], str] | None = None,
+    *,
+    expected_len: int | None = None,
+    expected_len_msg: str | Callable[[int, int], str] | None = None,
+) -> tuple[Any, ...]:
+  return tuple(
+      _iter_bounded_sequence(
+          value,
+          type_error_msg,
+          len_error_msg,
+          expected_len=expected_len,
+          expected_len_msg=expected_len_msg,
+      )
+  )
+
+
+def _to_plain_str(value: Any) -> str | None:
+  cls = type(value)
+  if not issubclass(cls, str):
+    return None
+  if cls is str:
+    return value
+  return str.__getitem__(value, slice(None))
+
+
+def _lookup_special(cls: type[Any], name: str) -> Any:
+  for base in cls.__mro__:
+    if name in base.__dict__:
+      return base.__dict__[name]
+  return None
+
+
+def _to_plain_int(value: Any) -> int | None:
+  cls = type(value)
+  if issubclass(cls, (bool, np.timedelta64)) or not issubclass(cls, Integral):
+    return None
+  if issubclass(cls, int):
+    return value if cls is int else int.__index__(value)
+  if issubclass(cls, np.integer):
+    return np.generic.item(value)
+  index_attr = _lookup_special(cls, '__index__')
+  if index_attr is None:
+    return None
+  try:
+    descr_get = _lookup_special(type(index_attr), '__get__')
+    bound = (
+        descr_get(index_attr, value, cls)
+        if descr_get is not None
+        else index_attr
+    )
+    raw = bound()
+  except (TypeError, ValueError, OverflowError):
+    return None
+  raw_cls = type(raw)
+  if issubclass(raw_cls, bool) or not issubclass(raw_cls, int):
+    return None
+  return raw if raw_cls is int else int.__index__(raw)
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Ligand:
   """Ligand input.
@@ -1000,17 +1304,41 @@ class Ligand:
   description: str | None = None
 
   def __post_init__(self):
+    plain_id = _to_plain_str(self.id)
+    if plain_id is not None and type(self.id) is not str:
+      object.__setattr__(self, 'id', plain_id)
+
     if (self.ccd_ids is None) == (self.smiles is None):
       raise ValueError('Ligand must have one of CCD ID or SMILES set.')
 
     if self.smiles is not None:
-      mol = rd_chem.MolFromSmiles(self.smiles)
-      if not mol:
+      plain_smiles = _to_plain_str(self.smiles)
+      if plain_smiles is None or not plain_smiles.strip():
         raise ValueError(f'Unable to make RDKit Mol from SMILES: {self.smiles}')
+      mol = rd_chem.MolFromSmiles(plain_smiles)
+      if not mol or mol.GetNumAtoms() == 0:
+        raise ValueError(f'Unable to make RDKit Mol from SMILES: {plain_smiles}')
+      object.__setattr__(self, 'smiles', plain_smiles)
 
     # Use hashable types for ccd_ids.
     if self.ccd_ids is not None:
-      object.__setattr__(self, 'ccd_ids', tuple(self.ccd_ids))
+      normalized_ccd_ids: list[str] = []
+      for code in _iter_bounded_sequence(
+          self.ccd_ids,
+          lambda raw=self.ccd_ids: (
+              'CCD codes must be a list of strings, got '
+              f'{type(raw).__name__} instead: {raw}'
+          ),
+      ):
+        plain_code = _to_plain_str(code)
+        if plain_code is None or not plain_code.strip():
+          raise ValueError(
+              f'CCD codes must be non-empty strings, got: {code!r}'
+          )
+        normalized_ccd_ids.append(plain_code)
+      if not normalized_ccd_ids:
+        raise ValueError('Ligand must have at least one CCD ID.')
+      object.__setattr__(self, 'ccd_ids', tuple(normalized_ccd_ids))
 
   def __len__(self) -> int:
     if self.ccd_ids is not None:
@@ -1045,15 +1373,17 @@ class Ligand:
     _validate_keys(
         json_dict.keys(), {'id', 'ccdCodes', 'smiles', 'description'}
     )
-    if json_dict.get('ccdCodes') and json_dict.get('smiles'):
+    has_ccd = json_dict.get('ccdCodes') is not None
+    has_smiles = json_dict.get('smiles') is not None
+    if has_ccd and has_smiles:
       raise ValueError(
           'Ligand cannot have both CCD code and SMILES set at the same time, '
           f'got CCD: {json_dict["ccdCodes"]} and SMILES: {json_dict["smiles"]}'
       )
 
-    if 'ccdCodes' in json_dict:
+    if has_ccd:
       ccd_codes = json_dict['ccdCodes']
-      if not isinstance(ccd_codes, (list, tuple)):
+      if not issubclass(type(ccd_codes), (list, tuple)):
         raise ValueError(
             'CCD codes must be a list of strings, got '
             f'{type(ccd_codes).__name__} instead: {ccd_codes}'
@@ -1063,7 +1393,7 @@ class Ligand:
           ccd_ids=ccd_codes,
           description=json_dict.get('description', None),
       )
-    elif 'smiles' in json_dict:
+    elif has_smiles:
       return cls(
           id=seq_id or json_dict['id'],
           smiles=json_dict['smiles'],
@@ -1195,9 +1525,9 @@ class Input:
   rng_seeds: Sequence[int]
   bonded_atom_pairs: Sequence[tuple[BondAtomId, BondAtomId]] | None = None
   user_ccd: str | None = None
-  bonded_atom_types: tuple[str, ...] | None = None
+  bonded_atom_types: Sequence[str] | None = None
   # Authored output metadata; model bond encoders retain their existing policy.
-  bonded_atom_orders: tuple[str, ...] | None = None
+  bonded_atom_orders: Sequence[str] | None = None
   # Internal annotated-structure provenance; public JSON bonds remain explicit
   # restraints. Chai/Boltz restraint projections may omit intrinsic peptides.
   bonds_are_topology: bool = False
@@ -1232,71 +1562,231 @@ class Input:
           ' character (letters, numbers, dots, dashes, underscores).'
       )
 
-    chain_ids = [c.id for c in self.chains]
-    if any(not re.fullmatch(r'[A-Z]+', c.id) for c in self.chains):
-      raise ValueError(f'IDs must be upper case letters, got: {chain_ids}')
+    # Use hashable types for chains, rng_seeds, and bonded_atom_pairs.
+    chains = tuple(self.chains)
+    rng_seeds = tuple(self.rng_seeds)
+    chain_ids: list[str] = []
+    for c in chains:
+      plain_id = _to_plain_str(c.id)
+      if plain_id is None or not re.fullmatch(r'[A-Z]+', plain_id):
+        raise ValueError(
+            f'IDs must be upper case letters, got: {[ch.id for ch in chains]}'
+        )
+      chain_ids.append(plain_id)
     if len(set(chain_ids)) != len(chain_ids):
       raise ValueError('Input JSON contains sequences with duplicate IDs.')
 
-    # Use hashable types for chains, rng_seeds, and bonded_atom_pairs.
-    object.__setattr__(self, 'chains', tuple(self.chains))
-    object.__setattr__(self, 'rng_seeds', tuple(self.rng_seeds))
-    if self.bonded_atom_pairs is not None:
-      object.__setattr__(
-          self, 'bonded_atom_pairs', tuple(self.bonded_atom_pairs)
-      )
+    object.__setattr__(self, 'chains', chains)
+    object.__setattr__(self, 'rng_seeds', rng_seeds)
 
-    if self.bonded_atom_types is not None:
-      if len(self.bonded_atom_types) != len(self.bonded_atom_pairs or ()):
-        raise ValueError('Bond types must match bonded atom pairs')
-      if set(self.bonded_atom_types) - {'covale', 'metalc'}:
-        raise ValueError('Unsupported bond type')
-
+    by_id = dict(zip(chain_ids, self.chains, strict=True))
     for field in ('residue_numbering', 'model_residue_numbering'):
       if (numbering := getattr(self, field)) is not None:
-        object.__setattr__(self, field, {
-            chain: tuple(ids) for chain, ids in numbering.items()
-        })
-    object.__setattr__(self, '_model_residue_ids', {
-        (chain, authored): model
-        for chain, numbers in (self.model_residue_numbering or {}).items()
-        for authored, model in zip(self.residue_numbering[chain], numbers, strict=True)
-    })
+        normalized: dict[str, tuple[int, ...]] = {}
+        for chain, ids in _iter_bounded_mapping(
+            numbering,
+            f'{field} must be a mapping from chain ID to residue IDs',
+            f'{field}: mapping length exceeds platform limit for '
+            f'{type(numbering).__name__}',
+            lambda decl, actual, f=field: (
+                f'{f}: mapping length {decl} does not match {actual} iterated'
+                ' entries'
+            ),
+            max_len=len(by_id),
+            max_len_error_msg=lambda decl, f=field, n=len(by_id): (
+                f'{f}: mapping has {decl} chain entries, at most {n} chains'
+                ' in the input'
+            ),
+        ):
+          plain_chain = _to_plain_str(chain)
+          if plain_chain is None or plain_chain not in by_id:
+            raise ValueError(f'{field}: no chain {chain!r} in the input')
+          if plain_chain in normalized:
+            raise ValueError(f'{field}: duplicate chain {plain_chain!r}')
+          expected_len = len(by_id[plain_chain])
+          parsed_ids: list[int] = []
+          for res_id in _iter_bounded_sequence(
+              ids,
+              f'{field}: residue IDs for chain {plain_chain!r} must be a'
+              ' sequence of ints',
+              lambda _decl, actual, f=field, c=plain_chain, exp=expected_len: (
+                  f'{f}: chain {c!r} has {actual} residue IDs, expected {exp}'
+              ),
+              expected_len=expected_len,
+              expected_len_msg=lambda decl, _actual, f=field, c=plain_chain, exp=expected_len: (
+                  f'{f}: chain {c!r} has {decl} residue IDs, expected {exp}'
+              ),
+          ):
+            plain_id = _to_plain_int(res_id)
+            if plain_id is None:
+              raise ValueError(
+                  f'{field}: residue IDs for chain {plain_chain!r} must be a'
+                  ' sequence of ints'
+              )
+            if not (_INT32_MIN <= plain_id <= _INT32_MAX):
+              raise ValueError(
+                  f'{field}: chain {plain_chain!r} has residue ID {plain_id}'
+                  f' outside int32 range [{_INT32_MIN}, {_INT32_MAX}]'
+              )
+            parsed_ids.append(plain_id)
+          ids_tuple = tuple(parsed_ids)
+          if len(set(ids_tuple)) != len(ids_tuple):
+            raise ValueError(
+                f'{field}: chain {plain_chain!r} has duplicate residue IDs'
+            )
+          normalized[plain_chain] = ids_tuple
+        object.__setattr__(
+            self, field, _FrozenNumbering._from_normalized(normalized)
+        )
+    model_residue_ids: dict[tuple[str, int], int] = {}
+    for chain, numbers in (self.model_residue_numbering or {}).items():
+      authored_numbers = (self.residue_numbering or {}).get(chain)
+      if authored_numbers is None:
+        authored_numbers = range(1, len(by_id[chain]) + 1)
+      for authored, model in zip(authored_numbers, numbers, strict=True):
+        model_residue_ids[(chain, authored)] = model
+    object.__setattr__(self, '_model_residue_ids', model_residue_ids)
     seq_idx: dict[tuple[str, int], int] = {}
     for chain, numbers in (self.residue_numbering or {}).items():
       for idx, authored in enumerate(numbers):
-        seq_idx.setdefault((chain, authored), idx)
+        seq_idx[(chain, authored)] = idx
     object.__setattr__(self, '_residue_to_seq_idx', seq_idx)
+
+    if self.bonded_atom_pairs is not None:
+      normalized_pairs: list[tuple[BondAtomId, BondAtomId]] = []
+      canonical_pairs: set[tuple[BondAtomId, BondAtomId]] = set()
+      for bond in _iter_bounded_sequence(
+          self.bonded_atom_pairs,
+          'bonded_atom_pairs must be a sequence of bond pairs, got '
+          f'{type(self.bonded_atom_pairs).__name__}.',
+          lambda decl, actual: (
+              f'bonded_atom_pairs length {decl} does not match {actual}'
+              ' iterated bond pairs.'
+          ),
+      ):
+        bond_atoms = _materialize_sequence(
+            bond,
+            lambda b=bond: (
+                f'Bond {b} must have 2 atoms, got {type(b).__name__}.'
+            ),
+            lambda _decl, _actual, b=bond: f'Bond {b} must have 2 atoms.',
+            expected_len=2,
+            expected_len_msg=lambda decl, _actual, b=bond: (
+                f'Bond {b} must have 2 atoms, got {decl}.'
+            ),
+        )
+        norm_atoms: list[BondAtomId] = []
+        for atom in bond_atoms:
+          atom_parts = _materialize_sequence(
+              atom,
+              lambda a=atom, b=bond: (
+                  f'Atom {a} in bond {b} must have 3 components: '
+                  '(chain_id: str, res_id: int, atom_name: str).'
+              ),
+              lambda _decl, _actual, a=atom, b=bond: (
+                  f'Atom {a} in bond {b} must have 3 components: '
+                  '(chain_id: str, res_id: int, atom_name: str).'
+              ),
+              expected_len=3,
+          )
+          if (
+              (chain_id := _to_plain_str(atom_parts[0])) is None
+              or (res_id := _to_plain_int(atom_parts[1])) is None
+              or (atom_name := _to_plain_str(atom_parts[2])) is None
+              or not atom_name.strip()
+          ):
+            raise ValueError(
+                f'Atom {atom} in bond {bond} must have 3 components: '
+                '(chain_id: str, res_id: int, atom_name: str).'
+            )
+          norm_atoms.append((chain_id, res_id, atom_name))
+        for chain_id, res_id, _ in norm_atoms:
+          if chain_id not in by_id:
+            raise ValueError(f'Invalid chain ID(s) in bond {bond}')
+          chain_obj = by_id[chain_id]
+          if (
+              self.residue_numbering is not None
+              and chain_id in self.residue_numbering
+          ):
+            if (chain_id, res_id) not in seq_idx:
+              raise ValueError(f'Invalid residue ID(s) in bond {bond}')
+          elif not 0 < res_id <= len(chain_obj):
+            raise ValueError(f'Invalid residue ID(s) in bond {bond}')
+          if isinstance(chain_obj, Ligand) and chain_obj.smiles is not None:
+            raise ValueError(
+                f'Bond {bond} involves an unsupported SMILES ligand {chain_id}'
+            )
+        if norm_atoms[0] == norm_atoms[1]:
+          raise ValueError(f'Bond {bond} cannot connect an atom to itself')
+        pair = (norm_atoms[0], norm_atoms[1])
+        canonical = pair if pair[0] <= pair[1] else (pair[1], pair[0])
+        if canonical in canonical_pairs:
+          raise ValueError(
+              f'Bonds are not unique: {normalized_pairs + [pair]}'
+          )
+        canonical_pairs.add(canonical)
+        normalized_pairs.append(pair)
+      object.__setattr__(self, 'bonded_atom_pairs', tuple(normalized_pairs))
+
     if self.bonded_atom_types is not None:
-      object.__setattr__(self, 'bonded_atom_types', tuple(self.bonded_atom_types))
+      expected_bonds = len(self.bonded_atom_pairs or ())
+      raw_types = _materialize_sequence(
+          self.bonded_atom_types,
+          'Bond types must be a sequence of strings',
+          'Bond types must match bonded atom pairs',
+          expected_len=expected_bonds,
+      )
+      bond_types: list[str] = []
+      for value in raw_types:
+        plain_type = _to_plain_str(value)
+        if plain_type is None or plain_type not in _VALID_BOND_TYPES:
+          raise ValueError('Unsupported bond type')
+        bond_types.append(plain_type)
+      object.__setattr__(self, 'bonded_atom_types', tuple(bond_types))
+
     if self.bonded_atom_orders is not None:
-      if len(self.bonded_atom_orders) != len(self.bonded_atom_pairs or ()):
-        raise ValueError('Bond orders must match bonded atom pairs')
-      orders = tuple(value.lower() for value in self.bonded_atom_orders)
-      if set(orders) - {'sing', 'doub', 'trip', 'quad', 'arom', 'delo', 'pi', 'poly', '?', '.'}:
-        raise ValueError('Unsupported bond order')
-      object.__setattr__(self, 'bonded_atom_orders', orders)
+      expected_bonds = len(self.bonded_atom_pairs or ())
+      raw_orders = _materialize_sequence(
+          self.bonded_atom_orders,
+          'Bond orders must be a sequence of strings',
+          'Bond orders must match bonded atom pairs',
+          expected_len=expected_bonds,
+      )
+      orders: list[str] = []
+      for value in raw_orders:
+        plain_order = _to_plain_str(value)
+        if plain_order is None:
+          raise ValueError('Unsupported bond order')
+        lower = plain_order.lower()
+        if lower not in _VALID_BOND_ORDERS:
+          raise ValueError('Unsupported bond order')
+        orders.append(lower)
+      object.__setattr__(self, 'bonded_atom_orders', tuple(orders))
 
     object.__setattr__(self, 'constraints', tuple(self.constraints))
-    if isinstance(self.cyclic_chains, str):
-      raise ValueError('cyclicChains must be a list of chain ids')
-    by_id = {c.id: c for c in self.chains}
-    cyclic = []
-    for chain_id in self.cyclic_chains:
-      if not isinstance(chain_id, str):
+    cyclic: set[str] = set()
+    for chain_id in _iter_bounded_sequence(
+        self.cyclic_chains,
+        'cyclicChains must be a list of chain ids',
+        allow_set=True,
+    ):
+      plain_chain_id = _to_plain_str(chain_id)
+      if plain_chain_id is None:
         raise ValueError(f'cyclicChains: chain id {chain_id!r} must be a string')
-      if chain_id not in by_id:
+      if plain_chain_id not in by_id:
         raise ValueError(f'cyclicChains: no chain {chain_id!r} in the input')
-      if isinstance(by_id[chain_id], Ligand):
+      if isinstance(by_id[plain_chain_id], Ligand):
         raise ValueError(
-            f'cyclicChains: chain {chain_id!r} is a ligand; only a protein, RNA'
+            f'cyclicChains: chain {plain_chain_id!r} is a ligand; only a protein, RNA'
             ' or DNA chain can be cyclic')
-      if chain_id not in cyclic:
-        cyclic.append(chain_id)
+      cyclic.add(plain_chain_id)
     # chain order, so two spellings of one job compare equal
     object.__setattr__(self, 'cyclic_chains',
-                       tuple(c.id for c in self.chains if c.id in cyclic))
-    lengths = {c.id: (len(c.sequence) if hasattr(c, 'sequence') else None) for c in self.chains}
+                       tuple(cid for cid in chain_ids if cid in cyclic))
+    lengths = {
+        cid: (len(c.sequence) if hasattr(c, 'sequence') else None)
+        for cid, c in zip(chain_ids, self.chains, strict=True)
+    }
 
     def _check(tok, what):
       if tok[0] not in lengths:
@@ -1534,16 +2024,12 @@ class Input:
           'AlphaFold 3 input JSON contains sequences with unset IDs.'
       )
 
-    flat_seq_ids = []
-    for seq_ids in sequence_ids:
-      flat_seq_ids.extend(seq_ids)
-
     chains = []
     contexts = {}
     cyclic_chains = []
     raw_cyclic = raw_json.get('cyclicChains')
     if raw_cyclic is not None:
-      if not isinstance(raw_cyclic, list):
+      if not issubclass(type(raw_cyclic), list):
         raise ValueError('cyclicChains must be a list of chain ids')
       cyclic_chains.extend(raw_cyclic)
     for seq_ids, sequence in zip(sequence_ids, sequences, strict=True):
@@ -1583,56 +2069,14 @@ class Input:
         else:
           raise ValueError(f'Unknown sequence type: {sequence}')
 
-    smiles_ligand_ids = set(
-        c.id for c in chains if isinstance(c, Ligand) and c.smiles is not None
-    )
-    chain_lengths = {chain.id: len(chain) for chain in chains}
     bonded_atom_pairs = None
-    if bonds := raw_json.get('bondedAtomPairs'):
-      bonded_atom_pairs = []
-      for bond in bonds:
-        if len(bond) != 2:
-          raise ValueError(f'Bond {bond} must have 2 atoms, got {len(bond)}.')
-        bond_beg, bond_end = bond
-        if (
-            len(bond_beg) != 3
-            or not isinstance(bond_beg[0], str)
-            or not isinstance(bond_beg[1], int)
-            or not isinstance(bond_beg[2], str)
-        ):
-          raise ValueError(
-              f'Atom {bond_beg} in bond {bond} must have 3 components: '
-              '(chain_id: str, res_id: int, atom_name: str).'
-          )
-        if (
-            len(bond_end) != 3
-            or not isinstance(bond_end[0], str)
-            or not isinstance(bond_end[1], int)
-            or not isinstance(bond_end[2], str)
-        ):
-          raise ValueError(
-              f'Atom {bond_end} in bond {bond} must have 3 components: '
-              '(chain_id: str, res_id: int, atom_name: str).'
-          )
-        if bond_beg[0] not in flat_seq_ids or bond_end[0] not in flat_seq_ids:
-          raise ValueError(f'Invalid chain ID(s) in bond {bond}')
-        if (
-            not 0 < bond_beg[1] <= chain_lengths[bond_beg[0]]
-            or not 0 < bond_end[1] <= chain_lengths[bond_end[0]]
-        ):
-          raise ValueError(f'Invalid residue ID(s) in bond {bond}')
-        if bond_beg[0] in smiles_ligand_ids:
-          raise ValueError(
-              f'Bond {bond} involves an unsupported SMILES ligand {bond_beg[0]}'
-          )
-        if bond_end[0] in smiles_ligand_ids:
-          raise ValueError(
-              f'Bond {bond} involves an unsupported SMILES ligand {bond_end[0]}'
-          )
-        bonded_atom_pairs.append((tuple(bond_beg), tuple(bond_end)))
-
-      if len(bonded_atom_pairs) != len(set(bonded_atom_pairs)):
-        raise ValueError(f'Bonds are not unique: {bonded_atom_pairs}')
+    if (bonds := raw_json.get('bondedAtomPairs')) is not None:
+      if not issubclass(type(bonds), (list, tuple)):
+        raise ValueError(
+            f'bondedAtomPairs must be a list of bond pairs, got {type(bonds).__name__}.'
+        )
+      if bonds:
+        bonded_atom_pairs = bonds
 
     user_ccd = raw_json.get('userCCD')
     user_ccd_path = raw_json.get('userCCDPath')
@@ -1712,6 +2156,24 @@ class Input:
 
     chains = []
     residue_numbering: dict[str, Sequence[int]] = {}
+
+    def _record_residue_numbering(chain_id: str) -> None:
+      chain_res_ids = [int(res_id) for res_id in res_ids_by_chain[chain_id]]
+      # res_id -> position lookup (to_structure) and relpos both require
+      # unique numbering within a chain; fail loudly rather than mis-map.
+      if len(set(chain_res_ids)) != len(chain_res_ids):
+        raise ValueError(
+            f'Chain {chain_id} has duplicate residue IDs {chain_res_ids};'
+            ' residue numbering (e.g. from insertion codes) must be unique.'
+        )
+      # Only record numbering that departs from the implicit default: a
+      # chain absent from the mapping already means contiguous 1..N (see
+      # the `residue_numbering` docstring). Recording the default
+      # explicitly made from_mmcif(x.to_structure()) != x for every Input
+      # built without residue_numbering, since __eq__ compares the field.
+      if chain_res_ids != list(range(1, len(chain_res_ids) + 1)):
+        residue_numbering[chain_id] = chain_res_ids
+
     for chain_id, chain_type in zip(
         struc.chains_table.id, struc.chains_table.type
     ):
@@ -1738,7 +2200,23 @@ class Input:
               ' using SMILES is supported only for single-component ligands. '
               f'Got {residues}'
           )
+        _record_residue_numbering(chain_id)
       else:
+        is_protein = chain_type == mmcif_names.PROTEIN_CHAIN or (
+            strict_polymer_types
+            and chain_type == mmcif_names.POLYPEPTIDE_D_CHAIN
+        )
+        if not (
+            is_protein
+            or chain_type == mmcif_names.RNA_CHAIN
+            or chain_type == mmcif_names.DNA_CHAIN
+        ):
+          if strict_polymer_types:
+            raise ValueError(
+                f'Unsupported polymer type {chain_type!r} in chain {chain_id}'
+            )
+          continue
+
         residues = struc.chain_res_name_sequence()[chain_id]
         fixed = struc.chain_res_name_sequence(
             fix_non_standard_polymer_res=True
@@ -1749,25 +2227,9 @@ class Input:
             if orig != fixed
         ]
 
-        chain_res_ids = [int(res_id) for res_id in res_ids_by_chain[chain_id]]
-        # res_id -> position lookup (to_structure) and relpos both require
-        # unique numbering within a chain; fail loudly rather than mis-map.
-        if len(set(chain_res_ids)) != len(chain_res_ids):
-          raise ValueError(
-              f'Chain {chain_id} has duplicate residue IDs {chain_res_ids};'
-              ' residue numbering (e.g. from insertion codes) must be unique.'
-          )
-        # Only record numbering that departs from the implicit default: a
-        # chain absent from the mapping already means contiguous 1..N (see
-        # the `residue_numbering` docstring). Recording the default
-        # explicitly made from_mmcif(x.to_structure()) != x for every Input
-        # built without residue_numbering, since __eq__ compares the field.
-        if chain_res_ids != list(range(1, len(chain_res_ids) + 1)):
-          residue_numbering[chain_id] = chain_res_ids
+        _record_residue_numbering(chain_id)
 
-        if chain_type == mmcif_names.PROTEIN_CHAIN or (
-            strict_polymer_types and chain_type == mmcif_names.POLYPEPTIDE_D_CHAIN
-        ):
+        if is_protein:
           chains.append(
               ProteinChain(id=chain_id, sequence=sequence, ptms=modifications)
           )
@@ -1783,18 +2245,26 @@ class Input:
                   id=chain_id, sequence=sequence, modifications=modifications
               )
           )
-        elif strict_polymer_types:
-          raise ValueError(
-              f'Unsupported polymer type {chain_type!r} in chain {chain_id}'
-          )
 
     bonded_atom_pairs = []
-    chain_ids = set(c.id for c in chains)
+    seen_bonds: set[tuple[BondAtomId, BondAtomId]] = set()
+    chain_ids = {c.id for c in chains}
     for atom_a, atom_b, _ in struc.iter_bonds():
       if atom_a['chain_id'] in chain_ids and atom_b['chain_id'] in chain_ids:
-        beg = (atom_a['chain_id'], int(atom_a['res_id']), atom_a['atom_name'])
-        end = (atom_b['chain_id'], int(atom_b['res_id']), atom_b['atom_name'])
-        bonded_atom_pairs.append((beg, end))
+        beg = (
+            str(atom_a['chain_id']),
+            int(atom_a['res_id']),
+            str(atom_a['atom_name']),
+        )
+        end = (
+            str(atom_b['chain_id']),
+            int(atom_b['res_id']),
+            str(atom_b['atom_name']),
+        )
+        canonical = (beg, end) if beg <= end else (end, beg)
+        if canonical not in seen_bonds:
+          seen_bonds.add(canonical)
+          bonded_atom_pairs.append((beg, end))
 
     return cls(
         name=struc.name,
