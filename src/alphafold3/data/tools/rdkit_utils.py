@@ -251,9 +251,16 @@ def mol_from_ccd_cif(
       ) from e
     raise MolFromMmcifError from e
 
-  _populate_bonds_in_mol(
-      mol, atom_names, bond_begins, bond_ends, bond_orders, bond_is_aromatics
-  )
+  try:
+    _populate_bonds_in_mol(
+        mol, atom_names, bond_begins, bond_ends, bond_orders, bond_is_aromatics
+    )
+  except (KeyError, ValueError, RuntimeError) as e:
+    if declared_coordination:
+      raise ExplicitCcdChemistryError(
+          'Cannot parse explicitly coordinated CCD component'
+      ) from e
+    raise MolFromMmcifError from e
   if declared_coordination:
     for field in ('pdbx_metal_coordination_flag', 'pdbx_metal_pi_flag'):
       values = mol_cif.get('_chem_comp_bond.' + field, ['?'] * mol.GetNumBonds())
@@ -514,7 +521,9 @@ def parse_bond_data(
       bond_types[index] = rd_chem.BondType.DATIVE
 
   try:
-    aromatic_flags = mol_cif.get('_chem_comp_bond.pdbx_aromatic_flag', [])
+    aromatic_flags = (
+        mol_cif['_chem_comp_bond.pdbx_aromatic_flag'] if begin_atoms else []
+    )
     is_aromatic = [{'Y': True, 'N': False}[flag] for flag in aromatic_flags]
   except KeyError:
     if force_parse:

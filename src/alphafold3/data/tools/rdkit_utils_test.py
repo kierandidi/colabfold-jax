@@ -685,5 +685,26 @@ def test_newer_invalid_ccd_keeps_conversion_error(code, force_parse):
     assert 'unknown formal charge' in str(error.value)
 
 
+@pytest.mark.parametrize('force_parse', [False, True])
+def test_missing_bond_aromatic_flag_respects_force_parse(force_parse):
+  block = _synthetic('CCO')
+  del block['_chem_comp_bond.pdbx_aromatic_flag']
+  if force_parse:
+    mol = rdkit_utils.mol_from_ccd_cif(block, force_parse=True)
+    assert mol.GetNumBonds() == 2
+    assert not any(b.GetIsAromatic() for b in mol.GetBonds())
+  else:
+    with pytest.raises(rdkit_utils.MolFromMmcifError):
+      rdkit_utils.mol_from_ccd_cif(block, force_parse=False)
+
+
+def test_malformed_bond_atom_raises_mol_from_mmcif_error():
+  block = _synthetic('CCO')
+  block['_chem_comp_bond.atom_id_2'] = list(block['_chem_comp_bond.atom_id_2'])
+  block['_chem_comp_bond.atom_id_2'][0] = 'NO_SUCH_ATOM'
+  with pytest.raises(rdkit_utils.MolFromMmcifError):
+    rdkit_utils.mol_from_ccd_cif(block, force_parse=True)
+
+
 if __name__ == '__main__':
   absltest.main()
