@@ -1,16 +1,22 @@
 """Explicit CCD coordination is directional and must survive serialization."""
 
-import copy
 import builtins
+import collections
+import copy
 
 from alphafold3.common import ccd_coordination
+from alphafold3.common import folding_input
 from alphafold3.common import structure_io
+from alphafold3.constants import chemical_components
+from alphafold3.constants import decoded_ccd
 from alphafold3.cpp import cif_dict
 from alphafold3.data.tools import rdkit_utils
 from alphafold3.model import features
 from alphafold3.model.pipeline import chiral_features
 from alphafold3.model.scoring import chirality
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
+import msgpack
+import numpy as np
 import pytest
 from rdkit import Chem
 
@@ -246,3 +252,219 @@ def test_generic_coordination_does_not_import_optional_atomworks(monkeypatch):
   mol = rdkit_utils.mol_from_ccd_cif(_entry())
   encoded = rdkit_utils.mol_to_ccd_cif(mol, 'TST', include_hydrogens=False)
   assert encoded['_chem_comp_bond.pdbx_metal_coordination_flag'] == ['Y']
+
+
+def _clean_entry(code: str) -> dict[str, list[str]]:
+  return {
+      '_chem_comp.id': [code],
+      '_chem_comp_bond.pdbx_metal_coordination_flag': ['N'],
+      '_chem_comp_bond.pdbx_metal_pi_flag': ['N'],
+  }
+
+
+def _flagged_entries() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+  flagged = {
+      '_chem_comp.id': ['HEM'],
+      '_chem_comp_bond.pdbx_metal_coordination_flag': ['Y'],
+      '_chem_comp_bond.pdbx_metal_pi_flag': ['N'],
+  }
+  pi_flagged = {
+      '_chem_comp.id': ['HEM'],
+      '_chem_comp_bond.pdbx_metal_coordination_flag': ['N'],
+      '_chem_comp_bond.pdbx_metal_pi_flag': ['Y'],
+  }
+  return flagged, pi_flagged
+
+
+@pytest.mark.parametrize('aliases', [
+    (('L:0', 'HEM'),),
+    (('L:0', 'L:1'), ('L:1', 'HEM')),
+    (('L:0', 'L:1'), ('L:1', 'L:0'), ('L:1', 'HEM')),
+    (('L:0', 'ALA'), ('L:0', 'HEM')),
+])
+@pytest.mark.parametrize('use_pi', [False, True])
+def test_validate_model_input_follows_residue_type_aliases(aliases, use_pi):
+  flagged, pi_flagged = _flagged_entries()
+  ccd = {
+      'L:0': _clean_entry('L:0'),
+      'L:1': _clean_entry('L:1'),
+      'ALA': _clean_entry('ALA'),
+      'HEM': pi_flagged if use_pi else flagged,
+  }
+  chains = [
+      folding_input.Ligand(id='B', ccd_ids=['L:0']),
+      folding_input.ProteinChain(
+          id='A', sequence='AGA', ptms=[('L:0', 2)],
+          unpaired_msa='', paired_msa='', templates=[],
+      ),
+      folding_input.RnaChain(
+          id='R', sequence='ACU', modifications=[('L:0', 2)], unpaired_msa='',
+      ),
+      folding_input.DnaChain(
+          id='D', sequence='ACT', modifications=[('L:0', 2)],
+      ),
+  ]
+  for chain in chains:
+    inp = folding_input.Input(
+        name='aliased',
+        rng_seeds=[1],
+        chains=[chain],
+        bonds_are_topology=True,
+        residue_type_aliases=aliases,
+    )
+    with pytest.raises(
+        ValueError,
+        match='HEM: model featurisation cannot preserve explicit CCD metal-coordination flags',
+    ):
+      ccd_coordination.validate_model_input(inp, ccd)
+
+  non_topo = folding_input.Input(
+      name='non_topo',
+      rng_seeds=[1],
+      chains=[chains[0]],
+      bonds_are_topology=False,
+      residue_type_aliases=aliases,
+  )
+  ccd_coordination.validate_model_input(non_topo, ccd)
+
+
+def test_validate_model_input_ignores_unused_aliases_and_does_not_mutate_defaultdict():
+  flagged, _ = _flagged_entries()
+  ccd = collections.defaultdict(dict, {'ALA': _clean_entry('ALA'), 'HEM': flagged})
+  inp = folding_input.Input(
+      name='unused_and_missing',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='B', ccd_ids=['ALA', 'MISSING'])],
+      bonds_are_topology=True,
+      residue_type_aliases=(('UNUSED', 'HEM'), ('ALA', 'MISSING_PARENT')),
+  )
+  ccd_coordination.validate_model_input(inp, ccd)
+  assert set(ccd.keys()) == {'ALA', 'HEM'}
+
+  # A defaultdict top layer in a ChainMap must not swallow or mutate lookups before a flagged lower layer.
+  top = collections.defaultdict(dict, {'ALA': _clean_entry('ALA')})
+  layered = collections.ChainMap(top, {'HEM': flagged})
+  direct_hem = folding_input.Input(
+      name='chainmap_defaultdict_fallthrough',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='C', ccd_ids=['HEM'])],
+      bonds_are_topology=True,
+  )
+  with pytest.raises(ValueError, match='HEM: model featurisation cannot preserve'):
+    ccd_coordination.validate_model_input(direct_hem, layered)
+  assert set(top.keys()) == {'ALA'}
+
+
+def test_validate_model_input_handles_cifdict_none_cycles_and_flag_formats():
+  flagged, _ = _flagged_entries()
+  flagged_cif = cif_dict.CifDict({'data_': ['HEM'], **flagged}).to_string()
+  parsed_cif = cif_dict.parse_multi_data_cif(flagged_cif)
+  inp = folding_input.Input(
+      name='cifdict',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='B', ccd_ids=['HEM'])],
+      bonds_are_topology=True,
+  )
+  for ccd_obj in (parsed_cif, decoded_ccd._DecodedCcd(parsed_cif)):
+    with pytest.raises(ValueError, match='HEM: model featurisation cannot preserve'):
+      ccd_coordination.validate_model_input(inp, ccd_obj)
+
+  with pytest.raises(TypeError, match='ccd must not be None'):
+    ccd_coordination.validate_model_input(inp, None)
+
+  # Clean pure alias cycle and self-alias terminate cleanly without raising.
+  clean_cycle = folding_input.Input(
+      name='clean_cycle',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='B', ccd_ids=['L:0'])],
+      bonds_are_topology=True,
+      residue_type_aliases=(('L:0', 'L:0'), ('L:0', 'L:1'), ('L:1', 'L:0')),
+  )
+  ccd_coordination.validate_model_input(
+      clean_cycle, {'L:0': _clean_entry('L:0'), 'L:1': _clean_entry('L:1')}
+  )
+
+  # Scalar str, padded bytes, numpy arrays, and non-ASCII bytes are handled accurately.
+  for val in (' y ', b' Y ', [b'N', b'y'], np.array(['N', 'Y'])):
+    ccd_flag = {'HEM': {'_chem_comp_bond.pdbx_metal_coordination_flag': val}}
+    with pytest.raises(ValueError, match='HEM: model featurisation cannot preserve'):
+      ccd_coordination.validate_model_input(inp, ccd_flag)
+  ccd_coordination.validate_model_input(
+      inp, {'HEM': {'_chem_comp_bond.pdbx_metal_coordination_flag': [b'\xffY', 'N']}}
+  )
+
+
+def test_validate_model_input_unwraps_shadowed_aliased_parents_and_respects_overrides(tmp_path):
+  flagged, _ = _flagged_entries()
+  msgpack_path = tmp_path / 'flagged_ccd.msgpack'
+  msgpack_path.write_bytes(msgpack.packb({'HEM': flagged, 'FE2': flagged}))
+  user_ccd = '\n'.join((
+      cif_dict.CifDict({'data_': ['L:0'], **_clean_entry('L:0')}).to_string(),
+      cif_dict.CifDict({'data_': ['HEM'], **_clean_entry('HEM')}).to_string(),
+  ))
+  raw_ccd = chemical_components.Ccd(ccd_msgpack_path=msgpack_path, user_ccd=user_ccd)
+  layered_ccd = decoded_ccd._DecodedCcd(raw_ccd)
+
+  direct_hem = folding_input.Input(
+      name='direct_override',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='C', ccd_ids=['HEM'])],
+      bonds_are_topology=True,
+  )
+  ccd_coordination.validate_model_input(direct_hem, layered_ccd)
+  assert layered_ccd._cache == {}
+
+  # Direct code absent from user_ccd still falls through to flagged bundled layer.
+  direct_fe2 = folding_input.Input(
+      name='direct_fallthrough',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='D', ccd_ids=['FE2'])],
+      bonds_are_topology=True,
+  )
+  with pytest.raises(ValueError, match='FE2: model featurisation cannot preserve'):
+    ccd_coordination.validate_model_input(direct_fe2, layered_ccd)
+
+  # Aliased parent (both alone and when also present directly) checks all layers.
+  aliased_hem = folding_input.Input(
+      name='aliased_shadowed',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='B', ccd_ids=['L:0'])],
+      bonds_are_topology=True,
+      residue_type_aliases=(('L:0', 'HEM'),),
+  )
+  with pytest.raises(ValueError, match='HEM: model featurisation cannot preserve'):
+    ccd_coordination.validate_model_input(aliased_hem, layered_ccd)
+
+  both_direct_and_aliased = folding_input.Input(
+      name='both_direct_and_aliased',
+      rng_seeds=[1],
+      chains=[folding_input.Ligand(id='B', ccd_ids=['L:0', 'HEM'])],
+      bonds_are_topology=True,
+      residue_type_aliases=(('L:0', 'HEM'),),
+  )
+  with pytest.raises(ValueError, match='HEM: model featurisation cannot preserve'):
+    ccd_coordination.validate_model_input(both_direct_and_aliased, layered_ccd)
+
+  # Flagged user_ccd overriding a clean bundled entry for an aliased parent is also rejected.
+  clean_bundled = tmp_path / 'clean_ccd.msgpack'
+  clean_bundled.write_bytes(msgpack.packb({'HEM': _clean_entry('HEM')}))
+  flagged_user = '\n'.join((
+      cif_dict.CifDict({'data_': ['L:0'], **_clean_entry('L:0')}).to_string(),
+      cif_dict.CifDict({'data_': ['HEM'], **flagged}).to_string(),
+  ))
+  flagged_user_ccd = decoded_ccd._DecodedCcd(
+      chemical_components.Ccd(ccd_msgpack_path=clean_bundled, user_ccd=flagged_user)
+  )
+  with pytest.raises(ValueError, match='HEM: model featurisation cannot preserve'):
+    ccd_coordination.validate_model_input(aliased_hem, flagged_user_ccd)
+
+  # Deep and cyclic ChainMap/UserDict wrappers must not hit RecursionError.
+  cm_cyclic = collections.ChainMap()
+  cm_cyclic.maps[:] = [
+      decoded_ccd._DecodedCcd(cm_cyclic),
+      collections.UserDict({'L:0': _clean_entry('L:0'), 'HEM': _clean_entry('HEM')}),
+      {'HEM': flagged},
+  ]
+  with pytest.raises(ValueError, match='HEM: model featurisation cannot preserve'):
+    ccd_coordination.validate_model_input(aliased_hem, cm_cyclic)
+  ccd_coordination.validate_model_input(direct_hem, cm_cyclic)

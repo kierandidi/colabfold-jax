@@ -1,6 +1,8 @@
 """Validate explicit wwPDB CCD metal-bond declarations without inferring chemistry."""
 
-from collections.abc import Mapping, Sequence
+import collections
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 
 from alphafold3.constants import periodic_table
 
@@ -127,24 +129,145 @@ def validate_annotated_block(block) -> None:
       raise ValueError(f'{code}: annotated CCD metal-coordination flag transport is unsupported')
 
 
+_COORDINATION_FLAG_FIELDS = (
+    '_chem_comp_bond.pdbx_metal_coordination_flag',
+    '_chem_comp_bond.pdbx_metal_pi_flag',
+)
+
+
+def _entry_has_coordination_flag(entry: Any) -> bool:
+  """Return True if a CCD entry declares metal coordination or metal-pi flags."""
+  get = getattr(entry, 'get', None)
+  if not callable(get):
+    return False
+  for field in _COORDINATION_FLAG_FIELDS:
+    values = get(field)
+    if values is None:
+      continue
+    if isinstance(values, (str, bytes, bytearray)):
+      values = (values,)
+    for flag in values:
+      if isinstance(flag, (bytes, bytearray)):
+        if bytes(flag).strip().upper() == b'Y':
+          return True
+      elif isinstance(flag, str) and flag.strip().upper() == 'Y':
+        return True
+  return False
+
+
+def _lookup_without_mutation(mapping: Any, code: str) -> tuple[bool, Any]:
+  """Look up `code` in `mapping` without mutating defaultdicts."""
+  if isinstance(mapping, Mapping):
+    if code not in mapping:
+      return False, None
+    return True, mapping[code]
+  entry = mapping.get(code)
+  return (entry is not None), entry
+
+
+def _iter_ccd_layers(ccd: Any) -> Iterator[Any]:
+  """Yield underlying mapping layers of a CCD wrapper without recursion."""
+  from alphafold3.constants import chemical_components
+  from alphafold3.constants import decoded_ccd
+
+  stack = [ccd]
+  seen: set[int] = set()
+  while stack:
+    current = stack.pop()
+    if current is None:
+      continue
+    obj_id = id(current)
+    if obj_id in seen:
+      continue
+    seen.add(obj_id)
+
+    if isinstance(current, decoded_ccd._DecodedCcd):
+      stack.append(current._ccd)
+    elif isinstance(current, chemical_components.Ccd):
+      stack.append(current._dict)
+    elif isinstance(current, collections.ChainMap):
+      # Push in reverse order so maps[0] (highest precedence) is yielded first.
+      for layer in reversed(current.maps):
+        stack.append(layer)
+    elif isinstance(current, collections.UserDict):
+      stack.append(current.data)
+    else:
+      yield current
+
+
+def _active_codes_and_aliases(fold_input) -> tuple[set[str], set[str]]:
+  """Collect active residue codes and transitively aliased parent CCD codes."""
+  from alphafold3.common import folding_input
+
+  direct_codes: set[str] = set()
+  for chain in fold_input.chains:
+    direct_codes.update(
+        (chain.ccd_ids or ())
+        if isinstance(chain, folding_input.Ligand)
+        else chain.to_ccd_sequence()
+    )
+
+  aliases = getattr(fold_input, 'residue_type_aliases', ()) or ()
+  if not aliases or not direct_codes:
+    return direct_codes, set()
+
+  adj: dict[str, list[str]] = {}
+  for src, dst in aliases:
+    if src and dst:
+      adj.setdefault(src, []).append(dst)
+
+  alias_targets: set[str] = set()
+  stack = list(direct_codes)
+  visited = set(direct_codes)
+  while stack:
+    code = stack.pop()
+    for target in adj.get(code, ()):
+      alias_targets.add(target)
+      if target not in visited:
+        visited.add(target)
+        stack.append(target)
+  return direct_codes, alias_targets
+
+
 def validate_model_input(fold_input, ccd) -> None:
   """Refuse annotated CCD declarations that model graphs cannot preserve.
 
-  Use the complete query sequences, including unresolved residues. Generic
-  RDKit support does not imply support in the model's bond-order features.
+  Use the complete query sequences, including unresolved residues and any
+  residue-type alias targets reachable from active chains. Generic RDKit
+  support does not imply support in the model's bond-order features.
   """
   if not fold_input.bonds_are_topology:
     return
-  from alphafold3.common import folding_input
 
-  codes = set()
-  for chain in fold_input.chains:
-    codes.update((chain.ccd_ids or ()) if isinstance(chain, folding_input.Ligand)
-                 else chain.to_ccd_sequence())
-  for code in sorted(codes):
-    entry = ccd.get(code) or {}
-    if any(flag.upper() == 'Y' for field in (
-        '_chem_comp_bond.pdbx_metal_coordination_flag',
-        '_chem_comp_bond.pdbx_metal_pi_flag',
-    ) for flag in entry.get(field, ())):
-      raise ValueError(f'{code}: model featurisation cannot preserve explicit CCD metal-coordination flags')
+  direct_codes, alias_targets = _active_codes_and_aliases(fold_input)
+  all_codes = direct_codes | alias_targets
+  if not all_codes:
+    return
+
+  if ccd is None:
+    raise TypeError('ccd must not be None')
+
+  layers = list(_iter_ccd_layers(ccd))
+  for code in sorted(all_codes):
+    if code in alias_targets:
+      # For aliased parent codes, inspect every layer so a clean user_ccd
+      # override does not mask a flagged bundled parent entry.
+      for layer in layers:
+        found, entry = _lookup_without_mutation(layer, code)
+        if found and _entry_has_coordination_flag(entry):
+          raise ValueError(
+              f'{code}: model featurisation cannot preserve explicit CCD'
+              ' metal-coordination flags'
+          )
+    else:
+      # For direct (non-aliased) codes, respect top-layer precedence (e.g. a
+      # clean user_ccd override of a bundled CCD entry).
+      for layer in layers:
+        found, entry = _lookup_without_mutation(layer, code)
+        if found:
+          if _entry_has_coordination_flag(entry):
+            raise ValueError(
+                f'{code}: model featurisation cannot preserve explicit CCD'
+                ' metal-coordination flags'
+            )
+          break
