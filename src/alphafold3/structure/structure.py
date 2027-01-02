@@ -2379,7 +2379,9 @@ class Structure(table.Database):
     """
     fixed_res_name = self._residues.name.copy()
     chain_change_indices = _get_change_indices(self._residues.chain_key)
-    for start, end in self._iter_atom_ranges(chain_change_indices):
+    for start, end in self._iter_residue_ranges(
+        chain_change_indices, count_unresolved=True
+    ):
       chain_key = self._residues.chain_key[start]
       chain_type = self._chains.type[self._chains.index_by_key[chain_key]]
       if chain_type not in mmcif_names.POLYMER_CHAIN_TYPES:
@@ -2604,17 +2606,23 @@ class Structure(table.Database):
       )
 
     new_chain_key_by_chain_id = {}
+    chain_order_by_chain_id = {}
+    chain_order = 0
     for new_chain_key, group_chain_ids in enumerate(chain_groups):
       for chain_id in group_chain_ids:
         new_chain_key_by_chain_id[chain_id] = new_chain_key
+        chain_order_by_chain_id[chain_id] = chain_order
+        chain_order += 1
 
     chain_key_remap = {}
+    chain_order_remap = {}
     new_chain_type_by_chain_key = {}
     for old_chain_key, old_chain_id, old_chain_type in zip(
         self._chains.key, self._chains.id, self._chains.type
     ):
       new_chain_key = new_chain_key_by_chain_id[old_chain_id]
       chain_key_remap[old_chain_key] = new_chain_key
+      chain_order_remap[old_chain_key] = chain_order_by_chain_id[old_chain_id]
 
       if new_chain_key not in new_chain_type_by_chain_key:
         new_chain_type_by_chain_key[new_chain_key] = old_chain_type
@@ -2654,11 +2662,14 @@ class Structure(table.Database):
         entity_desc=np.full(len(chain_groups), fill_value='.', dtype=object),
     )
 
-    # Remap chain keys and sort residues to match the chain table order.
-    new_residues = self._residues.copy_and_remap(chain_key=chain_key_remap)
-    new_residues = new_residues.apply_index(
-        np.argsort(new_residues.chain_key, kind='stable')
+    # Remap chain keys and sort residues by group and within-group chain order.
+    res_order = np.argsort(
+        self._residues.copy_and_remap(chain_key=chain_order_remap).chain_key,
+        kind='stable',
     )
+    new_residues = self._residues.copy_and_remap(
+        chain_key=chain_key_remap
+    ).apply_index(res_order)
     # Renumber uniquely residues in each chain.
     indices = np.arange(new_residues.chain_key.size, dtype=np.int32)
     new_res_ids = (indices + 1) - np.maximum.accumulate(
@@ -2669,11 +2680,14 @@ class Structure(table.Database):
         auth_seq_id=np.char.mod('%d', new_res_ids).astype(object),
     )
 
-    # Remap chain keys and sort atoms to match the chain table order.
-    new_atoms = self._atoms.copy_and_remap(chain_key=chain_key_remap)
-    new_atoms = new_atoms.apply_index(
-        np.argsort(new_atoms.chain_key, kind='stable')
+    # Remap chain keys and sort atoms by group and within-group chain order.
+    atom_order = np.argsort(
+        self._atoms.copy_and_remap(chain_key=chain_order_remap).chain_key,
+        kind='stable',
     )
+    new_atoms = self._atoms.copy_and_remap(
+        chain_key=chain_key_remap
+    ).apply_index(atom_order)
 
     return self.copy_and_update(
         chains=new_chains,

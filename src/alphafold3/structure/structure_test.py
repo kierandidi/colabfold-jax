@@ -2131,6 +2131,25 @@ class StructureTest(test_utils.StructureTestCase):
         },
     )
 
+  def test_fix_non_standard_polymer_res_more_residues_than_atoms(self):
+    struc = self.make_test_structure(
+        name='mostly_unresolved',
+        all_residues={
+            'A': [('MSE', 1), ('ALA', 2), ('GLY', 3), ('MSE', 4), ('SEP', 5)],
+        },
+        chain_id=np.array(['A'], dtype=object),
+        chain_type=np.array(['polypeptide(L)'], dtype=object),
+        res_id=np.array([1], dtype=np.int32),
+        res_name=np.array(['MSE'], dtype=object),
+    )
+    fixed = struc.fix_non_standard_polymer_res()
+    self.assertDictEqual(
+        fixed.all_residues,
+        {
+            'A': [('MET', 1), ('ALA', 2), ('GLY', 3), ('MET', 4), ('SER', 5)],
+        },
+    )
+
   def test_fix_and_drop_non_standard_polymer_res_real(self):
     mmcif_str = test_utils.read_test_cif_file('1al4')
     struc = structure.from_mmcif(mmcif_str, include_bonds=False)
@@ -3323,6 +3342,26 @@ class StructureTest(test_utils.StructureTestCase):
     struc = structure.from_mmcif(mmcif_str, include_bonds=False)
     with self.assertRaises(ValueError):
       struc.merge_chains(chain_groups=[struc.chains])
+
+  def test_merge_chains_preserves_within_group_order(self):
+    struc = self.make_test_structure(
+        name='within_group_order',
+        chain_id=np.array(['A', 'B', 'C', 'C'], dtype=object),
+        chain_type=np.array(['polypeptide(L)'] * 4, dtype=object),
+        res_id=np.array([1, 1, 1, 2], dtype=np.int32),
+        res_name=np.array(['ALA', 'GLY', 'TRP', 'PHE'], dtype=object),
+        atom_name=np.array(['CA', 'CA', 'CA', 'CA'], dtype=object),
+        atom_x=np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+    )
+    merged = struc.merge_chains(chain_groups=(('C', 'A'), ('B',)))
+    merged_a = merged.filter(chain_id='A')
+    np.testing.assert_array_equal(merged_a.res_name, ['TRP', 'PHE', 'ALA'])
+    np.testing.assert_array_equal(merged_a.res_id, [1, 2, 3])
+    np.testing.assert_array_equal(merged_a.atom_x, [3.0, 4.0, 1.0])
+    self.assertEqual(
+        merged.all_residues['A'], [('TRP', 1), ('PHE', 2), ('ALA', 3)]
+    )
+    self.assertEqual(merged.all_residues['B'], [('GLY', 1)])
 
   @parameterized.parameters(
       ('2pv7', atom_types.ATOM37, atom_types.ATOM37_ORDER, 'A'),
