@@ -1802,5 +1802,68 @@ class ParsingTest(test_utils.StructureTestCase):
     self.assertStructuresEqual(without_author_naming_scheme, struc_from_atoms)
 
 
+  def test_missing_poly_seq_scheme_avoids_entity_seq_and_ins_code_collisions(
+      self,
+  ):
+    mmcif_str = """data_collision
+_entry.id collision
+loop_
+_entity.id
+_entity.type
+1 polymer
+11 polymer
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 polypeptide(L)
+11 polypeptide(L)
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+A 1
+K 11
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 ALA
+1 12 GLY
+11 1 VAL
+11 2 LEU
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.auth_seq_id
+_atom_site.auth_comp_id
+_atom_site.auth_asym_id
+_atom_site.auth_atom_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 C CA . ALA A 1 1 A 0.0 0.0 0.0 1.0 10.0 100 ALA A CA 1
+ATOM 2 C CA . GLY A 1 12 ? 1.0 0.0 0.0 1.0 10.0 112 GLY A CA 1
+ATOM 3 C CA . VAL K 11 1 ? 2.0 0.0 0.0 1.0 10.0 50 VAL K CA 1
+ATOM 4 C CA . LEU K 11 2 ? 3.0 0.0 0.0 1.0 10.0 999 LEU K CA 1
+"""
+    struc = parsing.from_mmcif(mmcif_str, include_bonds=False)
+    self.assertEqual(struc.author_naming_scheme.auth_seq_id['A'][1], '100')
+    self.assertEqual(struc.author_naming_scheme.auth_seq_id['A'][12], '112')
+    self.assertEqual(struc.author_naming_scheme.auth_seq_id['K'][1], '50')
+    self.assertEqual(struc.author_naming_scheme.auth_seq_id['K'][2], '999')
+    self.assertEqual(struc.author_naming_scheme.insertion_code['A'][1], 'A')
+    self.assertIsNone(struc.author_naming_scheme.insertion_code['K'][1])
+
+
 if __name__ == '__main__':
   absltest.main()

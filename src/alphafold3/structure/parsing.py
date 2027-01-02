@@ -1154,25 +1154,31 @@ def _maybe_add_missing_scheme_tables(
       poly_seq_entity_id = cif.get_array(
           '_entity_poly_seq.entity_id', dtype=object
       )
-      # We have to add the entity ID to the residue ID because multiple residues
-      # can share the same ID. This also allows using string_array.remap.
+      # Include a separator between entity ID and residue ID so multi-digit
+      # entity/residue IDs (e.g. '1'+'12' vs '11'+'2') cannot collide. This also
+      # allows using string_array.remap.
+      res_entity_seq_key = np.char.add(
+          np.char.add(label_entity_id[res_mask], '\x1f'),
+          label_seq_ids[res_mask],
+      )
+      poly_entity_seq_key = np.char.add(
+          np.char.add(poly_seq_entity_id, '\x1f'), poly_seq_num
+      )
       label_seq_id_to_auth_seq_id = dict(
-          zip(
-              np.char.add(label_entity_id[res_mask], label_seq_ids[res_mask]),
-              auth_seq_ids[res_mask],
-              strict=True,
-          )
+          zip(res_entity_seq_key, auth_seq_ids[res_mask], strict=True)
       )
       scheme_pdb_seq_num = string_array.remap(
-          np.char.add(poly_seq_entity_id, poly_seq_num),
+          poly_entity_seq_key,
           mapping=label_seq_id_to_auth_seq_id,
           default_value='.',
       )
       label_seq_id_to_ins_code = dict(
-          zip(label_seq_ids[res_mask], pdb_ins_codes[res_mask], strict=True)
+          zip(res_entity_seq_key, pdb_ins_codes[res_mask], strict=True)
       )
       scheme_pdb_ins_code = string_array.remap(
-          poly_seq_num, mapping=label_seq_id_to_ins_code, default_value='.'
+          poly_entity_seq_key,
+          mapping=label_seq_id_to_ins_code,
+          default_value='.',
       )
 
       # The _entity_poly_seq table is entity-based, while _pdbx_poly_seq_scheme
