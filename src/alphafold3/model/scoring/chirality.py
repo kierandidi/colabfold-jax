@@ -44,14 +44,10 @@ def _find_chiral_centres(mol: rd_chem.Mol) -> dict[str, str]:
   chiral_centres = rd_chem.FindMolChiralCenters(
       mol, force=True, includeUnassigned=False, useLegacyImplementation=True
   )
-  atom_name_by_idx = {
-      atom.GetIdx(): atom.GetProp('atom_name') for atom in mol.GetAtoms()
-  }
-  atom_chirality_by_name = {atom_name_by_idx[k]: v for k, v in chiral_centres}
   return {
-      k: v
-      for k, v in atom_chirality_by_name.items()
-      if any(k[: len(el)].upper() == el for el in _CHIRAL_ELEMENTS)
+      mol.GetAtomWithIdx(idx).GetProp('atom_name'): chirality
+      for idx, chirality in chiral_centres
+      if mol.GetAtomWithIdx(idx).GetSymbol().upper() in _CHIRAL_ELEMENTS
   }
 
 
