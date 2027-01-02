@@ -185,7 +185,8 @@ def _s_inputs_to_ours(model, x):
     idx = np.concatenate([384 + cls, 417 + cls, [450], np.arange(384)])
     return x[..., idx]
   if x.shape[-1] == 449:
-    from converters.openfold3 import _AF3_TO_OF3_AATYPE as remap
+    from alphafold3.model import model_config, model_registry
+    from converters.openfold3 import _AF3_TO_OF3_AATYPE as remap, _OF3_UNK_DNA_AATYPE as dn
     # rosettafold3 (atomworks' alphabet) swaps G/C and DG/DC relative to OF3's
     # (converters/rosettafold3.py) -- its own remap, or every nucleic s_inputs
     # row reads as a disagreement.
@@ -195,6 +196,11 @@ def _s_inputs_to_ours(model, x):
       # its DN rides two trailing columns of ours (model.hf3_dn_columns)
       from converters.helixfold3 import AF3_TO_HF3 as remap, HF3_UNK_DNA as dn
       return x[..., np.concatenate([384 + remap, 416 + remap, [448], np.arange(384),
+                                    [384 + dn, 416 + dn]])]
+    if model_registry.get(model).family in model_config.PROTENIX_DN_CLASS:
+      # Protenix, Mol-1 and OpenDDE keep class 30 (DN) in the same two trailing columns.
+      return x[..., np.concatenate([384 + np.asarray(remap), 416 + np.asarray(remap),
+                                    [448], np.arange(384),
                                     [384 + dn, 416 + dn]])]
     idx = np.concatenate([384 + np.asarray(remap), 416 + np.asarray(remap),
                           [448], np.arange(384)])
@@ -1347,7 +1353,8 @@ def main(argv):
     except Exception as e:  # a crash is a FAILURE, never a skip
       import traceback
       traceback.print_exc()
-      print('  ERROR %s: %s' % (type(e).__name__, str(e).splitlines()[0][:200]))
+      err_line = (str(e).splitlines() or [repr(e)])[0][:200]
+      print('  ERROR %s: %s' % (type(e).__name__, err_line))
       failed.append(n)
       continue
     for stage, msg, g in rows:
