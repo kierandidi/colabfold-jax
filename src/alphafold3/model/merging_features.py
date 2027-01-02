@@ -72,10 +72,14 @@ def _pad_features_to_max(feat_name: str, chains: list[BatchDict], axis: int):
 
 def merge_msa_features(feat_name: str, chains: list[BatchDict]) -> np.ndarray:
   """Merges MSA features with shape (NUM_SEQ, NUM_RES) across chains."""
-  expected_dtype = chains[0][feat_name].dtype
   if '_all_seq' in feat_name:
+    first = next((c[feat_name] for c in chains if feat_name in c), None)
+    if first is None:
+      raise KeyError(feat_name)
+    empty_shape = first.shape[:1] + (0,) + first.shape[2:]
     return np.concatenate(
-        [c.get(feat_name, np.array([], expected_dtype)) for c in chains], axis=1
+        [c.get(feat_name, np.empty(empty_shape, first.dtype)) for c in chains],
+        axis=1,
     )
   else:
     # Since each MSA can be of different lengths, we first need to pad them
