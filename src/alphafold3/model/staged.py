@@ -31,12 +31,113 @@ against the fused path's 1.65 s, i.e. +4%. Cold it pays one trace per stage.
 """
 
 
+import struct
+from typing import Any
+
 import haiku as hk
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from alphafold3.model import model
+
+
+_DYNAMIC_LEAF = object()
+
+
+def _is_bool_scalar(value: Any) -> bool:
+  """Return True for Python/NumPy/JAX 0-d boolean flags."""
+  if isinstance(value, (bool, np.bool_)):
+    return True
+  if isinstance(value, (jax.Array, np.ndarray)):
+    return value.ndim == 0 and value.dtype == np.bool_
+  return False
+
+
+def _is_dynamic_leaf(value: Any) -> bool:
+  """Return True for array leaves that should cross the jit boundary."""
+  if _is_bool_scalar(value):
+    return False
+  if isinstance(value, jax.Array):
+    return True
+  return isinstance(value, np.ndarray) and value.dtype.kind not in ('O', 'U', 'S')
+
+
+def _canonical_static_key(value: Any) -> tuple[Any, ...]:
+  """Convert a static PyTree leaf into a hashable, type-preserving cache key."""
+  if value is None or value is Ellipsis or isinstance(value, (str, bytes)):
+    return (type(value), value)
+  if isinstance(value, np.bool_):
+    return (type(value), bool(value))
+  if isinstance(value, np.generic):
+    return (type(value), str(value.dtype), value.tobytes())
+  if isinstance(value, (bool, int)):
+    return (type(value), value)
+  if isinstance(value, float):
+    # Preserve -0.0 vs +0.0 and deduplicate identical NaN bit patterns.
+    return (type(value), struct.pack('>d', value))
+  if isinstance(value, complex):
+    return (
+        type(value),
+        struct.pack('>d', value.real),
+        struct.pack('>d', value.imag),
+    )
+  if isinstance(value, tuple):
+    return (type(value), tuple(_canonical_static_key(x) for x in value))
+  if isinstance(value, frozenset):
+    return (type(value), frozenset(_canonical_static_key(x) for x in value))
+  # Fail closed on mutable/unhashable static leaves rather than colliding or poisoning cache.
+  hash(value)
+  return (type(value), value)
+
+
+def _split_atom_cond(
+    tree: Any,
+) -> tuple[tuple[Any, ...], Any, tuple[Any, ...], tuple[Any, ...]]:
+  """Split an atom_cond PyTree into dynamic array leaves and a static closure template.
+
+  Arrays at any nesting depth (nested dicts like BioEmu2's `layers16`, `(cos, sin)`
+  rope tuples, registered PyTrees like `GatherInfo` or `Vec3Array`) cross the jit
+  boundary as dynamic leaves. Python values and 0-d boolean flags (e.g. `swa_rope`)
+  remain static in the closure and are fully captured in `cache_key`.
+  """
+  leaves, treedef = jax.tree_util.tree_flatten(tree)
+  dynamic_leaves = []
+  static_template = []
+  static_keys = []
+  for leaf in leaves:
+    if _is_dynamic_leaf(leaf):
+      dynamic_leaves.append(leaf)
+      static_template.append(_DYNAMIC_LEAF)
+      static_keys.append((_DYNAMIC_LEAF,))
+    else:
+      # Detach 0-d bool JAX/NumPy arrays into immutable host np.bool_ scalars so
+      # Python control flow works under jit without retaining device buffers.
+      if _is_bool_scalar(leaf) and isinstance(leaf, (jax.Array, np.ndarray)):
+        static_val = np.bool_(np.asarray(leaf).item())
+      else:
+        static_val = leaf
+      static_template.append(static_val)
+      static_keys.append(_canonical_static_key(static_val))
+  cache_key = (treedef, tuple(static_keys))
+  return tuple(dynamic_leaves), treedef, tuple(static_template), cache_key
+
+
+def _unsplit_atom_cond(
+    treedef: Any, static_template: tuple[Any, ...], dynamic_leaves: tuple[Any, ...]
+) -> Any:
+  """Reconstruct an atom_cond PyTree from its static template and dynamic leaves."""
+  expected = sum(item is _DYNAMIC_LEAF for item in static_template)
+  if len(dynamic_leaves) != expected:
+    raise ValueError(
+        f'Expected {expected} dynamic atom_cond leaves, got {len(dynamic_leaves)}'
+    )
+  dyn_iter = iter(dynamic_leaves)
+  leaves = [
+      next(dyn_iter) if item is _DYNAMIC_LEAF else item
+      for item in static_template
+  ]
+  return jax.tree_util.tree_unflatten(treedef, leaves)
 
 
 def _preinit(config):
@@ -112,27 +213,6 @@ def staged_fold(config, params, *, jit=True, chunk=10,
   embed, trunk = _stage('embed'), _stage('trunk')
   cond, score = _stage('diff_cond'), _stage('score')
 
-  def _split_static(tree):
-    """Arrays cross the jit boundary; everything else is closed over.
-
-    The atom conditioning carries Python flags (swa_rope) that drive control
-    flow inside the encoder, so passing them as traced values fails with
-    TracerBoolConversionError. They are constant for a whole fold, so they
-    belong in the closure, not in the signature.
-    """
-    arrays, static = {}, {}
-    for k, v in tree.items():
-      # A 0-d BOOL is a flag, not data -- swa_rope is a numpy bool scalar, so
-      # `hasattr(v, 'shape')` filed it as an array and it came back a tracer.
-      is_flag = isinstance(v, bool) or (
-          np.ndim(v) == 0 and np.asarray(v).dtype == np.bool_)
-      # A tuple or list of arrays is data too: ESMFold2's rope_q/rope_k are (cos, sin) pairs, and closed
-      # over they were baked into the memoised denoise stage - every later fold reused the first's.
-      is_arrays = hasattr(v, 'shape') or (isinstance(v, (tuple, list)) and len(v) > 0
-                                          and all(hasattr(x, 'shape') for x in v))
-      (static if is_flag or not is_arrays else arrays)[k] = v
-    return arrays, static
-
   # MEMOISED. Building this inside `run` re-traced the whole score model on
   # every fold: measured 4708 ms on the first chunk against 118 ms on the
   # next (10 steps, i.e. 11.8 ms a step against fused's 11.7). The per-step
@@ -140,24 +220,17 @@ def staged_fold(config, params, *, jit=True, chunk=10,
   # live mode is slower at all.
   stage_cache = {}
 
-  def _denoise_stage(static_atom_cond):
-    # 0-d jax arrays are not hashable, so the key holds their VALUES --
-    # `num_tokens` arrives as an ArrayImpl and raised
-    # "unhashable type: ArrayImpl" straight out of the dict lookup.
-    def _hashable(v):
-      return v.item() if hasattr(v, 'item') else v
-    ckey = tuple(sorted((k, _hashable(v)) for k, v in static_atom_cond.items()
-                        if np.ndim(v) == 0))
+  def _denoise_stage(treedef, static_template, ckey):
     if ckey in stage_cache:
       return stage_cache[ckey]
 
     @hk.transform
     def fn(batch, carry, key, dcarry, noise_level, pair_cond, atom_arrays):
+      atom_cond = _unsplit_atom_cond(treedef, static_template, atom_arrays)
       return model.Model(config)(
           batch, key=key, use_dropout=use_dropout,
           recycle_carry=carry, stage='denoise',
-          diffusion_state=(dcarry, noise_level, pair_cond,
-                           {**atom_arrays, **static_atom_cond}))
+          diffusion_state=(dcarry, noise_level, pair_cond, atom_cond))
     out = fn.apply if (not jit) else jax.jit(fn.apply)
     stage_cache[ckey] = out
     return out
@@ -180,8 +253,9 @@ def staged_fold(config, params, *, jit=True, chunk=10,
 
     st = cond(params, rng_key, batch, carry, key)
     dcarry, levels = st['init'], st['noise_levels']
-    atom_arrays, atom_static = _split_static(st['atom_cond'])
-    step = _denoise_stage(atom_static)
+    atom_arrays, atom_treedef, atom_static, ckey = _split_atom_cond(
+        st['atom_cond'])
+    step = _denoise_stage(atom_treedef, atom_static, ckey)
     # CHUNKED. `_LIVE_CHUNK` steps go in one dispatch and every frame comes
     # back, so the animation is unchanged and the per-call overhead is paid
     # once per chunk instead of once per step. The tail chunk is a second
